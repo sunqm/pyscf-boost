@@ -1,22 +1,76 @@
-# Copyright 2014-2018 The PySCF Developers. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Portable dual-ISA (AVX2+FMA3 & AVX-512) direct K library.
+# Strictly zero -march=native; -fstrict-overflow placed last on every TU.
 
-add_library(vhf_boost SHARED 
-  md_tensors.c fmt.c jk_driver.c md_contract_jk.c md_pairdata.c
-  md_contract_jk_simd.c)
+set(VHF_BASELINE_SRCS
+  dispatch.cpp
+)
+
+set(VHF_SHARED_AVX2_SRCS
+  generated/special_tables.cpp
+  generated/hrr_sph.cpp
+  generated/k_contract_sph.cpp
+  driver_common.cpp
+)
+
+set(VHF_AVX2_SRCS
+  generated/hgp_avx2.cpp
+  generated/rys_avx2_0.cpp
+  generated/rys_avx2_1.cpp
+  generated/sp_avx2.cpp
+  driver_avx2.cpp
+)
+
+set(VHF_AVX512_SRCS
+  generated/hgp_avx512.cpp
+  generated/rys_avx512_0.cpp
+  generated/rys_avx512_1.cpp
+  generated/sp_avx512.cpp
+  driver_avx512.cpp
+)
+
+add_library(vhf_boost SHARED
+  ${VHF_BASELINE_SRCS}
+  ${VHF_SHARED_AVX2_SRCS}
+  ${VHF_AVX2_SRCS}
+  ${VHF_AVX512_SRCS}
+)
+
+set(FLAGS_BASELINE
+  -O3 -fvisibility=hidden -fno-math-errno -fno-trapping-math
+  -ffunction-sections -fdata-sections -g0 -fstrict-overflow
+)
+
+set(FLAGS_AVX2
+  -O3 -mavx2 -mfma -mbmi -mbmi2
+  -fno-math-errno -fno-trapping-math -ffp-contract=fast
+  -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
+)
+
+set(FLAGS_AVX512
+  -O3 -mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma -mbmi -mbmi2
+  -mprefer-vector-width=256
+  -fno-math-errno -fno-trapping-math -ffp-contract=fast
+  -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
+)
+
+set_source_files_properties(${VHF_BASELINE_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_BASELINE}")
+set_source_files_properties(${VHF_SHARED_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX2}")
+set_source_files_properties(${VHF_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX2}")
+set_source_files_properties(${VHF_AVX512_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX512}")
+
+# OpenMP only on driver TUs (never needed in dispatch.cpp)
+set_source_files_properties(driver_common.cpp driver_avx2.cpp driver_avx512.cpp
+  PROPERTIES COMPILE_FLAGS "-fopenmp"
+)
+
+target_link_libraries(vhf_boost PRIVATE OpenMP::OpenMP_CXX)
+
+if(APPLE)
+  target_link_options(vhf_boost PRIVATE -Wl,-dead_strip -Wl,-x)
+else()
+  target_link_options(vhf_boost PRIVATE -Wl,--gc-sections -Wl,-s)
+endif()
 
 set_target_properties(vhf_boost PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
-
-target_link_libraries(vhf_boost cint ${BLAS_LIBRARIES} ${OPENMP_C_PROPERTIES})
+  LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
+)

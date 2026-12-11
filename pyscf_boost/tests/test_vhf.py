@@ -1,44 +1,195 @@
-import numpy as np
-from pyscf import gto, scf
-from pyscf_boost.vhf import get_jk
+import os
+import sys
 
-def test_get_jk():
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.append(REPO_ROOT)
+
+import numpy as np
+from pyscf import gto, lib, scf
+
+import pyscf_boost
+from pyscf_boost import DirectJKOpt, build_vhfopt, get_jk, get_k, patch_pyscf, unpatch_pyscf
+
+
+def _ref_k(mol, dm, hermi=1):
+    _, vk = scf.hf.get_jk(mol, dm, hermi=hermi, vhfopt=None, with_j=False, with_k=True)
+    return vk
+
+
+def test_get_k_sph_and_cart():
     mol = gto.M(
-        atom = '''
+        atom='''
         C  0.1, 0.5, 0.8
         H2 0.3, 0.0, 1.0
         H3 0.2, 1.9, 0.0
         H4 0.5, 0.0, 0.5''',
-        basis = {
+        basis={
             'C': 'ccpvdz',
             'H2': [[3, [.75, 1]]],
             'H3': [[1, [.32, 1]]],
-            'H4': [[2, [.51, 1]]],},
+            'H4': [[2, [.51, 1]]],
+        },
         charge=1,
-        unit='B')
+        unit='B',
+    )
+    rng = np.random.default_rng(3)
+    for cart in (False, True):
+        mol.cart = cart
+        mol.build()
+        nao = mol.nao
+        dm = rng.standard_normal((nao, nao))
+        dm_sym = 0.5 * (dm + dm.T)
+        dm_anti = 0.5 * (dm - dm.T)
 
-    np.random.seed(3)
-    nao = mol.nao
-    dm = np.random.rand(nao,nao)
-    dm = dm + dm.T
-    vj, vk = get_jk(mol, dm)
-    ref = scf.hf.get_jk(mol, dm)
-    assert abs(vj - ref[0]).max() < 1e-12
-    assert abs(vk - ref[1]).max() < 1e-12
-    vj = get_jk(mol, dm, with_k=False)[0]
-    assert abs(vj - ref[0]).max() < 1e-12
+        for hermi, d in ((1, dm_sym), (0, dm), (2, dm_anti)):
+            vk = get_k(mol, d, hermi=hermi, direct_scf_tol=0.0)
+            ref = _ref_k(mol, d, hermi=hermi)
+            assert np.max(np.abs(vk - ref)) < 1e-12
 
-    mol.cart = True
-    mol.build()
-    nao = mol.nao
-    dm = np.random.rand(nao,nao)
-    dm = dm + dm.T
-    vj, vk = get_jk(mol, dm)
-    ref = scf.hf.get_jk(mol, dm)
-    assert abs(vj - ref[0]).max() < 1e-12
-    assert abs(vk - ref[1]).max() < 1e-12
-    vj = get_jk(mol, dm, with_k=False)[0]
-    assert abs(vj - ref[0]).max() < 1e-12
+        # Complex density
+        dm_c = dm + 1j * rng.standard_normal((nao, nao))
+        vk_c = get_k(mol, dm_c, hermi=0, direct_scf_tol=0.0)
+        assert np.max(np.abs(vk_c - _ref_k(mol, dm_c, hermi=0))) < 1e-12
+
+
+def test_high_l_ghi():
+    for cart in (False, True):
+        mol = gto.M(
+            atom='H1 0 0 0; H2 0.8 0.5 -0.4',
+            basis={
+                'H1': [[0, [1.3, 0.7], [0.4, 0.5]], [4, [0.7, 1.0]], [5, [0.6, 1.0]]],
+                'H2': [[2, [0.8, 1.0]], [6, [0.5, 1.0]]],
+            },
+            cart=cart,
+            unit='B',
+        )
+        rng = np.random.default_rng(11)
+        dm = rng.standard_normal((mol.nao, mol.nao))
+        dm = 0.5 * (dm + dm.T)
+        vk = get_k(mol, dm, hermi=1, direct_scf_tol=0.0)
+        assert np.max(np.abs(vk - _ref_k(mol, dm, hermi=1))) < 1e-12
+
+
+def test_high_l_gen_ctr():
+    """Verify generally contracted g-type (l=4, nctr=2) shells for sph/cart, hermi=0/1, screened/unscreened."""
+    basis = {
+        'H1': [
+            [0, [3.2, 0.6, -0.2], [0.9, 0.5, 0.8], [0.25, 0.1, 0.6]],
+            [4, [2.1, 0.7, -0.3], [0.85, 0.4, 0.6], [0.35, 0.15, 0.7]],
+        ],
+        'H2': [
+            [1, [1.8, 0.5, 0.2], [0.6, 0.6, -0.5]],
+            [4, [1.6, 0.6, 0.3], [0.55, 0.5, -0.6]],
+        ],
+    }
+    for cart in (False, True):
+        mol = gto.M(atom='H1 0 0 0; H2 1.1 -0.6 0.5', basis=basis, cart=cart, unit='B')
+        opt = build_vhfopt(mol, direct_scf_tol=1e-13)
+        info = opt.inspect()
+        assert info['has_high_l']
+        if not cart:
+            assert info['has_gen_ctr']
+
+        rng = np.random.default_rng(23)
+        dm_raw = rng.standard_normal((mol.nao, mol.nao))
+        dm_sym = 0.5 * (dm_raw + dm_raw.T)
+
+        for hermi, dm in ((1, dm_sym), (0, dm_raw)):
+            ref = _ref_k(mol, dm, hermi=hermi)
+            vk0, st0 = get_k(mol, dm, hermi=hermi, vhfopt=opt, direct_scf_tol=0.0, return_stats=True)
+            assert st0.high_l_calls > 0
+            assert np.max(np.abs(vk0 - ref)) < 1e-12
+            vkt = get_k(mol, dm, hermi=hermi, vhfopt=opt, direct_scf_tol=1e-13)
+            assert np.max(np.abs(vkt - ref)) < 1e-12
+
+
+def test_monkey_patch_and_fallbacks():
+    mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='cc-pvdz', unit='B')
+    rng = np.random.default_rng(7)
+    dm = rng.standard_normal((mol.nao, mol.nao))
+    dm = 0.5 * (dm + dm.T)
+    ref = _ref_k(mol, dm, hermi=1)
+
+    # 1. Direct SCF.get_k forwards to pyscf_boost
+    mf = scf.hf.SCF(mol)
+    mf.direct_scf_tol = 1e-13
+    vk = mf.get_k(mol, dm)
+    assert hasattr(mf, '_direct_k_opt')
+    assert np.max(np.abs(vk - ref)) < 1e-12
+
+    # 2. RHF with large max_memory respects _is_mem_enough() (incore)
+    mf_inc = scf.RHF(mol)
+    mf_inc.max_memory = 10000
+    vk_inc = mf_inc.get_k(mol, dm)
+    assert not hasattr(mf_inc, '_direct_k_opt')
+    assert mf_inc._eri is not None
+    assert np.max(np.abs(vk_inc - ref)) < 1e-12
+
+    # 3. Direct RHF (max_memory=0) forwards to pyscf_boost
+    mf_dir = scf.RHF(mol)
+    mf_dir.max_memory = 0
+    vk_dir = mf_dir.get_k(mol, dm)
+    assert hasattr(mf_dir, '_direct_k_opt')
+    assert np.max(np.abs(vk_dir - ref)) < 1e-12
+
+    # 4. Unsupported omega falls back cleanly
+    vk_lr = mf_dir.get_k(mol, dm, omega=0.3)
+    _, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False, with_k=True, omega=0.3)
+    assert np.max(np.abs(vk_lr - vk_lr_ref)) < 1e-12
+
+    # 5. Density fitting falls back cleanly
+    mf_df = scf.RHF(mol).density_fit()
+    mf_df.max_memory = 0
+    vk_df = mf_df.get_k(mol, dm)
+    assert not hasattr(mf_df, '_direct_k_opt')
+    assert vk_df.shape == dm.shape
+
+
+def test_dual_isa_and_smp_regimes():
+    mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='cc-pvtz', unit='B')
+    rng = np.random.default_rng(19)
+    dm = rng.standard_normal((mol.nao, mol.nao))
+    dm = 0.5 * (dm + dm.T)
+
+    os.environ['PYSCF_JK_ISA'] = 'avx2'
+    k_avx2 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+    os.environ['PYSCF_JK_ISA'] = 'avx512'
+    k_avx512 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+    os.environ.pop('PYSCF_JK_ISA', None)
+    assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
+
+    opt = build_vhfopt(mol, direct_scf_tol=1e-11)
+    lib.num_threads(1)
+    k1, st1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=1, return_stats=True)
+    lib.num_threads(4)
+    k4_r1, st4_r1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=1, return_stats=True)
+    k4_r2, st4_r2 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=2, return_stats=True)
+    assert st1.surviving_quartets == st4_r1.surviving_quartets == st4_r2.surviving_quartets
+    assert np.max(np.abs(k4_r1 - k1)) < 1e-13
+    assert np.max(np.abs(k4_r2 - k1)) < 1e-13
+
+    # Verify both 'certified' and 'statistical' screening estimators and SMP invariance
+    k0 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=0.0)
+    for tol in (1e-9, 1e-11):
+        kc, st_c1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
+                          screening='certified', return_stats=True)
+        ks, st_s4 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
+                          screening='statistical', return_stats=True)
+        lib.num_threads(1)
+        _, st_s1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
+                         screening='statistical', return_stats=True)
+        lib.num_threads(4)
+        assert np.max(np.abs(kc - k0)) <= tol
+        assert np.max(np.abs(ks - k0)) <= tol
+        assert st_s1.surviving_quartets == st_s4.surviving_quartets
+        assert st_s4.surviving_quartets <= st_c1.surviving_quartets
+
 
 if __name__ == '__main__':
-    test_get_jk()
+    test_get_k_sph_and_cart()
+    test_high_l_ghi()
+    test_high_l_gen_ctr()
+    test_monkey_patch_and_fallbacks()
+    test_dual_isa_and_smp_regimes()
+    print('ALL test_vhf.py TESTS PASSED!')
