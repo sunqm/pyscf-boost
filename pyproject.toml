@@ -39,12 +39,13 @@ test = ["pytest"]
 Homepage = "https://github.com/sunqm/pyscf-boost"
 Repository = "https://github.com/sunqm/pyscf-boost"
 Issues = "https://github.com/sunqm/pyscf-boost/issues"
+Changelog = "https://github.com/sunqm/pyscf-boost/blob/main/CHANGELOG.md"
 
 [tool.scikit-build]
 cmake.source-dir = "csrc"
 wheel.packages = ["pyscf_boost"]
 wheel.py-api = "py3"
-sdist.include = ["README.md", "csrc/**"]
+sdist.include = ["README.md", "CHANGELOG.md", "csrc/**"]
 sdist.exclude = ["*.md", "csrc/**/tags", "csrc/**/__pycache__"]
 
 [tool.scikit-build.metadata.version]
