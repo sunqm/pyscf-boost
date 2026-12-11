@@ -1,304 +1,380 @@
 import ctypes
+import os
 import numpy as np
-from pyscf.lib import logger
-from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD
 from pyscf import lib
-from pyscf.scf._vhf import libcvhf
+from pyscf.gto import ANG_OF
+from pyscf.lib import logger
+from pyscf import scf
 
 __all__ = [
+    'DirectJKOpt',
+    'JKStats',
+    'build_vhfopt',
     'get_jk',
+    'get_k',
+    'has_supported_isa',
+    'active_isa',
+    'patch_pyscf',
+    'unpatch_pyscf',
 ]
 
-PTR_BAS_COORD = 7
-GROUP_NAO = 800
-ET_CACHE_MAXMEM = 2000 # 2GB
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_LIB_PATH = os.path.join(_REPO_ROOT, 'pyscf', 'lib', 'libvhf_boost.so')
+_lib = ctypes.CDLL(_LIB_PATH)
 
-libvhf_boost = lib.load_library('libvhf_boost')
 
-def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True, omega=None,
-           verbose=None):
-    '''Compute J, K matrices with CPU-GPU hybrid algorithm
+class JKStats(ctypes.Structure):
+    _fields_ = [
+        ('surviving_quartets', ctypes.c_uint64),
+        ('q1_flushes', ctypes.c_uint64),
+        ('seg_flushes', ctypes.c_uint64),
+        ('tail_flushes', ctypes.c_uint64),
+        ('sp_flushes', ctypes.c_uint64),
+        ('high_l_calls', ctypes.c_uint64),
+        ('gen_ctr_calls', ctypes.c_uint64),
+        ('regime_used', ctypes.c_int32),
+        ('isa_used', ctypes.c_int32),
+    ]
+
+
+_lib.jk_has_supported_isa.argtypes = []
+_lib.jk_has_supported_isa.restype = ctypes.c_int
+
+_lib.jk_active_isa.argtypes = []
+_lib.jk_active_isa.restype = ctypes.c_int
+
+_lib.jk_create_vhfopt.argtypes = [
+    ctypes.c_int, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+]
+_lib.jk_create_vhfopt.restype = ctypes.c_void_p
+
+_lib.jk_destroy_vhfopt.argtypes = [ctypes.c_void_p]
+_lib.jk_destroy_vhfopt.restype = None
+
+_lib.jk_inspect_vhfopt.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+]
+_lib.jk_inspect_vhfopt.restype = None
+
+_lib.jk_build_k.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.POINTER(JKStats),
+]
+_lib.jk_build_k.restype = ctypes.c_int
+
+# Tier-3 refinement defaults (calibrated in Stage F: both §9.1 sp fusion and §9.2 L2 sort retained)
+DEFAULT_ENABLE_SP_FUSION = True
+DEFAULT_ENABLE_SPATIAL_SORT = True
+
+
+def has_supported_isa():
+    return bool(_lib.jk_has_supported_isa())
+
+
+def active_isa():
+    code = _lib.jk_active_isa()
+    return {0: 'none', 1: 'avx2', 2: 'avx512'}.get(code, 'unknown')
+
+
+def _mol_fingerprint(mol):
+    atm = np.asarray(mol._atm, dtype=np.int32, order='C')
+    bas = np.asarray(mol._bas, dtype=np.int32, order='C')
+    env = np.asarray(mol._env, dtype=np.float64, order='C')
+    return (bool(mol.cart), atm.shape, bas.shape, env.shape,
+            atm.tobytes(), bas.tobytes(), env.tobytes())
+
+
+class DirectJKOpt:
+    """C++-backed reusable precomputation for direct full-Coulomb K evaluation."""
+
+    def __init__(self, mol, direct_scf_tol=1e-13, *,
+                 l2_bytes_override=0,
+                 enable_sp_fusion=None,
+                 enable_spatial_sort=None):
+        if not has_supported_isa():
+            raise RuntimeError('CPU does not support AVX2+FMA3+BMI2')
+        if mol.nbas > 0 and np.any(mol._bas[:, ANG_OF] > 6):
+            raise NotImplementedError('DirectJKOpt only supports 0 <= l <= 6')
+
+        self.direct_scf_tol = float(direct_scf_tol)
+        self._fingerprint = _mol_fingerprint(mol)
+        if enable_sp_fusion is None:
+            enable_sp_fusion = DEFAULT_ENABLE_SP_FUSION
+        if enable_spatial_sort is None:
+            enable_spatial_sort = DEFAULT_ENABLE_SPATIAL_SORT
+
+        atm = np.asarray(mol._atm, dtype=np.int32, order='C')
+        bas = np.asarray(mol._bas, dtype=np.int32, order='C')
+        env = np.asarray(mol._env, dtype=np.float64, order='C')
+        self._ptr = _lib.jk_create_vhfopt(
+            int(atm.shape[0]), atm.ctypes.data,
+            int(bas.shape[0]), bas.ctypes.data,
+            int(env.size), env.ctypes.data,
+            1 if mol.cart else 0,
+            int(l2_bytes_override),
+            1 if enable_sp_fusion else 0,
+            1 if enable_spatial_sort else 0,
+        )
+        if not self._ptr:
+            raise RuntimeError('Failed to create DirectJKOpt')
+
+    def matches(self, mol):
+        return self._fingerprint == _mol_fingerprint(mol)
+
+    def inspect(self):
+        ns = ctypes.c_int()
+        ng = ctypes.c_int()
+        nao = ctypes.c_int()
+        hgc = ctypes.c_int()
+        hhl = ctypes.c_int()
+        mc = ctypes.c_double()
+        mb = ctypes.c_double()
+        _lib.jk_inspect_vhfopt(
+            self._ptr, ctypes.byref(ns), ctypes.byref(ng), ctypes.byref(nao),
+            ctypes.byref(hgc), ctypes.byref(hhl), ctypes.byref(mc), ctypes.byref(mb))
+        return {
+            'nshells': ns.value,
+            'ngroups': ng.value,
+            'nao': nao.value,
+            'has_gen_ctr': bool(hgc.value),
+            'has_high_l': bool(hhl.value),
+            'M_contrib': mc.value,
+            'max_bound': mb.value,
+        }
+
+    def __del__(self):
+        ptr = getattr(self, '_ptr', None)
+        if ptr and _lib is not None:
+            _lib.jk_destroy_vhfopt(ptr)
+            self._ptr = None
+
+
+def build_vhfopt(mol, direct_scf_tol=1e-13, **kwargs):
+    return DirectJKOpt(mol, direct_scf_tol=direct_scf_tol, **kwargs)
+
+
+def _resolve_opt(mol, vhfopt, default_tol):
+    if isinstance(vhfopt, DirectJKOpt):
+        if vhfopt.matches(mol):
+            return vhfopt
+        return build_vhfopt(mol, direct_scf_tol=vhfopt.direct_scf_tol)
+    if vhfopt is not None:
+        cached = getattr(vhfopt, '_direct_k_opt', None)
+        if isinstance(cached, DirectJKOpt) and cached.matches(mol):
+            return cached
+        opt = build_vhfopt(mol, direct_scf_tol=getattr(vhfopt, 'direct_scf_tol', default_tol))
+        try:
+            vhfopt._direct_k_opt = opt
+        except AttributeError:
+            pass
+        return opt
+    return build_vhfopt(mol, direct_scf_tol=default_tol)
+
+
+_SCREENING_MODES = {
+    'certified': 0,
+    'statistical': 1,
+    0: 0,
+    1: 1,
+}
+
+
+def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None, *,
+           direct_scf_tol=None, screening='certified', out=None,
+           regime_override=0, return_stats=False):
+    '''Compute direct full-Coulomb exchange matrix K (with_j=False, with_k=True).
+
+    screening : {'certified', 'statistical'}
+        'certified' (default for direct get_jk/get_k): guarantees worst-case
+        max |K_tol - K_0| <= direct_scf_tol using calibrated unsigned tail sums.
+        'statistical' (used by monkey-patched SCF.get_k with 10 * direct_scf_tol):
+        uses 0.35*sqrt(M_cert) signed-boundary accumulation scaling.
     '''
-    log = logger.new_logger(mol, verbose)
-    cput0 = (logger.process_clock(), logger.perf_counter())
-    if hermi != 1:
-        raise NotImplementedError('JK-builder only supports hermitian density matrix')
-    if omega is None:
-        omega = 0.0
+    if screening not in _SCREENING_MODES:
+        raise ValueError(f"Unsupported screening={screening!r}; expected 'certified' or 'statistical'")
+    screening_mode = _SCREENING_MODES[screening]
+    if with_j:
+        raise NotImplementedError('pyscf_boost.get_jk only supports K-only (with_j=False)')
+    if not with_k:
+        return (None, None, None) if return_stats else (None, None)
+    if (mol.omega if omega is None else omega) != 0:
+        raise NotImplementedError('pyscf_boost.get_jk only supports full-Coulomb (omega=None or 0)')
+    if mol.nbas > 0 and np.any(mol._bas[:, ANG_OF] > 6):
+        raise NotImplementedError('pyscf_boost.get_jk only supports 0 <= l <= 6')
+    if not has_supported_isa():
+        raise NotImplementedError('CPU lacks AVX2+FMA3+BMI2 support')
 
-    if vhfopt is None:
-        vhfopt = _VHFOpt(mol).build()
-
-    mol = vhfopt.mol
-    nbas = mol.nbas
+    dms = np.asarray(dm, order='C')
+    dm_shape = dms.shape
+    dm_dtype = dms.dtype
     nao = mol.nao
-    ao_loc = mol.ao_loc
+    if dm_shape[-2:] != (nao, nao):
+        raise ValueError(f"Expected density matrix shape (..., {nao}, {nao}), got {dm_shape}")
 
-    dm = np.asarray(dm, order='C')
-    dms = dm.reshape(-1,nao,nao)
-    n_dm = dms.shape[0]
+    if nao == 0 or mol.nbas == 0:
+        vk = np.zeros(dm_shape, dtype=dm_dtype)
+        if out is not None:
+            out[...] = vk
+            vk = out
+        return (None, vk, JKStats()) if return_stats else (None, vk)
 
-    # reorder dm
-    ao_idx = vhfopt.ao_idx
-    dms = dms[:,ao_idx[:,None],ao_idx]
+    tol = float(
+        direct_scf_tol if direct_scf_tol is not None
+        else getattr(vhfopt, 'direct_scf_tol', getattr(mol, 'direct_scf_tol', 1e-13))
+    )
+    opt = _resolve_opt(mol, vhfopt, tol)
 
-    vj = vk = None
-    vj_ptr = vk_ptr = lib.c_null_ptr()
-
-    if with_k:
-        vj = np.zeros(dms.shape)
-        vk = np.zeros(dms.shape)
-        vj_ptr = vj.ctypes
-        vk_ptr = vk.ctypes
-        # assign them to an arbitrary object to avoid invalid pointer
-        jengine_loc = ao_loc
-        Et_dm = dm
-    elif with_j: # call J-engine
-        jengine_loc = _make_j_engine_pair_locs(mol)
-        jvec = np.zeros((n_dm, jengine_loc[nbas*nbas]))
-        vj_ptr = jvec.ctypes
-        ctr_coef = _MD_ctr_coeffs(mol)
-        Et_dm = np.zeros_like(jvec)
-        if not mol.cart:
-            c2s = mol.cart2sph_coeff()
-            dm_cart = lib.einsum('xij,pi,qj->xpq', dms, c2s, c2s)
-            dm_cart = np.asarray(dm_cart, order='C')
-        else:
-            dm_cart = dms
-        ao_loc_cart = mol.ao_loc_nr(cart=True)
-        libvhf_boost.cache_Et_dot_dm(
-            Et_dm.ctypes, dm_cart.ctypes,
-            jengine_loc.ctypes, ao_loc_cart.ctypes, ctr_coef.ctypes,
-            mol._atm.ctypes, ctypes.c_int(mol.natm),
-            mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes)
+    is_complex = np.iscomplexobj(dms)
+    if is_complex:
+        dm_work = np.ascontiguousarray(
+            np.vstack((dms.real.reshape(-1, nao, nao), dms.imag.reshape(-1, nao, nao))),
+            dtype=np.float64,
+        )
+        hermi_eff = 0
     else:
-        return vj, vk
+        dm_work = np.ascontiguousarray(dms.reshape(-1, nao, nao), dtype=np.float64)
+        hermi_eff = int(hermi)
 
-    dm_cond = [lib.condense('absmax', x, ao_loc) for x in dms]
-    dm_cond = np.log(np.max(dm_cond, axis=0) + 1e-300)
-    q_cond = vhfopt.q_cond
+    n_dm = int(dm_work.shape[0])
+    vk_work = np.empty_like(dm_work)
+    stats = JKStats()
+    nthreads = int(lib.num_threads())
 
-    l_ctr_bas_loc = vhfopt.l_ctr_offsets
-    load_Et_cache, Et_offsets = _cache_E_tensor(mol, l_ctr_bas_loc)
+    rc = _lib.jk_build_k(
+        opt._ptr,
+        dm_work.ctypes.data,
+        vk_work.ctypes.data,
+        n_dm, nao, hermi_eff, tol, screening_mode,
+        nthreads, int(regime_override),
+        ctypes.byref(stats),
+    )
+    if rc != 0:
+        raise RuntimeError(f'jk_build_k failed with code {rc}')
 
-    log_cutoff = np.log(vhfopt.direct_scf_tol)
-    l_symb = [lib.param.ANGULAR[i] for i in vhfopt.uniq_l_ctr[:,0]]
-    n_groups = len(vhfopt.uniq_l_ctr)
-    fn = libvhf_boost.build_jk_simd
-
-    t1 = cput0
-    for i in range(n_groups):
-        for j in range(i+1):
-            ij_shls = (l_ctr_bas_loc[i], l_ctr_bas_loc[i+1],
-                       l_ctr_bas_loc[j], l_ctr_bas_loc[j+1])
-            Et_ij_cache = load_Et_cache(i, j)
-            for k in range(i+1):
-                for l in range(k+1):
-                    kl_shls = (l_ctr_bas_loc[k], l_ctr_bas_loc[k+1],
-                               l_ctr_bas_loc[l], l_ctr_bas_loc[l+1])
-                    Et_kl_cache = load_Et_cache(k, l)
-
-                    fn(vj_ptr, vk_ptr, dms.ctypes, Et_dm.ctypes, ctypes.c_int(n_dm),
-                       (ctypes.c_int*8)(*ij_shls, *kl_shls),
-                       ao_loc.ctypes, jengine_loc.ctypes,
-                       Et_ij_cache.ctypes, Et_kl_cache.ctypes, Et_offsets.ctypes,
-                       q_cond.ctypes, dm_cond.ctypes, ctypes.c_double(log_cutoff),
-                       mol._atm.ctypes, ctypes.c_int(mol.natm),
-                       mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes)
-                    t1 = log.timer_debug1(
-                            f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})', *t1)
-
-    if with_k:
-        vk[:,ao_idx[:,None],ao_idx] = vk + vk.transpose(0,2,1)
-        vk = vk.reshape(dm.shape)
-        vj[:,ao_idx[:,None],ao_idx] = vj + vj.transpose(0,2,1)
-        vj *= 2.
-        vj = vj.reshape(dm.shape)
+    if is_complex:
+        half = n_dm // 2
+        vk = (vk_work[:half] + 1j * vk_work[half:]).reshape(dm_shape)
+        if dm_dtype != np.complex128:
+            vk = vk.astype(dm_dtype, copy=False)
     else:
-        # The J-engine
-        nao_cart = ao_loc_cart[-1]
-        vj = np.zeros((n_dm, nao_cart, nao_cart))
-        libvhf_boost.jengine_dot_Et(
-            vj.ctypes, jvec.ctypes,
-            jengine_loc.ctypes, ao_loc_cart.ctypes, ctr_coef.ctypes,
-            mol._atm.ctypes, ctypes.c_int(mol.natm),
-            mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes)
-        if not mol.cart:
-            vj = lib.einsum('xpq,pi,qj->xij', vj, c2s, c2s)
-        # reorder vj and vk
-        vj[:,ao_idx[:,None],ao_idx] = vj + vj.transpose(0,2,1)
-        vj *= 2.
-        vj = vj.reshape(dm.shape)
-    log.timer('vj and vk', *cput0)
-    return vj, vk
+        vk = vk_work.reshape(dm_shape)
 
-def _get_jk(mf, mol=None, dm=None, hermi=1, with_j=True, with_k=True,
-            omega=None):
-    if omega is not None:
-        raise NotImplementedError
-    vhfopt = mf.opt.get(omega)
-    if vhfopt is None:
-        vhfopt = mf.opt[omega] = _VHFOpt(mol, mf.direct_scf_tol)
-        vhfopt.build()
+    if out is not None:
+        out[...] = vk
+        vk = out
 
-    vj, vk = get_jk(mol, dm, hermi, vhfopt, with_j, with_k, omega, verbose=log)
-    return vj, vk
+    return (None, vk, stats) if return_stats else (None, vk)
 
-# TODO: patch to hf.SCF.get_jk
-#from pyscf import scf
-#scf.hf.SCF.get_jk = _get_jk
 
-class _VHFOpt:
-    def __init__(self, mol, cutoff=1e-13):
-        self.mol = mol.copy()
-        self.direct_scf_tol = 1e-13
+def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
+          direct_scf_tol=None, out=None, **kwargs):
+    '''Compute direct full-Coulomb exchange matrix K.'''
+    res = get_jk(mol, dm, hermi=hermi, vhfopt=vhfopt, with_j=False, with_k=True,
+                 omega=omega, direct_scf_tol=direct_scf_tol, out=out, **kwargs)
+    return (res[1], res[2]) if kwargs.get('return_stats', False) else res[1]
 
-        self.uniq_l_ctr = None
-        self.l_ctr_offsets = None
-        self.ao_idx = None
-        self.q_cond = None
 
-    def build(self, group_size=GROUP_NAO, verbose=None):
-        mol = self.mol
-        log = logger.new_logger(mol, verbose)
-        cput0 = (logger.process_clock(), logger.perf_counter())
-        # Sort basis according to angular momentum and contraction patterns so
-        # as to group the basis functions to blocks in GPU kernel.
-        l_ctrs = mol._bas[:,[ANG_OF, NPRIM_OF, NCTR_OF]]
-        uniq_l_ctr, _, inv_idx, l_ctr_counts = np.unique(
-            l_ctrs, return_index=True, return_inverse=True, return_counts=True, axis=0)
+# ---------------------------------------------------------------------------
+# Monkey-patching pyscf.scf.hf.SCF.get_k only (no modifications to PySCF)
+# ---------------------------------------------------------------------------
+_orig_scf_get_k = None
 
-        # Limit the number of AOs in each group
-        uniq_l_ctr, l_ctr_counts = _split_l_ctr_groups(
-            uniq_l_ctr, l_ctr_counts, group_size)
-        self.uniq_l_ctr = uniq_l_ctr
-        self.l_ctr_offsets = np.append(0, np.cumsum(l_ctr_counts))
 
-        if mol.verbose >= logger.DEBUG:
-            log.debug('Number of shells for each [l, nprim, nctr] group')
-            for l_ctr, n in zip(uniq_l_ctr, l_ctr_counts):
-                log.debug('    %s : %s', l_ctr, n)
+def _can_use_direct_k(mf, mol, omega):
+    if (mol.omega if omega is None else omega) != 0:
+        return False
+    if 'get_jk' in mf.__dict__:
+        return False
+    if not has_supported_isa():
+        return False
+    if mol.nbas == 0 or mol.nao == 0:
+        return False
+    if np.any(mol._bas[:, ANG_OF] > 6):
+        return False
 
-        sorted_idx = np.argsort(inv_idx.ravel(), kind='stable').astype(np.int32)
-        # Sort contraction coefficients before updating self.mol
-        ao_loc = mol.ao_loc
-        nao = ao_loc[-1]
-        ao_idx = np.array_split(np.arange(nao), ao_loc[1:-1])
-        self.ao_idx = np.hstack([ao_idx[i] for i in sorted_idx])
+    # Check density fitting: fall back unless DF is disabled or only_dfj=True
+    with_df = getattr(mf, 'with_df', None)
+    if with_df is not None and not getattr(mf, 'only_dfj', False):
+        return False
 
-        # Sort basis inplace
-        mol._bas = mol._bas[sorted_idx]
+    # Allow only standard non-relativistic AO SCF get_jk implementations
+    cls_get_jk = type(mf).get_jk
+    allowed = (scf.hf.SCF.get_jk, scf.hf.RHF.get_jk, scf.uhf.UHF.get_jk, scf.ghf.GHF.get_jk)
+    if cls_get_jk not in allowed:
+        try:
+            from pyscf.df import df_jk
+            if cls_get_jk is df_jk._DFHF.get_jk and (not with_df or getattr(mf, 'only_dfj', False)):
+                pass
+            else:
+                return False
+        except Exception:
+            return False
 
-        # PTR_BAS_COORD is required by nr_contract_jk.c
-        mol._bas[:,PTR_BAS_COORD] = mol._atm[mol._bas[:,ATOM_OF],PTR_COORD]
+    # Respect RHF / UHF / GHF incore _eri and _is_mem_enough() behavior
+    if isinstance(mf, (scf.hf.RHF, scf.uhf.UHF, scf.ghf.GHF)):
+        if mf._eri is not None or mol.incore_anyway or mf._is_mem_enough():
+            return False
 
-        nbas = mol.nbas
-        ao_loc = mol.ao_loc
-        q_cond = np.empty((nbas,nbas))
-        intor = mol._add_suffix('int2e')
-        libcvhf.CVHFnr_int2e_q_cond(
-            getattr(libcvhf, intor), lib.c_null_ptr(),
-            q_cond.ctypes, ao_loc.ctypes,
-            mol._atm.ctypes, ctypes.c_int(mol.natm),
-            mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes)
+    return True
 
-        self.q_cond = np.log(q_cond + 1e-300)
-        log.timer('Initialize q_cond', *cput0)
-        return self
 
-def _split_l_ctr_groups(uniq_l_ctr, l_ctr_counts, group_size):
-    '''Splits l_ctr patterns into small groups with group_size the maximum
-    number of AOs in each group
-    '''
-    l = uniq_l_ctr[:,0]
-    nf = l * (l + 1) // 2
-    _l_ctrs = []
-    _l_ctr_counts = []
-    for l_ctr, counts in zip(uniq_l_ctr, l_ctr_counts):
-        l = l_ctr[0]
-        n_ctr = l_ctr[2]
-        nf = (l + 1) * (l + 2) // 2 * n_ctr
-        max_shells = max(group_size // nf, 2)
-        if counts <= max_shells:
-            _l_ctrs.append(l_ctr)
-            _l_ctr_counts.append(counts)
-            continue
+def _get_or_cache_scf_opt(mf, mol, tol):
+    vhfopt = mf._opt.get(None)
+    if vhfopt is not None:
+        return _resolve_opt(mol, vhfopt, tol)
+    cached = getattr(mf, '_direct_k_opt', None)
+    if isinstance(cached, DirectJKOpt) and cached.matches(mol):
+        return cached
+    opt = build_vhfopt(mol, direct_scf_tol=tol)
+    mf._direct_k_opt = opt
+    return opt
 
-        nsubs, remaining = counts.__divmod__(max_shells)
-        _l_ctrs.extend([l_ctr] * nsubs)
-        _l_ctr_counts.extend([max_shells] * nsubs)
-        if remaining > 0:
-            _l_ctrs.append(l_ctr)
-            _l_ctr_counts.append(remaining)
-    uniq_l_ctr = np.vstack(_l_ctrs)
-    l_ctr_counts = np.hstack(_l_ctr_counts)
-    return uniq_l_ctr, l_ctr_counts
 
-def _optimize_basis_contractions():
-    pass
+def _patched_scf_get_k(self, mol=None, dm=None, hermi=1, omega=None):
+    mol_eff = self.mol if mol is None else mol
+    if not _can_use_direct_k(self, mol_eff, omega):
+        return _orig_scf_get_k(self, mol, dm, hermi, omega=omega)
 
-def _make_j_engine_pair_locs(mol):
-    ls = mol._bas[:,ANG_OF]
-    nprim = mol._bas[:,NPRIM_OF]
-    lij = ls[:,None] + ls
-    nfij = (lij+1)*(lij+2)*(lij+3)//6
-    prim_pair_locs = np.append(0, np.cumsum((nfij*nprim[:,None]*nprim).ravel()))
-    return prim_pair_locs.astype(np.int32)
+    if dm is None:
+        dm = self.make_rdm1()
 
-def _MD_ctr_coeffs(mol):
-    nbas = mol.nbas
-    cs = [mol._libcint_ctr_coeff(i).ravel() for i in range(nbas)]
-    for i in range(nbas):
-        l = mol.bas_angular(i)
-        # Racah normalization, assuming angular part is normalized to unity
-        # Apply to s and p functions only, to make cartesian functions compatible
-        # with libcint results.
-        if l < 2:
-            cs[i] *= ((2*l+1)/(4*np.pi))**.5
-    return np.hstack(cs)
+    cpu0 = (logger.process_clock(), logger.perf_counter())
+    # Apply a 10x cushion to PySCF's per-quartet direct_scf_tol (default 1e-13 -> 1e-12)
+    # paired with the statistical 3*sqrt(M_unsigned) accumulation estimator.
+    tol = (10.0 * float(self.direct_scf_tol)) if self.direct_scf else 0.0
+    opt = _get_or_cache_scf_opt(self, mol_eff, tol)
 
-def _cache_E_tensor(mol, bas_loc, max_memory=ET_CACHE_MAXMEM):
-    nbas = mol.nbas
-    norm_cs = _MD_ctr_coeffs(mol)
-
-    if mol.cart:
-        fn = libvhf_boost.cache_Et_cart
+    if isinstance(self, scf.ghf.GHF):
+        def _jkbuild(m, d, h, wj, wk, om=None):
+            return get_jk(m, d, hermi=h, vhfopt=opt, with_j=False, with_k=True,
+                          omega=om, direct_scf_tol=tol, screening='statistical')
+        vk = scf.ghf.get_jk(mol_eff, dm, hermi=hermi, with_j=False, with_k=True,
+                            jkbuild=_jkbuild, omega=omega)[1]
     else:
-        fn = libvhf_boost.cache_Et_sph
+        vk = get_jk(mol_eff, dm, hermi=hermi, vhfopt=opt, with_j=False, with_k=True,
+                    omega=omega, direct_scf_tol=tol, screening='statistical')[1]
 
-    # Et size for each pair
-    ls = mol._bas[:,ANG_OF]
-    nprim = mol._bas[:,NPRIM_OF]
-    lij = ls[:,None] + ls
-    nfij = (lij+1)*(lij+2)*(lij+3)//6
-    ao_loc = mol.ao_loc
-    dims = ao_loc[1:] - ao_loc[:-1]
-    Et_size_table = dims[:,None]*dims * nfij*nprim[:,None]*nprim
-    sizes_for_cp = lib.condense('sum', Et_size_table, bas_loc)
-    cache_size = max(sizes_for_cp.max()*2, int(max_memory*1e6/8))
+    logger.timer(self, 'vj and vk', *cpu0)
+    return vk
 
-    Et_offsets = np.empty((nbas,nbas), dtype=np.int32)
-    _cache = {}
-    tot_size = 0
 
-    def load_Et_cache(groupi, groupj):
-        nonlocal tot_size
-        if (groupi, groupj) in _cache:
-            return _cache[groupi, groupj]
+def patch_pyscf():
+    global _orig_scf_get_k
+    if _orig_scf_get_k is None:
+        _orig_scf_get_k = scf.hf.SCF.get_k
+        scf.hf.SCF.get_k = _patched_scf_get_k
 
-        tot_size += sizes_for_cp[groupi,groupj]
-        while tot_size > cache_size:
-            # drop the most recently created Et
-            key, val = _cache.popitem()
-            tot_size -= val.size
-            val = None
 
-        Et_cache = _cache[groupi, groupj] = np.empty(sizes_for_cp[groupi,groupj])
-        shls_slice = (bas_loc[groupi], bas_loc[groupi+1],
-                      bas_loc[groupj], bas_loc[groupj+1])
-        fn(Et_cache.ctypes, Et_offsets.ctypes,
-           (ctypes.c_int*4)(*shls_slice), ao_loc.ctypes, norm_cs.ctypes,
-           mol._atm.ctypes, mol.natm, mol._bas.ctypes, nbas, mol._env.ctypes)
-        return Et_cache
-
-    return load_Et_cache, Et_offsets
+def unpatch_pyscf():
+    global _orig_scf_get_k
+    if _orig_scf_get_k is not None:
+        scf.hf.SCF.get_k = _orig_scf_get_k
+        _orig_scf_get_k = None
