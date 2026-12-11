@@ -71,6 +71,12 @@ else()
   target_link_options(vhf_boost PRIVATE -Wl,--gc-sections -Wl,-s)
 endif()
 
-set_target_properties(vhf_boost PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
+if(NOT SKBUILD)
+  set_target_properties(vhf_boost PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../pyscf_boost/_lib"
+  )
+endif()
+
+install(TARGETS vhf_boost
+  LIBRARY DESTINATION pyscf_boost/_lib
 )

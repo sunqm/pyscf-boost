@@ -5,6 +5,8 @@ __pycache__/
 
 # C extensions
 *.so
+*.dylib
+pyscf_boost/_lib/
 
 # Distribution / packaging
 .Python

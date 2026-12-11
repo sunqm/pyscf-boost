@@ -1,26 +1,16 @@
 import ctypes
-import os
 import numpy as np
 from pyscf import lib
 from pyscf.gto import ANG_OF
-from pyscf.lib import logger
-from pyscf import scf
+
+from pyscf_boost.misc import active_isa, active_isa_code, has_supported_isa, load_library
 
 __all__ = [
-    'DirectJKOpt',
-    'JKStats',
-    'build_vhfopt',
     'get_jk',
     'get_k',
-    'has_supported_isa',
-    'active_isa',
-    'patch_pyscf',
-    'unpatch_pyscf',
 ]
 
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_LIB_PATH = os.path.join(_REPO_ROOT, 'pyscf', 'lib', 'libvhf_boost.so')
-_lib = ctypes.CDLL(_LIB_PATH)
+_lib = load_library('libvhf_boost')
 
 
 class JKStats(ctypes.Structure):
@@ -37,17 +27,11 @@ class JKStats(ctypes.Structure):
     ]
 
 
-_lib.jk_has_supported_isa.argtypes = []
-_lib.jk_has_supported_isa.restype = ctypes.c_int
-
-_lib.jk_active_isa.argtypes = []
-_lib.jk_active_isa.restype = ctypes.c_int
-
 _lib.jk_create_vhfopt.argtypes = [
     ctypes.c_int, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_void_p,
-    ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int,
 ]
 _lib.jk_create_vhfopt.restype = ctypes.c_void_p
 
@@ -66,22 +50,13 @@ _lib.jk_inspect_vhfopt.restype = None
 _lib.jk_build_k.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
-    ctypes.c_int, ctypes.c_int, ctypes.POINTER(JKStats),
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(JKStats),
 ]
 _lib.jk_build_k.restype = ctypes.c_int
 
 # Tier-3 refinement defaults (calibrated in Stage F: both §9.1 sp fusion and §9.2 L2 sort retained)
 DEFAULT_ENABLE_SP_FUSION = True
 DEFAULT_ENABLE_SPATIAL_SORT = True
-
-
-def has_supported_isa():
-    return bool(_lib.jk_has_supported_isa())
-
-
-def active_isa():
-    code = _lib.jk_active_isa()
-    return {0: 'none', 1: 'avx2', 2: 'avx512'}.get(code, 'unknown')
 
 
 def _mol_fingerprint(mol):
@@ -122,6 +97,7 @@ class DirectJKOpt:
             int(l2_bytes_override),
             1 if enable_sp_fusion else 0,
             1 if enable_spatial_sort else 0,
+            int(active_isa_code()),
         )
         if not self._ptr:
             raise RuntimeError('Failed to create DirectJKOpt')
@@ -253,7 +229,7 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
         dm_work.ctypes.data,
         vk_work.ctypes.data,
         n_dm, nao, hermi_eff, tol, screening_mode,
-        nthreads, int(regime_override),
+        nthreads, int(regime_override), int(active_isa_code()),
         ctypes.byref(stats),
     )
     if rc != 0:
@@ -280,101 +256,3 @@ def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
     res = get_jk(mol, dm, hermi=hermi, vhfopt=vhfopt, with_j=False, with_k=True,
                  omega=omega, direct_scf_tol=direct_scf_tol, out=out, **kwargs)
     return (res[1], res[2]) if kwargs.get('return_stats', False) else res[1]
-
-
-# ---------------------------------------------------------------------------
-# Monkey-patching pyscf.scf.hf.SCF.get_k only (no modifications to PySCF)
-# ---------------------------------------------------------------------------
-_orig_scf_get_k = None
-
-
-def _can_use_direct_k(mf, mol, omega):
-    if (mol.omega if omega is None else omega) != 0:
-        return False
-    if 'get_jk' in mf.__dict__:
-        return False
-    if not has_supported_isa():
-        return False
-    if mol.nbas == 0 or mol.nao == 0:
-        return False
-    if np.any(mol._bas[:, ANG_OF] > 6):
-        return False
-
-    # Check density fitting: fall back unless DF is disabled or only_dfj=True
-    with_df = getattr(mf, 'with_df', None)
-    if with_df is not None and not getattr(mf, 'only_dfj', False):
-        return False
-
-    # Allow only standard non-relativistic AO SCF get_jk implementations
-    cls_get_jk = type(mf).get_jk
-    allowed = (scf.hf.SCF.get_jk, scf.hf.RHF.get_jk, scf.uhf.UHF.get_jk, scf.ghf.GHF.get_jk)
-    if cls_get_jk not in allowed:
-        try:
-            from pyscf.df import df_jk
-            if cls_get_jk is df_jk._DFHF.get_jk and (not with_df or getattr(mf, 'only_dfj', False)):
-                pass
-            else:
-                return False
-        except Exception:
-            return False
-
-    # Respect RHF / UHF / GHF incore _eri and _is_mem_enough() behavior
-    if isinstance(mf, (scf.hf.RHF, scf.uhf.UHF, scf.ghf.GHF)):
-        if mf._eri is not None or mol.incore_anyway or mf._is_mem_enough():
-            return False
-
-    return True
-
-
-def _get_or_cache_scf_opt(mf, mol, tol):
-    vhfopt = mf._opt.get(None)
-    if vhfopt is not None:
-        return _resolve_opt(mol, vhfopt, tol)
-    cached = getattr(mf, '_direct_k_opt', None)
-    if isinstance(cached, DirectJKOpt) and cached.matches(mol):
-        return cached
-    opt = build_vhfopt(mol, direct_scf_tol=tol)
-    mf._direct_k_opt = opt
-    return opt
-
-
-def _patched_scf_get_k(self, mol=None, dm=None, hermi=1, omega=None):
-    mol_eff = self.mol if mol is None else mol
-    if not _can_use_direct_k(self, mol_eff, omega):
-        return _orig_scf_get_k(self, mol, dm, hermi, omega=omega)
-
-    if dm is None:
-        dm = self.make_rdm1()
-
-    cpu0 = (logger.process_clock(), logger.perf_counter())
-    # Apply a 10x cushion to PySCF's per-quartet direct_scf_tol (default 1e-13 -> 1e-12)
-    # paired with the statistical 3*sqrt(M_unsigned) accumulation estimator.
-    tol = (10.0 * float(self.direct_scf_tol)) if self.direct_scf else 0.0
-    opt = _get_or_cache_scf_opt(self, mol_eff, tol)
-
-    if isinstance(self, scf.ghf.GHF):
-        def _jkbuild(m, d, h, wj, wk, om=None):
-            return get_jk(m, d, hermi=h, vhfopt=opt, with_j=False, with_k=True,
-                          omega=om, direct_scf_tol=tol, screening='statistical')
-        vk = scf.ghf.get_jk(mol_eff, dm, hermi=hermi, with_j=False, with_k=True,
-                            jkbuild=_jkbuild, omega=omega)[1]
-    else:
-        vk = get_jk(mol_eff, dm, hermi=hermi, vhfopt=opt, with_j=False, with_k=True,
-                    omega=omega, direct_scf_tol=tol, screening='statistical')[1]
-
-    logger.timer(self, 'vj and vk', *cpu0)
-    return vk
-
-
-def patch_pyscf():
-    global _orig_scf_get_k
-    if _orig_scf_get_k is None:
-        _orig_scf_get_k = scf.hf.SCF.get_k
-        scf.hf.SCF.get_k = _patched_scf_get_k
-
-
-def unpatch_pyscf():
-    global _orig_scf_get_k
-    if _orig_scf_get_k is not None:
-        scf.hf.SCF.get_k = _orig_scf_get_k
-        _orig_scf_get_k = None

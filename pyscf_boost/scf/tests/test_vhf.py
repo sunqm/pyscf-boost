@@ -1,15 +1,12 @@
-import os
 import sys
-
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if REPO_ROOT not in sys.path:
-    sys.path.append(REPO_ROOT)
 
 import numpy as np
 from pyscf import gto, lib, scf
 
-import pyscf_boost
-from pyscf_boost import DirectJKOpt, build_vhfopt, get_jk, get_k, patch_pyscf, unpatch_pyscf
+_original_scf_get_k = scf.hf.SCF.get_k
+
+from pyscf_boost import misc
+from pyscf_boost.scf.vhf import build_vhfopt, get_k
 
 
 def _ref_k(mol, dm, hermi=1):
@@ -111,53 +108,70 @@ def test_monkey_patch_and_fallbacks():
     dm = 0.5 * (dm + dm.T)
     ref = _ref_k(mol, dm, hermi=1)
 
-    # 1. Direct SCF.get_k forwards to pyscf_boost
-    mf = scf.hf.SCF(mol)
-    mf.direct_scf_tol = 1e-13
-    vk = mf.get_k(mol, dm)
-    assert hasattr(mf, '_direct_k_opt')
-    assert np.max(np.abs(vk - ref)) < 1e-12
+    assert scf.hf.SCF.get_k is _original_scf_get_k
+    already_imported = 'pyscf_boost.patch_pyscf' in sys.modules
+    import pyscf_boost.patch_pyscf as patch_pyscf
+    if not already_imported:
+        assert scf.hf.SCF.get_k is not _original_scf_get_k
+    patch_pyscf.enable()
+    try:
+        assert scf.hf.SCF.get_k is not _original_scf_get_k
 
-    # 2. RHF with large max_memory respects _is_mem_enough() (incore)
-    mf_inc = scf.RHF(mol)
-    mf_inc.max_memory = 10000
-    vk_inc = mf_inc.get_k(mol, dm)
-    assert not hasattr(mf_inc, '_direct_k_opt')
-    assert mf_inc._eri is not None
-    assert np.max(np.abs(vk_inc - ref)) < 1e-12
+        # 1. Direct SCF.get_k forwards to pyscf_boost
+        mf = scf.hf.SCF(mol)
+        mf.direct_scf_tol = 1e-13
+        vk = mf.get_k(mol, dm)
+        assert hasattr(mf, '_direct_k_opt')
+        assert np.max(np.abs(vk - ref)) < 1e-12
 
-    # 3. Direct RHF (max_memory=0) forwards to pyscf_boost
-    mf_dir = scf.RHF(mol)
-    mf_dir.max_memory = 0
-    vk_dir = mf_dir.get_k(mol, dm)
-    assert hasattr(mf_dir, '_direct_k_opt')
-    assert np.max(np.abs(vk_dir - ref)) < 1e-12
+        # 2. RHF with large max_memory respects _is_mem_enough() (incore)
+        mf_inc = scf.RHF(mol)
+        mf_inc.max_memory = 10000
+        vk_inc = mf_inc.get_k(mol, dm)
+        assert not hasattr(mf_inc, '_direct_k_opt')
+        assert mf_inc._eri is not None
+        assert np.max(np.abs(vk_inc - ref)) < 1e-12
 
-    # 4. Unsupported omega falls back cleanly
-    vk_lr = mf_dir.get_k(mol, dm, omega=0.3)
-    _, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False, with_k=True, omega=0.3)
-    assert np.max(np.abs(vk_lr - vk_lr_ref)) < 1e-12
+        # 3. Direct RHF (max_memory=0) forwards to pyscf_boost
+        mf_dir = scf.RHF(mol)
+        mf_dir.max_memory = 0
+        vk_dir = mf_dir.get_k(mol, dm)
+        assert hasattr(mf_dir, '_direct_k_opt')
+        assert np.max(np.abs(vk_dir - ref)) < 1e-12
 
-    # 5. Density fitting falls back cleanly
-    mf_df = scf.RHF(mol).density_fit()
-    mf_df.max_memory = 0
-    vk_df = mf_df.get_k(mol, dm)
-    assert not hasattr(mf_df, '_direct_k_opt')
-    assert vk_df.shape == dm.shape
+        # 4. Unsupported omega falls back cleanly
+        vk_lr = mf_dir.get_k(mol, dm, omega=0.3)
+        _, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False, with_k=True, omega=0.3)
+        assert np.max(np.abs(vk_lr - vk_lr_ref)) < 1e-12
+
+        # 5. Density fitting falls back cleanly
+        mf_df = scf.RHF(mol).density_fit()
+        mf_df.max_memory = 0
+        vk_df = mf_df.get_k(mol, dm)
+        assert not hasattr(mf_df, '_direct_k_opt')
+        assert vk_df.shape == dm.shape
+    finally:
+        patch_pyscf.disable()
+        patch_pyscf.disable()
+    assert scf.hf.SCF.get_k is _original_scf_get_k
 
 
-def test_dual_isa_and_smp_regimes():
+def test_smp_regimes_and_screening():
     mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='cc-pvtz', unit='B')
     rng = np.random.default_rng(19)
     dm = rng.standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
 
-    os.environ['PYSCF_JK_ISA'] = 'avx2'
-    k_avx2 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
-    os.environ['PYSCF_JK_ISA'] = 'avx512'
-    k_avx512 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
-    os.environ.pop('PYSCF_JK_ISA', None)
-    assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
+    orig_isa = misc.ISA
+    try:
+        misc.ISA = 'avx2'
+        k_avx2 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+        if misc.host_isa() == 'avx512':
+            misc.ISA = 'avx512'
+            k_avx512 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+            assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
+    finally:
+        misc.ISA = orig_isa
 
     opt = build_vhfopt(mol, direct_scf_tol=1e-11)
     lib.num_threads(1)
@@ -184,12 +198,3 @@ def test_dual_isa_and_smp_regimes():
         assert np.max(np.abs(ks - k0)) <= tol
         assert st_s1.surviving_quartets == st_s4.surviving_quartets
         assert st_s4.surviving_quartets <= st_c1.surviving_quartets
-
-
-if __name__ == '__main__':
-    test_get_k_sph_and_cart()
-    test_high_l_ghi()
-    test_high_l_gen_ctr()
-    test_monkey_patch_and_fallbacks()
-    test_dual_isa_and_smp_regimes()
-    print('ALL test_vhf.py TESTS PASSED!')
