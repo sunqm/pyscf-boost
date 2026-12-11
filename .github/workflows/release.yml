@@ -2,12 +2,42 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["pyscf_boost/__init__.py"]
   workflow_dispatch:
 
 jobs:
+  check_version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if version tag already exists
+        id: ver
+        shell: bash
+        run: |
+          VERSION=$(python3 -c "import re; m = re.search(r'^__version__\s*=\s*[\x27\"]([^\x27\"]+)[\x27\"]', open('pyscf_boost/__init__.py').read(), re.M); assert m, 'version not found'; print(m.group(1))")
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version ${TAG} detected."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build_wheels:
     name: Build wheels (${{ matrix.os }})
+    needs: [check_version]
+    if: needs.check_version.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,6 +62,8 @@ jobs:
 
   build_sdist:
     name: Build sdist
+    needs: [check_version]
+    if: needs.check_version.outputs.should_release == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,8 +79,8 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [build_wheels, build_sdist]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check_version, build_wheels, build_sdist]
+    if: needs.check_version.outputs.should_release == 'true' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,6 +96,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.check_version.outputs.tag }}
+          name: ${{ needs.check_version.outputs.tag }}
           files: dist/*
           generate_release_notes: true
 
