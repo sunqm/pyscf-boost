@@ -1,4 +1,4 @@
-# Portable dual-ISA (AVX2+FMA3 & AVX-512) direct K library.
+# Portable dual-ISA (AVX2+FMA3 & AVX-512) direct J/K library.
 # Strictly zero -march=native; -fstrict-overflow placed last on every TU.
 
 set(VHF_BASELINE_SRCS
@@ -6,6 +6,12 @@ set(VHF_BASELINE_SRCS
 )
 
 set(VHF_SHARED_AVX2_SRCS
+  fmt.c
+  md_tensors.c
+  md_pairdata.c
+  md_contract_jk.c
+  md_contract_jk_simd.c
+  jk_driver.c
   generated/special_tables.cpp
   hrr_sph.cpp
   k_contract_sph.cpp

@@ -6,12 +6,30 @@ from pyscf import gto, lib, scf
 _original_scf_get_k = scf.hf.SCF.get_k
 
 from pyscf_boost import misc
-from pyscf_boost.scf.vhf import build_vhfopt, get_k
+from pyscf_boost.scf.vhf import build_vhfopt, get_jk, get_k
 
 
 def _ref_k(mol, dm, hermi=1):
     _, vk = scf.hf.get_jk(mol, dm, hermi=hermi, vhfopt=None, with_j=False, with_k=True)
     return vk
+
+
+def test_md_j():
+    rng = np.random.default_rng(5)
+    for basis, cart in [('sto-3g', False), ('cc-pvdz', False), ('cc-pvdz', True)]:
+        mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11',
+                    basis=basis, cart=cart, unit='B')
+        shape = (2, mol.nao, mol.nao)
+        dm = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+        ref_j, ref_k = scf.hf.get_jk(mol, dm, hermi=0)
+        vj, vk = get_jk(mol, dm, hermi=0, with_j=True, direct_scf_tol=0)
+        assert np.max(np.abs(vj - ref_j)) < 1e-12
+        assert np.max(np.abs(vk - ref_k)) < 1e-12
+
+        d = dm[0].real
+        vj, vk = get_jk(mol, (d + d.T) * .5, with_j=True, with_k=False)
+        assert vk is None
+        assert np.max(np.abs(vj - ref_j[0].real)) < 1e-12
 
 
 def test_get_k_sph_and_cart():
