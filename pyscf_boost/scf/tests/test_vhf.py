@@ -32,6 +32,32 @@ def test_md_j():
         assert np.max(np.abs(vj - ref_j[0].real)) < 1e-12
 
 
+def test_md_j_screening_and_threads():
+    # Shared s/p exponents, general contractions and high-order R tensors.
+    mol = gto.M(atom='He1 0 0 0; He 1 2 0; He 8 0 0; He 14 2 1', unit='B',
+                basis={'He1': [[0, [2., .3, .5], [.5, .2, .7]],
+                               [1, [2., .4], [.5, .8]], [4, [.8, 1.]]],
+                       'He': 'cc-pvdz'})
+    dm = np.random.default_rng(29).standard_normal((mol.nao, mol.nao))
+    ref = scf.hf.get_jk(mol, dm, hermi=0, with_k=False)[0]
+    # J is translation invariant even far from the coordinate origin.
+    mol.set_geom_(mol.atom_coords() + 5000., unit='B')
+    orig_isa = misc.ISA
+    try:
+        for isa in ('avx2', 'avx512'):
+            if isa == 'avx512' and misc.host_isa() != 'avx512':
+                continue
+            misc.ISA = isa
+            for threads in (1, 4):
+                with lib.with_omp_threads(threads):
+                    for tol in (0., 1e-13, 1e-11):
+                        j, _ = get_jk(mol, dm, hermi=0, with_j=True, with_k=False,
+                                      direct_scf_tol=tol)
+                        assert np.max(np.abs(j-ref)) < max(1e-12, 30*tol)
+    finally:
+        misc.ISA = orig_isa
+
+
 def test_get_k_sph_and_cart():
     mol = gto.M(
         atom='''

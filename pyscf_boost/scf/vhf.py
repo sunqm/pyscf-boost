@@ -1,8 +1,8 @@
 import ctypes
 import numpy as np
+from scipy.sparse import csr_matrix
 from pyscf import lib
-from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, NPRIM_OF, PTR_COORD
-from pyscf.scf import _vhf
+from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, PTR_COORD, cart2sph
 
 from pyscf_boost.misc import active_isa, active_isa_code, has_supported_isa, load_library
 
@@ -165,66 +165,62 @@ _SCREENING_MODES = {
 
 
 _lib.md_build_j.argtypes = [
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+    ctypes.c_double, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
 ]
+_lib.md_build_j_avx512.argtypes = _lib.md_build_j.argtypes
 
 
 def _get_j(mol, dms, tol):
-    # SIMD lanes share angular momenta and primitive counts.
-    patterns = mol._bas[:, [ANG_OF, NPRIM_OF, NCTR_OF]]
-    _, inverse, counts = np.unique(patterns, axis=0, return_inverse=True, return_counts=True)
-    order = np.argsort(inverse.ravel(), kind='stable')
-    groups = np.append(0, counts.cumsum()).astype(np.int32)
-    shells = np.split(np.arange(mol.nao), mol.ao_loc[1:-1])
-    ao_idx = np.hstack([shells[i] for i in order])
-    mol = mol.copy()
-    mol._bas = mol._bas[order]
-    mol._bas[:, 7] = mol._atm[mol._bas[:, ATOM_OF], PTR_COORD]
-
+    build_j = _lib.md_build_j_avx512 if active_isa_code() == 2 else _lib.md_build_j
+    bas = mol._bas.copy()
+    bas[:, 7] = mol._atm[bas[:, ATOM_OF], PTR_COORD]
+    # Subtract a common origin before forming Gaussian product centers.
+    # Otherwise large absolute coordinates lose accuracy in the E shifts.
+    env = mol._env.copy()
+    xyz = mol._atm[:, PTR_COORD, None] + np.arange(3)
+    env[xyz] -= env[xyz[0]]
     ls = mol._bas[:, ANG_OF]
-    nprim = mol._bas[:, NPRIM_OF]
-    lij = ls[:, None] + ls
-    nf = (lij+1)*(lij+2)*(lij+3)//6
-    pair_loc = np.append(0, (nf*nprim[:, None]*nprim).cumsum())
-    if pair_loc[-1] > np.iinfo(np.int32).max:
-        raise OverflowError('MD J pair offsets exceed the SIMD index range')
-    pair_loc = pair_loc.astype(np.int32)
-    coeff = []
-    for i, l in enumerate(ls):
-        c = mol._libcint_ctr_coeff(i)
-        if l < 2:
-            c = c * np.sqrt((2*l+1)/(4*np.pi))
-        coeff.append(c.ravel())
-    coeff = np.hstack(coeff)
-
-    ao_loc = mol.ao_loc
     cart_loc = mol.ao_loc_nr(cart=True)
-    if not mol.cart:
-        c2s = mol.cart2sph_coeff()
-    q_cond = _vhf._VHFOpt(mol, 'int2e', qcondname='CVHFnr_int2e_q_cond').q_cond
-    q_cond = np.log(q_cond + 1e-300)
-    cutoff = np.log(tol) if tol > 0 else -np.inf
+    c2s_norm = np.ones(ls.max()+1)
+    c2s = None
+    if not mol.cart and ls.max() >= 2:
+        # Assemble only the nonzero entries of equal-order shell blocks.
+        orders = np.repeat(ls, bas[:, NCTR_OF])
+        nc = (orders+1)*(orders+2)//2
+        ns = 2*orders+1
+        cart0 = nc.cumsum() - nc
+        sph0 = ns.cumsum() - ns
+        rows, cols, values = [], [], []
+        for l in np.unique(orders):
+            c = cart2sph(l, normalized='sp')
+            c2s_norm[l] = np.abs(c).sum(axis=0).max()
+            i, j = np.nonzero(c)
+            mask = orders == l
+            ix = cart0[mask, None] + i
+            rows.append(ix.ravel())
+            cols.append((sph0[mask, None] + j).ravel())
+            values.append(np.broadcast_to(c[i, j], ix.shape).ravel())
+        c2s = csr_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
+                         shape=(cart_loc[-1], mol.nao))
     vj = np.empty_like(dms)
     for n, dm in enumerate(dms):
         # Only the transpose-symmetric part contributes to J.
         dm = (dm + dm.T) * .5
-        dm = dm[ao_idx[:, None], ao_idx]
-        dm_cond = np.log(lib.condense('absmax', dm, ao_loc) + 1e-300)
-        if not mol.cart:
+        if c2s is not None:
             dm = c2s @ dm @ c2s.T
         j = np.zeros_like(dm)
-        rc = _lib.md_build_j(
-            j.ctypes.data, dm.ctypes.data, groups.ctypes.data, len(counts),
-            cart_loc.ctypes.data, pair_loc.ctypes.data, coeff.ctypes.data,
-            q_cond.ctypes.data, dm_cond.ctypes.data, cutoff,
-            mol._bas.ctypes.data, mol.nbas, mol._env.ctypes.data)
+        rc = build_j(
+            j.ctypes.data, dm.ctypes.data,
+            cart_loc.ctypes.data, c2s_norm.ctypes.data, tol,
+            bas.ctypes.data, mol.nbas, env.ctypes.data, lib.num_threads())
+        if rc == -2:
+            raise OverflowError('MD J pair offsets exceed the SIMD index range')
         if rc:
             raise MemoryError('MD J workspace allocation failed')
-        if not mol.cart:
+        if c2s is not None:
             j = c2s.T @ j @ c2s
-        vj[n, ao_idx[:, None], ao_idx] = 2 * (j + j.T)
+        vj[n] = 2 * (j + j.T)
     return vj
 
 

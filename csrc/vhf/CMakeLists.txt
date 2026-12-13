@@ -6,12 +6,7 @@ set(VHF_BASELINE_SRCS
 )
 
 set(VHF_SHARED_AVX2_SRCS
-  fmt.c
-  md_tensors.c
-  md_pairdata.c
-  md_contract_jk.c
-  md_contract_jk_simd.c
-  jk_driver.c
+  md_pairdata.cpp
   generated/special_tables.cpp
   hrr_sph.cpp
   k_contract_sph.cpp
@@ -34,7 +29,13 @@ set(VHF_AVX512_SRCS
   driver_avx512.cpp
 )
 
+set(MD_SRCS md_tensors.cpp md_contract_j.cpp md_driver.cpp)
+add_library(md_avx2 OBJECT ${MD_SRCS})
+add_library(md_avx512 OBJECT ${MD_SRCS})
+
 add_library(vhf_boost SHARED
+  $<TARGET_OBJECTS:md_avx2>
+  $<TARGET_OBJECTS:md_avx512>
   ${VHF_BASELINE_SRCS}
   ${VHF_SHARED_AVX2_SRCS}
   ${VHF_AVX2_SRCS}
@@ -58,6 +59,12 @@ set(FLAGS_AVX512
   -fno-math-errno -fno-trapping-math -ffp-contract=fast
   -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
 )
+
+target_link_libraries(md_avx2 PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(md_avx512 PRIVATE OpenMP::OpenMP_CXX)
+
+target_compile_options(md_avx2 PRIVATE ${FLAGS_AVX2} -mtune=skylake)
+target_compile_options(md_avx512 PRIVATE ${FLAGS_AVX512} -mtune=skylake-avx512)
 
 set_source_files_properties(${VHF_BASELINE_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_BASELINE}")
 set_source_files_properties(${VHF_SHARED_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX2}")

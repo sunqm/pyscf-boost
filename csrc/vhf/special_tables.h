@@ -3,12 +3,13 @@
 
 namespace jk_tables {
 
-constexpr int kBoysGridPts = 721;
-constexpr int kBoysGridStride = 24;
+constexpr int kBoysGridPts = 897;
+constexpr int kBoysGridStride = 16;
 constexpr double kBoysGridStep = 0.0625;
 constexpr double kBoysAsymX = 45.0;
 
-alignas(64) extern const double kBoysGrid[721][24];
+alignas(64) extern const double kBoysGrid[897][16];
+alignas(64) extern const double kBoysGridHigh[721][8];
 alignas(64) extern const double kBoysAsymHi[13];
 alignas(64) extern const double kBoysAsymLo[13];
 alignas(64) extern const double kBoysTailCutoff[13];

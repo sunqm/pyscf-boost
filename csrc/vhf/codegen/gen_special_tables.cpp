@@ -213,11 +213,12 @@ int main(int argc, char** argv) {
     hdr << "#pragma once\n"
         << "#include <cstddef>\n\n"
         << "namespace jk_tables {\n\n"
-        << "constexpr int kBoysGridPts = 721;\n"
-        << "constexpr int kBoysGridStride = 24;\n"
+        << "constexpr int kBoysGridPts = 897;\n"
+        << "constexpr int kBoysGridStride = 16;\n"
         << "constexpr double kBoysGridStep = 0.0625;\n"
         << "constexpr double kBoysAsymX = 45.0;\n\n"
-        << "alignas(64) extern const double kBoysGrid[721][24];\n"
+        << "alignas(64) extern const double kBoysGrid[897][16];\n"
+        << "alignas(64) extern const double kBoysGridHigh[721][8];\n"
         << "alignas(64) extern const double kBoysAsymHi[13];\n"
         << "alignas(64) extern const double kBoysAsymLo[13];\n"
         << "alignas(64) extern const double kBoysTailCutoff[13];\n\n"
@@ -242,19 +243,23 @@ int main(int argc, char** argv) {
         << "#include \"../special_tables.h\"\n\n"
         << "namespace jk_tables {\n\n";
 
-    // 1. Boys Grid [721][24]
-    cpp << "alignas(64) const double kBoysGrid[721][24] = {\n";
-    for (int k = 0; k <= 720; ++k) {
-        __float128 t = 0.0625q * (__float128)k;
-        __float128 F[20];
-        boys_q128(19, t, F);
-        cpp << "  {";
-        for (int m = 0; m < 20; ++m) {
-            cpp << fmt_double((double)F[m]) << ",";
+    // 1. Keep F0..F15 in two cache lines. Only orders 9..12 need
+    // F16..F19, and only the low-order MD rows use 45 < t <= 56.
+    auto write_grid = [&](const char* name, int last, int first_m, int end_m) {
+        cpp << "alignas(64) const double " << name << "[" << last+1 << "]["
+            << (first_m == 0 ? 16 : 8) << "] = {\n";
+        for (int k = 0; k <= last; ++k) {
+            __float128 F[20];
+            boys_q128(19, 0.0625q * k, F);
+            cpp << "  {";
+            for (int m = first_m; m < end_m; ++m)
+                cpp << fmt_double((double)F[m]) << ",";
+            cpp << "},\n";
         }
-        cpp << "0.0,0.0,0.0,0.0},\n";
-    }
-    cpp << "};\n\n";
+        cpp << "};\n\n";
+    };
+    write_grid("kBoysGrid", 896, 0, 16);
+    write_grid("kBoysGridHigh", 720, 16, 20);
 
     // 2. Boys Asymptotic double-double constants: 0.5 * sqrt(pi) * (2m-1)!! / 2^m
     double asym_hi[13], asym_lo[13];

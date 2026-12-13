@@ -300,7 +300,7 @@ static inline Vec v_exp_neg(Vec ta) {
     return v_mul(p, v_pow2_neg_k(k_f, ta));
 }
 
-template <int MAX_M>
+template <int MAX_M, bool ShortRow = false>
 static inline void eval_boys_grid(Vec tg, Vec* __restrict__ dst) {
     const Vec scaled = v_mul(tg, v_set1(16.0));
     alignas(32) int32_t grid[kSimdW];
@@ -317,16 +317,39 @@ static inline void eval_boys_grid(Vec tg, Vec* __restrict__ dst) {
 
     // Adjacent Taylor polynomials share seven Boys values at the grid point.
     // Load each row in contiguous blocks, then reuse its values across orders.
-    constexpr int count = ((MAX_M + 8 + kSimdW - 1) / kSimdW) * kSimdW;
-    static_assert(count <= sizeof(jk_tables::kBoysGrid[0]) / sizeof(double));
-    Vec f[count];
+    constexpr int count = ShortRow ? 8 : ((MAX_M + 8 + kSimdW - 1) / kSimdW) * kSimdW;
+    static_assert(MAX_M <= 12);
+    Vec f[ShortRow ? MAX_M + 8 : count];
     for (int i = 0; i < count; i += kSimdW) {
         for (int lane = 0; lane < kSimdW; ++lane)
-            f[i + lane] = v_loadu(jk_tables::kBoysGrid[grid[lane]] + i);
+            f[i + lane] = i < jk_tables::kBoysGridStride
+                ? v_loadu(jk_tables::kBoysGrid[grid[lane]] + i)
+                : v_loadu(jk_tables::kBoysGridHigh[grid[lane]] + i - jk_tables::kBoysGridStride);
 #if JK_SIMD_WIDTH == 8
         v_transpose8x8(f[i], f[i + 1], f[i + 2], f[i + 3], f[i + 4], f[i + 5], f[i + 6], f[i + 7]);
 #else
         v_transpose4x4(f[i], f[i + 1], f[i + 2], f[i + 3]);
+#endif
+    }
+    if constexpr (ShortRow) {
+        // Read one cache line per grid point in the lowest-order MD rows.
+        static_assert(MAX_M == 1 || (MAX_M == 2 && kSimdW == 8));
+        if constexpr (MAX_M == 1) {
+            // F8 enters only the delta^7/7! term. Its ratio to F7 at
+            // zero keeps the relative correction to F1 below 2e-17.
+            f[8] = f[7] * (15./17.);
+        }
+#if JK_SIMD_WIDTH == 8
+        else {
+            // x(F8-F7) = 7.5 F7 - 6.5 F6. The factor multiplying F8 is
+            // at most (1/32)^6/6!, so a 14-bit reciprocal suffices.
+            Vec x = center * .0625;
+            Vec r = _mm512_rcp14_pd(v_max(x, v_set1(.0625)));
+            Vec f8 = f[7] + (7.5*f[7] - 6.5*f[6])*r;
+            f[8] = v_blend(f8, v_set1(1./17.), v_cmp_lt(x, v_set1(.0625)));
+            // Use the ratio of successive differences at zero for F9.
+            f[9] = f[8] + (f[8]-f[7]) * (15./19.);
+        }
 #endif
     }
     for (int m = 0; m <= MAX_M; ++m) {
