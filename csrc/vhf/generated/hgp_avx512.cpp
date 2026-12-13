@@ -6,7 +6,7 @@
 namespace jk_avx512 {
 
 template <bool Accum>
-static inline void hgp_core_0000(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_0000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -17,28 +17,29 @@ static inline void hgp_core_0000(const PrimLaneBatch& in, Vec* __restrict__ acc,
     (void)rp;
     const Vec n0 = F[0];
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n0);
     } else {
-        (void)acc;
-        alignas(64) double tmp[8];
-        v_storeu(tmp, n0);
-        for (int l = 0; l < 8; ++l) lane_out[l * std::ptrdiff_t(lane_stride) + 0] = tmp[l];
+        acc[0] = n0;
     }
 }
 
+void hgp_init_0000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_0000<false>(in, acc);
+}
 void hgp_accum_0000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_0000<true>(in, acc, nullptr, 0);
+    hgp_core_0000<true>(in, acc);
 }
 void hgp_eval_0000(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_0000<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[1];
+    hgp_core_0000<false>(in, acc);
+    v_unpack_lanes(acc, lane_out, lane_stride, 1);
 }
 void hgp_q1_0000(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_0000(in.base, lane_out, lane_stride);
 }
 
 template <bool Accum>
-static inline void hgp_core_1000(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -60,22 +61,25 @@ static inline void hgp_core_1000(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n3 = v_fmadd(pa1, n0, v_mul(wp1, n1));
     const Vec n4 = v_fmadd(pa2, n0, v_mul(wp2, n1));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n2);
         acc[1] = v_add(acc[1], n3);
         acc[2] = v_add(acc[2], n4);
     } else {
-        (void)acc;
-        v_store_lanes_4(lane_out, lane_stride, 0, n2, n3, n4, v_zero());
+        acc[0] = n2;
+        acc[1] = n3;
+        acc[2] = n4;
     }
 }
 
+void hgp_init_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_1000<false>(in, acc);
+}
 void hgp_accum_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_1000<true>(in, acc, nullptr, 0);
+    hgp_core_1000<true>(in, acc);
 }
 
 template <bool Accum>
-static inline void hgp_core_1010(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_1010(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -118,7 +122,6 @@ static inline void hgp_core_1010(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n16 = v_fmadd(qc1, n13, v_mul(wq1, n14));
     const Vec n17 = v_fmadd(h2pq, n1, v_fmadd(qc2, n13, v_mul(wq2, n14)));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n5);
         acc[1] = v_add(acc[1], n6);
         acc[2] = v_add(acc[2], n7);
@@ -129,20 +132,27 @@ static inline void hgp_core_1010(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[7] = v_add(acc[7], n16);
         acc[8] = v_add(acc[8], n17);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n5, n6, n7, n10, n11, n12, n15, n16);
-        alignas(64) double tmp[8];
-        v_storeu(tmp, n17);
-        for (int l = 0; l < 8; ++l) lane_out[l * std::ptrdiff_t(lane_stride) + 8] = tmp[l];
+        acc[0] = n5;
+        acc[1] = n6;
+        acc[2] = n7;
+        acc[3] = n10;
+        acc[4] = n11;
+        acc[5] = n12;
+        acc[6] = n15;
+        acc[7] = n16;
+        acc[8] = n17;
     }
 }
 
+void hgp_init_1010(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_1010<false>(in, acc);
+}
 void hgp_accum_1010(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_1010<true>(in, acc, nullptr, 0);
+    hgp_core_1010<true>(in, acc);
 }
 
 template <bool Accum>
-static inline void hgp_core_2000(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_2000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -174,7 +184,6 @@ static inline void hgp_core_2000(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n13 = v_fmadd(pa1, n9, v_mul(wp1, n10));
     const Vec n14 = v_fmadd(h2p, v_fnmadd(rp, n1, n0), v_fmadd(pa2, n9, v_mul(wp2, n10)));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n5);
         acc[1] = v_add(acc[1], n8);
         acc[2] = v_add(acc[2], n11);
@@ -182,18 +191,24 @@ static inline void hgp_core_2000(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[4] = v_add(acc[4], n13);
         acc[5] = v_add(acc[5], n14);
     } else {
-        (void)acc;
-        v_store_lanes_4(lane_out, lane_stride, 0, n5, n8, n11, n12);
-        v_store_lanes_4(lane_out, lane_stride, 4, n13, n14, v_zero(), v_zero());
+        acc[0] = n5;
+        acc[1] = n8;
+        acc[2] = n11;
+        acc[3] = n12;
+        acc[4] = n13;
+        acc[5] = n14;
     }
 }
 
+void hgp_init_2000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_2000<false>(in, acc);
+}
 void hgp_accum_2000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_2000<true>(in, acc, nullptr, 0);
+    hgp_core_2000<true>(in, acc);
 }
 
 template <bool Accum>
-static inline void hgp_core_2100(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_2100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -244,7 +259,6 @@ static inline void hgp_core_2100(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n31 = v_fmadd(pa1, n14, v_mul(wp1, n27));
     const Vec n32 = v_fmadd(hp2, v_fnmadd(rp, n10, n9), v_fmadd(pa2, n14, v_mul(wp2, n27)));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n5);
         acc[1] = v_add(acc[1], n8);
         acc[2] = v_add(acc[2], n11);
@@ -262,24 +276,41 @@ static inline void hgp_core_2100(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[14] = v_add(acc[14], n31);
         acc[15] = v_add(acc[15], n32);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n5, n8, n11, n12, n13, n14, n18, n19);
-        v_store_lanes_8(lane_out, lane_stride, 8, n20, n23, n26, n28, n29, n30, n31, n32);
+        acc[0] = n5;
+        acc[1] = n8;
+        acc[2] = n11;
+        acc[3] = n12;
+        acc[4] = n13;
+        acc[5] = n14;
+        acc[6] = n18;
+        acc[7] = n19;
+        acc[8] = n20;
+        acc[9] = n23;
+        acc[10] = n26;
+        acc[11] = n28;
+        acc[12] = n29;
+        acc[13] = n30;
+        acc[14] = n31;
+        acc[15] = n32;
     }
 }
 
+void hgp_init_2100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_2100<false>(in, acc);
+}
 void hgp_accum_2100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_2100<true>(in, acc, nullptr, 0);
+    hgp_core_2100<true>(in, acc);
 }
 void hgp_eval_2100(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_2100<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[16];
+    hgp_core_2100<false>(in, acc);
+    v_unpack_lanes(acc, lane_out, lane_stride, 16);
 }
 void hgp_q1_2100(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_2100(in.base, lane_out, lane_stride);
 }
 
-template <bool Accum>
-static inline void hgp_core_2110(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_2110(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -407,8 +438,7 @@ static inline void hgp_core_2110(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n98 = v_fmadd(qc0, n96, v_mul(wq0, n97));
     const Vec n99 = v_fmadd(qc1, n96, v_mul(wq1, n97));
     const Vec n100 = v_fmadd(hpq3, n39, v_fmadd(qc2, n96, v_mul(wq2, n97)));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n9);
         acc[1] = v_add(acc[1], n10);
         acc[2] = v_add(acc[2], n11);
@@ -458,28 +488,73 @@ static inline void hgp_core_2110(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[46] = v_add(acc[46], n99);
         acc[47] = v_add(acc[47], n100);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n9, n10, n11, n17, n18, n19, n25, n26);
-        v_store_lanes_8(lane_out, lane_stride, 8, n27, n30, n31, n32, n35, n36, n37, n40);
-        v_store_lanes_8(lane_out, lane_stride, 16, n41, n42, n48, n49, n50, n53, n54, n55);
-        v_store_lanes_8(lane_out, lane_stride, 24, n58, n59, n60, n65, n66, n67, n72, n73);
-        v_store_lanes_8(lane_out, lane_stride, 32, n74, n78, n79, n80, n83, n84, n85, n88);
-        v_store_lanes_8(lane_out, lane_stride, 40, n89, n90, n93, n94, n95, n98, n99, n100);
+        acc[0] = n9;
+        acc[1] = n10;
+        acc[2] = n11;
+        acc[3] = n17;
+        acc[4] = n18;
+        acc[5] = n19;
+        acc[6] = n25;
+        acc[7] = n26;
+        acc[8] = n27;
+        acc[9] = n30;
+        acc[10] = n31;
+        acc[11] = n32;
+        acc[12] = n35;
+        acc[13] = n36;
+        acc[14] = n37;
+        acc[15] = n40;
+        acc[16] = n41;
+        acc[17] = n42;
+        acc[18] = n48;
+        acc[19] = n49;
+        acc[20] = n50;
+        acc[21] = n53;
+        acc[22] = n54;
+        acc[23] = n55;
+        acc[24] = n58;
+        acc[25] = n59;
+        acc[26] = n60;
+        acc[27] = n65;
+        acc[28] = n66;
+        acc[29] = n67;
+        acc[30] = n72;
+        acc[31] = n73;
+        acc[32] = n74;
+        acc[33] = n78;
+        acc[34] = n79;
+        acc[35] = n80;
+        acc[36] = n83;
+        acc[37] = n84;
+        acc[38] = n85;
+        acc[39] = n88;
+        acc[40] = n89;
+        acc[41] = n90;
+        acc[42] = n93;
+        acc[43] = n94;
+        acc[44] = n95;
+        acc[45] = n98;
+        acc[46] = n99;
+        acc[47] = n100;
     }
 }
 
+void hgp_init_2110(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_2110(in, acc, false);
+}
 void hgp_accum_2110(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_2110<true>(in, acc, nullptr, 0);
+    hgp_core_2110(in, acc, true);
 }
 void hgp_eval_2110(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_2110<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[48];
+    hgp_core_2110(in, acc, false);
+    v_unpack_lanes(acc, lane_out, lane_stride, 48);
 }
 void hgp_q1_2110(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_2110(in.base, lane_out, lane_stride);
 }
 
-template <bool Accum>
-static inline void hgp_core_2120(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_2120(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -781,8 +856,7 @@ static inline void hgp_core_2120(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n271 = v_fmadd(h2q, v_fnmadd(rq, n260, n259), v_fmadd(qc1, n265, v_mul(wq1, n266)));
     const Vec n272 = v_fmadd(qc1, n268, v_mul(wq1, n269));
     const Vec n273 = v_fmadd(hpq3, n111, v_fmadd(h2q, v_fnmadd(rq, n260, n259), v_fmadd(qc2, n268, v_mul(wq2, n269))));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n15);
         acc[1] = v_add(acc[1], n16);
         acc[2] = v_add(acc[2], n17);
@@ -880,31 +954,116 @@ static inline void hgp_core_2120(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[94] = v_add(acc[94], n272);
         acc[95] = v_add(acc[95], n273);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n15, n16, n17, n20, n23, n24, n35, n39);
-        v_store_lanes_8(lane_out, lane_stride, 8, n40, n42, n43, n46, n57, n58, n62, n65);
-        v_store_lanes_8(lane_out, lane_stride, 16, n66, n68, n74, n77, n80, n81, n82, n83);
-        v_store_lanes_8(lane_out, lane_stride, 24, n89, n92, n95, n97, n98, n100, n106, n109);
-        v_store_lanes_8(lane_out, lane_stride, 32, n112, n113, n114, n115, n124, n125, n126, n129);
-        v_store_lanes_8(lane_out, lane_stride, 40, n132, n133, n139, n140, n141, n144, n145, n148);
-        v_store_lanes_8(lane_out, lane_stride, 48, n154, n155, n156, n159, n162, n163, n171, n174);
-        v_store_lanes_8(lane_out, lane_stride, 56, n175, n176, n177, n180, n188, n191, n194, n195);
-        v_store_lanes_8(lane_out, lane_stride, 64, n196, n197, n204, n205, n208, n211, n212, n213);
-        v_store_lanes_8(lane_out, lane_stride, 72, n219, n222, n225, n226, n227, n228, n234, n237);
-        v_store_lanes_8(lane_out, lane_stride, 80, n240, n241, n242, n243, n249, n252, n255, n256);
-        v_store_lanes_8(lane_out, lane_stride, 88, n257, n258, n264, n267, n270, n271, n272, n273);
+        acc[0] = n15;
+        acc[1] = n16;
+        acc[2] = n17;
+        acc[3] = n20;
+        acc[4] = n23;
+        acc[5] = n24;
+        acc[6] = n35;
+        acc[7] = n39;
+        acc[8] = n40;
+        acc[9] = n42;
+        acc[10] = n43;
+        acc[11] = n46;
+        acc[12] = n57;
+        acc[13] = n58;
+        acc[14] = n62;
+        acc[15] = n65;
+        acc[16] = n66;
+        acc[17] = n68;
+        acc[18] = n74;
+        acc[19] = n77;
+        acc[20] = n80;
+        acc[21] = n81;
+        acc[22] = n82;
+        acc[23] = n83;
+        acc[24] = n89;
+        acc[25] = n92;
+        acc[26] = n95;
+        acc[27] = n97;
+        acc[28] = n98;
+        acc[29] = n100;
+        acc[30] = n106;
+        acc[31] = n109;
+        acc[32] = n112;
+        acc[33] = n113;
+        acc[34] = n114;
+        acc[35] = n115;
+        acc[36] = n124;
+        acc[37] = n125;
+        acc[38] = n126;
+        acc[39] = n129;
+        acc[40] = n132;
+        acc[41] = n133;
+        acc[42] = n139;
+        acc[43] = n140;
+        acc[44] = n141;
+        acc[45] = n144;
+        acc[46] = n145;
+        acc[47] = n148;
+        acc[48] = n154;
+        acc[49] = n155;
+        acc[50] = n156;
+        acc[51] = n159;
+        acc[52] = n162;
+        acc[53] = n163;
+        acc[54] = n171;
+        acc[55] = n174;
+        acc[56] = n175;
+        acc[57] = n176;
+        acc[58] = n177;
+        acc[59] = n180;
+        acc[60] = n188;
+        acc[61] = n191;
+        acc[62] = n194;
+        acc[63] = n195;
+        acc[64] = n196;
+        acc[65] = n197;
+        acc[66] = n204;
+        acc[67] = n205;
+        acc[68] = n208;
+        acc[69] = n211;
+        acc[70] = n212;
+        acc[71] = n213;
+        acc[72] = n219;
+        acc[73] = n222;
+        acc[74] = n225;
+        acc[75] = n226;
+        acc[76] = n227;
+        acc[77] = n228;
+        acc[78] = n234;
+        acc[79] = n237;
+        acc[80] = n240;
+        acc[81] = n241;
+        acc[82] = n242;
+        acc[83] = n243;
+        acc[84] = n249;
+        acc[85] = n252;
+        acc[86] = n255;
+        acc[87] = n256;
+        acc[88] = n257;
+        acc[89] = n258;
+        acc[90] = n264;
+        acc[91] = n267;
+        acc[92] = n270;
+        acc[93] = n271;
+        acc[94] = n272;
+        acc[95] = n273;
     }
 }
 
 void hgp_eval_2120(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_2120<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[96];
+    hgp_core_2120(in, acc, false);
+    v_unpack_lanes(acc, lane_out, lane_stride, 96);
 }
 void hgp_q1_2120(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_2120(in.base, lane_out, lane_stride);
 }
 
 template <bool Accum>
-static inline void hgp_core_2200(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_2200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -986,7 +1145,6 @@ static inline void hgp_core_2200(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n61 = v_fmadd(pa1, n32, v_mul(wp1, n56));
     const Vec n62 = v_fmadd(hp3, v_fnmadd(rp, n27, n14), v_fmadd(pa2, n32, v_mul(wp2, n56)));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n5);
         acc[1] = v_add(acc[1], n8);
         acc[2] = v_add(acc[2], n11);
@@ -1019,20 +1177,50 @@ static inline void hgp_core_2200(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[29] = v_add(acc[29], n61);
         acc[30] = v_add(acc[30], n62);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n5, n8, n11, n12, n13, n14, n18, n19);
-        v_store_lanes_8(lane_out, lane_stride, 8, n20, n23, n26, n28, n29, n30, n31, n32);
-        v_store_lanes_8(lane_out, lane_stride, 16, n37, n38, n39, n43, n45, n49, n51, n53);
-        v_store_lanes_4(lane_out, lane_stride, 24, n55, n57, n58, n59);
-        v_store_lanes_4(lane_out, lane_stride, 28, n60, n61, n62, v_zero());
+        acc[0] = n5;
+        acc[1] = n8;
+        acc[2] = n11;
+        acc[3] = n12;
+        acc[4] = n13;
+        acc[5] = n14;
+        acc[6] = n18;
+        acc[7] = n19;
+        acc[8] = n20;
+        acc[9] = n23;
+        acc[10] = n26;
+        acc[11] = n28;
+        acc[12] = n29;
+        acc[13] = n30;
+        acc[14] = n31;
+        acc[15] = n32;
+        acc[16] = n37;
+        acc[17] = n38;
+        acc[18] = n39;
+        acc[19] = n43;
+        acc[20] = n45;
+        acc[21] = n49;
+        acc[22] = n51;
+        acc[23] = n53;
+        acc[24] = n55;
+        acc[25] = n57;
+        acc[26] = n58;
+        acc[27] = n59;
+        acc[28] = n60;
+        acc[29] = n61;
+        acc[30] = n62;
     }
 }
 
+void hgp_init_2200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_2200<false>(in, acc);
+}
 void hgp_accum_2200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_2200<true>(in, acc, nullptr, 0);
+    hgp_core_2200<true>(in, acc);
 }
 void hgp_eval_2200(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_2200<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[31];
+    hgp_core_2200<false>(in, acc);
+    v_unpack_lanes(acc, lane_out, lane_stride, 31);
 }
 void hgp_q1_2200(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_2200(in.base, lane_out, lane_stride);
@@ -1980,7 +2168,7 @@ __attribute__((noinline)) static void hgp_stage_2211_1(const HgpCtx_2211& ctx, V
     const Vec n513 = v_fmadd(hpq4, n269, v_fmadd(h2q, v_fnmadd(rq, n500, n499), v_fmadd(qc2, n503, v_mul(wq2, n509))));
     scratch[354] = n513;
 }
-static inline void hgp_run_stages_2211(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_2211(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -2036,6 +2224,289 @@ static inline void hgp_run_stages_2211(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_2211_0(ctx, scratch);
     hgp_stage_2211_1(ctx, scratch);
+}
+void hgp_init_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[355];
+    hgp_run_stages_2211(in, scratch);
+    acc[0] = scratch[2];
+    acc[1] = scratch[3];
+    acc[2] = scratch[4];
+    acc[3] = scratch[8];
+    acc[4] = scratch[9];
+    acc[5] = scratch[10];
+    acc[6] = scratch[11];
+    acc[7] = scratch[12];
+    acc[8] = scratch[13];
+    acc[9] = scratch[14];
+    acc[10] = scratch[15];
+    acc[11] = scratch[16];
+    acc[12] = scratch[18];
+    acc[13] = scratch[19];
+    acc[14] = scratch[20];
+    acc[15] = scratch[21];
+    acc[16] = scratch[22];
+    acc[17] = scratch[23];
+    acc[18] = scratch[26];
+    acc[19] = scratch[27];
+    acc[20] = scratch[28];
+    acc[21] = scratch[30];
+    acc[22] = scratch[31];
+    acc[23] = scratch[32];
+    acc[24] = scratch[33];
+    acc[25] = scratch[34];
+    acc[26] = scratch[35];
+    acc[27] = scratch[38];
+    acc[28] = scratch[39];
+    acc[29] = scratch[40];
+    acc[30] = scratch[42];
+    acc[31] = scratch[43];
+    acc[32] = scratch[44];
+    acc[33] = scratch[45];
+    acc[34] = scratch[46];
+    acc[35] = scratch[47];
+    acc[36] = scratch[48];
+    acc[37] = scratch[49];
+    acc[38] = scratch[50];
+    acc[39] = scratch[51];
+    acc[40] = scratch[52];
+    acc[41] = scratch[53];
+    acc[42] = scratch[54];
+    acc[43] = scratch[55];
+    acc[44] = scratch[56];
+    acc[45] = scratch[59];
+    acc[46] = scratch[60];
+    acc[47] = scratch[61];
+    acc[48] = scratch[63];
+    acc[49] = scratch[64];
+    acc[50] = scratch[66];
+    acc[51] = scratch[67];
+    acc[52] = scratch[68];
+    acc[53] = scratch[69];
+    acc[54] = scratch[72];
+    acc[55] = scratch[73];
+    acc[56] = scratch[74];
+    acc[57] = scratch[80];
+    acc[58] = scratch[81];
+    acc[59] = scratch[82];
+    acc[60] = scratch[84];
+    acc[61] = scratch[86];
+    acc[62] = scratch[87];
+    acc[63] = scratch[89];
+    acc[64] = scratch[90];
+    acc[65] = scratch[91];
+    acc[66] = scratch[94];
+    acc[67] = scratch[95];
+    acc[68] = scratch[96];
+    acc[69] = scratch[98];
+    acc[70] = scratch[99];
+    acc[71] = scratch[101];
+    acc[72] = scratch[104];
+    acc[73] = scratch[105];
+    acc[74] = scratch[106];
+    acc[75] = scratch[109];
+    acc[76] = scratch[110];
+    acc[77] = scratch[111];
+    acc[78] = scratch[113];
+    acc[79] = scratch[115];
+    acc[80] = scratch[116];
+    acc[81] = scratch[119];
+    acc[82] = scratch[120];
+    acc[83] = scratch[121];
+    acc[84] = scratch[126];
+    acc[85] = scratch[128];
+    acc[86] = scratch[129];
+    acc[87] = scratch[130];
+    acc[88] = scratch[131];
+    acc[89] = scratch[133];
+    acc[90] = scratch[135];
+    acc[91] = scratch[136];
+    acc[92] = scratch[137];
+    acc[93] = scratch[141];
+    acc[94] = scratch[143];
+    acc[95] = scratch[145];
+    acc[96] = scratch[146];
+    acc[97] = scratch[147];
+    acc[98] = scratch[148];
+    acc[99] = scratch[151];
+    acc[100] = scratch[152];
+    acc[101] = scratch[153];
+    acc[102] = scratch[157];
+    acc[103] = scratch[158];
+    acc[104] = scratch[160];
+    acc[105] = scratch[162];
+    acc[106] = scratch[163];
+    acc[107] = scratch[164];
+    acc[108] = scratch[167];
+    acc[109] = scratch[168];
+    acc[110] = scratch[169];
+    acc[111] = scratch[172];
+    acc[112] = scratch[174];
+    acc[113] = scratch[176];
+    acc[114] = scratch[177];
+    acc[115] = scratch[178];
+    acc[116] = scratch[179];
+    acc[117] = scratch[182];
+    acc[118] = scratch[183];
+    acc[119] = scratch[184];
+    acc[120] = scratch[187];
+    acc[121] = scratch[189];
+    acc[122] = scratch[191];
+    acc[123] = scratch[192];
+    acc[124] = scratch[193];
+    acc[125] = scratch[194];
+    acc[126] = scratch[197];
+    acc[127] = scratch[198];
+    acc[128] = scratch[199];
+    acc[129] = scratch[202];
+    acc[130] = scratch[204];
+    acc[131] = scratch[206];
+    acc[132] = scratch[207];
+    acc[133] = scratch[208];
+    acc[134] = scratch[209];
+    acc[135] = scratch[211];
+    acc[136] = scratch[212];
+    acc[137] = scratch[213];
+    acc[138] = scratch[214];
+    acc[139] = scratch[215];
+    acc[140] = scratch[216];
+    acc[141] = scratch[217];
+    acc[142] = scratch[218];
+    acc[143] = scratch[219];
+    acc[144] = scratch[220];
+    acc[145] = scratch[221];
+    acc[146] = scratch[222];
+    acc[147] = scratch[223];
+    acc[148] = scratch[224];
+    acc[149] = scratch[225];
+    acc[150] = scratch[226];
+    acc[151] = scratch[227];
+    acc[152] = scratch[228];
+    acc[153] = scratch[229];
+    acc[154] = scratch[230];
+    acc[155] = scratch[231];
+    acc[156] = scratch[232];
+    acc[157] = scratch[233];
+    acc[158] = scratch[234];
+    acc[159] = scratch[235];
+    acc[160] = scratch[236];
+    acc[161] = scratch[237];
+    acc[162] = scratch[238];
+    acc[163] = scratch[239];
+    acc[164] = scratch[240];
+    acc[165] = scratch[241];
+    acc[166] = scratch[242];
+    acc[167] = scratch[243];
+    acc[168] = scratch[244];
+    acc[169] = scratch[245];
+    acc[170] = scratch[246];
+    acc[171] = scratch[247];
+    acc[172] = scratch[248];
+    acc[173] = scratch[249];
+    acc[174] = scratch[250];
+    acc[175] = scratch[251];
+    acc[176] = scratch[252];
+    acc[177] = scratch[253];
+    acc[178] = scratch[254];
+    acc[179] = scratch[255];
+    acc[180] = scratch[256];
+    acc[181] = scratch[257];
+    acc[182] = scratch[258];
+    acc[183] = scratch[259];
+    acc[184] = scratch[260];
+    acc[185] = scratch[261];
+    acc[186] = scratch[262];
+    acc[187] = scratch[263];
+    acc[188] = scratch[264];
+    acc[189] = scratch[265];
+    acc[190] = scratch[266];
+    acc[191] = scratch[267];
+    acc[192] = scratch[268];
+    acc[193] = scratch[269];
+    acc[194] = scratch[270];
+    acc[195] = scratch[271];
+    acc[196] = scratch[272];
+    acc[197] = scratch[273];
+    acc[198] = scratch[274];
+    acc[199] = scratch[275];
+    acc[200] = scratch[276];
+    acc[201] = scratch[277];
+    acc[202] = scratch[278];
+    acc[203] = scratch[279];
+    acc[204] = scratch[280];
+    acc[205] = scratch[281];
+    acc[206] = scratch[282];
+    acc[207] = scratch[283];
+    acc[208] = scratch[284];
+    acc[209] = scratch[285];
+    acc[210] = scratch[286];
+    acc[211] = scratch[287];
+    acc[212] = scratch[288];
+    acc[213] = scratch[289];
+    acc[214] = scratch[290];
+    acc[215] = scratch[291];
+    acc[216] = scratch[292];
+    acc[217] = scratch[293];
+    acc[218] = scratch[294];
+    acc[219] = scratch[295];
+    acc[220] = scratch[296];
+    acc[221] = scratch[297];
+    acc[222] = scratch[298];
+    acc[223] = scratch[299];
+    acc[224] = scratch[300];
+    acc[225] = scratch[301];
+    acc[226] = scratch[302];
+    acc[227] = scratch[303];
+    acc[228] = scratch[304];
+    acc[229] = scratch[305];
+    acc[230] = scratch[306];
+    acc[231] = scratch[307];
+    acc[232] = scratch[308];
+    acc[233] = scratch[309];
+    acc[234] = scratch[310];
+    acc[235] = scratch[311];
+    acc[236] = scratch[312];
+    acc[237] = scratch[313];
+    acc[238] = scratch[314];
+    acc[239] = scratch[315];
+    acc[240] = scratch[316];
+    acc[241] = scratch[317];
+    acc[242] = scratch[318];
+    acc[243] = scratch[319];
+    acc[244] = scratch[320];
+    acc[245] = scratch[321];
+    acc[246] = scratch[322];
+    acc[247] = scratch[323];
+    acc[248] = scratch[324];
+    acc[249] = scratch[325];
+    acc[250] = scratch[326];
+    acc[251] = scratch[327];
+    acc[252] = scratch[328];
+    acc[253] = scratch[329];
+    acc[254] = scratch[330];
+    acc[255] = scratch[331];
+    acc[256] = scratch[332];
+    acc[257] = scratch[333];
+    acc[258] = scratch[334];
+    acc[259] = scratch[335];
+    acc[260] = scratch[336];
+    acc[261] = scratch[337];
+    acc[262] = scratch[338];
+    acc[263] = scratch[339];
+    acc[264] = scratch[340];
+    acc[265] = scratch[341];
+    acc[266] = scratch[342];
+    acc[267] = scratch[343];
+    acc[268] = scratch[344];
+    acc[269] = scratch[345];
+    acc[270] = scratch[346];
+    acc[271] = scratch[347];
+    acc[272] = scratch[348];
+    acc[273] = scratch[349];
+    acc[274] = scratch[350];
+    acc[275] = scratch[351];
+    acc[276] = scratch[352];
+    acc[277] = scratch[353];
+    acc[278] = scratch[354];
 }
 void hgp_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[355];
@@ -2321,8 +2792,7 @@ void hgp_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     acc[278] = v_add(acc[278], scratch[354]);
 }
 
-template <bool Accum>
-static inline void hgp_core_3011(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_3011(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -2559,8 +3029,7 @@ static inline void hgp_core_3011(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n206 = v_fmadd(h2q, v_fnmadd(rq, n195, n194), v_fmadd(qc1, n197, v_mul(wq1, n202)));
     const Vec n207 = v_fmadd(qc1, n198, v_mul(wq1, n204));
     const Vec n208 = v_fmadd(hpq3, n141, v_fmadd(h2q, v_fnmadd(rq, n195, n194), v_fmadd(qc2, n198, v_mul(wq2, n204))));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n14);
         acc[1] = v_add(acc[1], n15);
         acc[2] = v_add(acc[2], n16);
@@ -2652,24 +3121,104 @@ static inline void hgp_core_3011(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[88] = v_add(acc[88], n207);
         acc[89] = v_add(acc[89], n208);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n14, n15, n16, n23, n24, n25, n27, n29);
-        v_store_lanes_8(lane_out, lane_stride, 8, n30, n36, n37, n38, n44, n45, n46, n49);
-        v_store_lanes_8(lane_out, lane_stride, 16, n50, n52, n58, n59, n60, n66, n67, n68);
-        v_store_lanes_8(lane_out, lane_stride, 24, n70, n72, n74, n81, n82, n83, n89, n92);
-        v_store_lanes_8(lane_out, lane_stride, 32, n93, n95, n96, n98, n105, n106, n107, n113);
-        v_store_lanes_8(lane_out, lane_stride, 40, n116, n119, n121, n123, n125, n131, n132, n133);
-        v_store_lanes_8(lane_out, lane_stride, 48, n138, n139, n142, n144, n145, n146, n149, n150);
-        v_store_lanes_8(lane_out, lane_stride, 56, n151, n154, n156, n158, n159, n160, n161, n164);
-        v_store_lanes_8(lane_out, lane_stride, 64, n165, n166, n169, n171, n173, n174, n175, n177);
-        v_store_lanes_8(lane_out, lane_stride, 72, n180, n181, n182, n185, n187, n189, n191, n192);
-        v_store_lanes_8(lane_out, lane_stride, 80, n193, n196, n197, n198, n201, n203, n205, n206);
-        v_store_lanes_4(lane_out, lane_stride, 88, n207, n208, v_zero(), v_zero());
+        acc[0] = n14;
+        acc[1] = n15;
+        acc[2] = n16;
+        acc[3] = n23;
+        acc[4] = n24;
+        acc[5] = n25;
+        acc[6] = n27;
+        acc[7] = n29;
+        acc[8] = n30;
+        acc[9] = n36;
+        acc[10] = n37;
+        acc[11] = n38;
+        acc[12] = n44;
+        acc[13] = n45;
+        acc[14] = n46;
+        acc[15] = n49;
+        acc[16] = n50;
+        acc[17] = n52;
+        acc[18] = n58;
+        acc[19] = n59;
+        acc[20] = n60;
+        acc[21] = n66;
+        acc[22] = n67;
+        acc[23] = n68;
+        acc[24] = n70;
+        acc[25] = n72;
+        acc[26] = n74;
+        acc[27] = n81;
+        acc[28] = n82;
+        acc[29] = n83;
+        acc[30] = n89;
+        acc[31] = n92;
+        acc[32] = n93;
+        acc[33] = n95;
+        acc[34] = n96;
+        acc[35] = n98;
+        acc[36] = n105;
+        acc[37] = n106;
+        acc[38] = n107;
+        acc[39] = n113;
+        acc[40] = n116;
+        acc[41] = n119;
+        acc[42] = n121;
+        acc[43] = n123;
+        acc[44] = n125;
+        acc[45] = n131;
+        acc[46] = n132;
+        acc[47] = n133;
+        acc[48] = n138;
+        acc[49] = n139;
+        acc[50] = n142;
+        acc[51] = n144;
+        acc[52] = n145;
+        acc[53] = n146;
+        acc[54] = n149;
+        acc[55] = n150;
+        acc[56] = n151;
+        acc[57] = n154;
+        acc[58] = n156;
+        acc[59] = n158;
+        acc[60] = n159;
+        acc[61] = n160;
+        acc[62] = n161;
+        acc[63] = n164;
+        acc[64] = n165;
+        acc[65] = n166;
+        acc[66] = n169;
+        acc[67] = n171;
+        acc[68] = n173;
+        acc[69] = n174;
+        acc[70] = n175;
+        acc[71] = n177;
+        acc[72] = n180;
+        acc[73] = n181;
+        acc[74] = n182;
+        acc[75] = n185;
+        acc[76] = n187;
+        acc[77] = n189;
+        acc[78] = n191;
+        acc[79] = n192;
+        acc[80] = n193;
+        acc[81] = n196;
+        acc[82] = n197;
+        acc[83] = n198;
+        acc[84] = n201;
+        acc[85] = n203;
+        acc[86] = n205;
+        acc[87] = n206;
+        acc[88] = n207;
+        acc[89] = n208;
     }
 }
 
+void hgp_init_3011(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_3011(in, acc, false);
+}
 void hgp_accum_3011(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_3011<true>(in, acc, nullptr, 0);
+    hgp_core_3011(in, acc, true);
 }
 
 struct alignas(64) HgpCtx_3021 {
@@ -3404,7 +3953,7 @@ __attribute__((noinline)) static void hgp_stage_3021_1(const HgpCtx_3021& ctx, V
     const Vec n444 = v_fmadd(hpq3, n307, v_fmadd(hq2, v_fnmadd(rq, n422, n421), v_fmadd(qc2, n426, v_mul(wq2, n439))));
     scratch[215] = n444;
 }
-static inline void hgp_run_stages_3021(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3021(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -3458,6 +4007,170 @@ static inline void hgp_run_stages_3021(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_3021_0(ctx, scratch);
     hgp_stage_3021_1(ctx, scratch);
+}
+void hgp_init_3021(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[216];
+    hgp_run_stages_3021(in, scratch);
+    acc[0] = scratch[6];
+    acc[1] = scratch[7];
+    acc[2] = scratch[8];
+    acc[3] = scratch[9];
+    acc[4] = scratch[10];
+    acc[5] = scratch[11];
+    acc[6] = scratch[12];
+    acc[7] = scratch[13];
+    acc[8] = scratch[14];
+    acc[9] = scratch[15];
+    acc[10] = scratch[16];
+    acc[11] = scratch[17];
+    acc[12] = scratch[18];
+    acc[13] = scratch[19];
+    acc[14] = scratch[20];
+    acc[15] = scratch[21];
+    acc[16] = scratch[25];
+    acc[17] = scratch[26];
+    acc[18] = scratch[27];
+    acc[19] = scratch[28];
+    acc[20] = scratch[29];
+    acc[21] = scratch[30];
+    acc[22] = scratch[32];
+    acc[23] = scratch[33];
+    acc[24] = scratch[34];
+    acc[25] = scratch[36];
+    acc[26] = scratch[37];
+    acc[27] = scratch[39];
+    acc[28] = scratch[40];
+    acc[29] = scratch[41];
+    acc[30] = scratch[42];
+    acc[31] = scratch[43];
+    acc[32] = scratch[49];
+    acc[33] = scratch[50];
+    acc[34] = scratch[51];
+    acc[35] = scratch[52];
+    acc[36] = scratch[53];
+    acc[37] = scratch[54];
+    acc[38] = scratch[58];
+    acc[39] = scratch[59];
+    acc[40] = scratch[60];
+    acc[41] = scratch[62];
+    acc[42] = scratch[63];
+    acc[43] = scratch[67];
+    acc[44] = scratch[68];
+    acc[45] = scratch[69];
+    acc[46] = scratch[70];
+    acc[47] = scratch[71];
+    acc[48] = scratch[77];
+    acc[49] = scratch[79];
+    acc[50] = scratch[80];
+    acc[51] = scratch[81];
+    acc[52] = scratch[82];
+    acc[53] = scratch[83];
+    acc[54] = scratch[86];
+    acc[55] = scratch[87];
+    acc[56] = scratch[88];
+    acc[57] = scratch[91];
+    acc[58] = scratch[92];
+    acc[59] = scratch[96];
+    acc[60] = scratch[97];
+    acc[61] = scratch[98];
+    acc[62] = scratch[99];
+    acc[63] = scratch[100];
+    acc[64] = scratch[105];
+    acc[65] = scratch[109];
+    acc[66] = scratch[113];
+    acc[67] = scratch[114];
+    acc[68] = scratch[115];
+    acc[69] = scratch[116];
+    acc[70] = scratch[119];
+    acc[71] = scratch[120];
+    acc[72] = scratch[121];
+    acc[73] = scratch[125];
+    acc[74] = scratch[128];
+    acc[75] = scratch[131];
+    acc[76] = scratch[132];
+    acc[77] = scratch[133];
+    acc[78] = scratch[134];
+    acc[79] = scratch[135];
+    acc[80] = scratch[136];
+    acc[81] = scratch[137];
+    acc[82] = scratch[138];
+    acc[83] = scratch[139];
+    acc[84] = scratch[140];
+    acc[85] = scratch[141];
+    acc[86] = scratch[142];
+    acc[87] = scratch[143];
+    acc[88] = scratch[144];
+    acc[89] = scratch[145];
+    acc[90] = scratch[146];
+    acc[91] = scratch[147];
+    acc[92] = scratch[148];
+    acc[93] = scratch[149];
+    acc[94] = scratch[150];
+    acc[95] = scratch[151];
+    acc[96] = scratch[152];
+    acc[97] = scratch[153];
+    acc[98] = scratch[154];
+    acc[99] = scratch[155];
+    acc[100] = scratch[156];
+    acc[101] = scratch[157];
+    acc[102] = scratch[158];
+    acc[103] = scratch[159];
+    acc[104] = scratch[160];
+    acc[105] = scratch[161];
+    acc[106] = scratch[162];
+    acc[107] = scratch[163];
+    acc[108] = scratch[164];
+    acc[109] = scratch[165];
+    acc[110] = scratch[166];
+    acc[111] = scratch[167];
+    acc[112] = scratch[168];
+    acc[113] = scratch[169];
+    acc[114] = scratch[170];
+    acc[115] = scratch[171];
+    acc[116] = scratch[172];
+    acc[117] = scratch[173];
+    acc[118] = scratch[174];
+    acc[119] = scratch[175];
+    acc[120] = scratch[176];
+    acc[121] = scratch[177];
+    acc[122] = scratch[178];
+    acc[123] = scratch[179];
+    acc[124] = scratch[180];
+    acc[125] = scratch[181];
+    acc[126] = scratch[182];
+    acc[127] = scratch[183];
+    acc[128] = scratch[184];
+    acc[129] = scratch[185];
+    acc[130] = scratch[186];
+    acc[131] = scratch[187];
+    acc[132] = scratch[188];
+    acc[133] = scratch[189];
+    acc[134] = scratch[190];
+    acc[135] = scratch[191];
+    acc[136] = scratch[192];
+    acc[137] = scratch[193];
+    acc[138] = scratch[194];
+    acc[139] = scratch[195];
+    acc[140] = scratch[196];
+    acc[141] = scratch[197];
+    acc[142] = scratch[198];
+    acc[143] = scratch[199];
+    acc[144] = scratch[200];
+    acc[145] = scratch[201];
+    acc[146] = scratch[202];
+    acc[147] = scratch[203];
+    acc[148] = scratch[204];
+    acc[149] = scratch[205];
+    acc[150] = scratch[206];
+    acc[151] = scratch[207];
+    acc[152] = scratch[208];
+    acc[153] = scratch[209];
+    acc[154] = scratch[210];
+    acc[155] = scratch[211];
+    acc[156] = scratch[212];
+    acc[157] = scratch[213];
+    acc[158] = scratch[214];
+    acc[159] = scratch[215];
 }
 void hgp_accum_3021(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[216];
@@ -4296,7 +5009,7 @@ __attribute__((noinline)) static void hgp_stage_3030_1(const HgpCtx_3030& ctx, V
     const Vec n424 = v_fmadd(hpq3, n295, v_fmadd(hq2, v_fnmadd(rq, n413, n412), v_fmadd(qc2, n418, v_mul(wq2, n419))));
     scratch[148] = n424;
 }
-static inline void hgp_run_stages_3030(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3030(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -4350,6 +5063,110 @@ static inline void hgp_run_stages_3030(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_3030_0(ctx, scratch);
     hgp_stage_3030_1(ctx, scratch);
+}
+void hgp_init_3030(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[149];
+    hgp_run_stages_3030(in, scratch);
+    acc[0] = scratch[3];
+    acc[1] = scratch[4];
+    acc[2] = scratch[5];
+    acc[3] = scratch[6];
+    acc[4] = scratch[7];
+    acc[5] = scratch[8];
+    acc[6] = scratch[9];
+    acc[7] = scratch[10];
+    acc[8] = scratch[11];
+    acc[9] = scratch[12];
+    acc[10] = scratch[17];
+    acc[11] = scratch[18];
+    acc[12] = scratch[19];
+    acc[13] = scratch[20];
+    acc[14] = scratch[21];
+    acc[15] = scratch[22];
+    acc[16] = scratch[23];
+    acc[17] = scratch[24];
+    acc[18] = scratch[25];
+    acc[19] = scratch[26];
+    acc[20] = scratch[35];
+    acc[21] = scratch[36];
+    acc[22] = scratch[37];
+    acc[23] = scratch[39];
+    acc[24] = scratch[40];
+    acc[25] = scratch[44];
+    acc[26] = scratch[45];
+    acc[27] = scratch[46];
+    acc[28] = scratch[47];
+    acc[29] = scratch[48];
+    acc[30] = scratch[56];
+    acc[31] = scratch[57];
+    acc[32] = scratch[58];
+    acc[33] = scratch[62];
+    acc[34] = scratch[63];
+    acc[35] = scratch[67];
+    acc[36] = scratch[68];
+    acc[37] = scratch[69];
+    acc[38] = scratch[70];
+    acc[39] = scratch[71];
+    acc[40] = scratch[78];
+    acc[41] = scratch[79];
+    acc[42] = scratch[80];
+    acc[43] = scratch[84];
+    acc[44] = scratch[88];
+    acc[45] = scratch[90];
+    acc[46] = scratch[91];
+    acc[47] = scratch[92];
+    acc[48] = scratch[93];
+    acc[49] = scratch[94];
+    acc[50] = scratch[99];
+    acc[51] = scratch[100];
+    acc[52] = scratch[101];
+    acc[53] = scratch[102];
+    acc[54] = scratch[103];
+    acc[55] = scratch[104];
+    acc[56] = scratch[105];
+    acc[57] = scratch[106];
+    acc[58] = scratch[107];
+    acc[59] = scratch[108];
+    acc[60] = scratch[109];
+    acc[61] = scratch[110];
+    acc[62] = scratch[111];
+    acc[63] = scratch[112];
+    acc[64] = scratch[113];
+    acc[65] = scratch[114];
+    acc[66] = scratch[115];
+    acc[67] = scratch[116];
+    acc[68] = scratch[117];
+    acc[69] = scratch[118];
+    acc[70] = scratch[119];
+    acc[71] = scratch[120];
+    acc[72] = scratch[121];
+    acc[73] = scratch[122];
+    acc[74] = scratch[123];
+    acc[75] = scratch[124];
+    acc[76] = scratch[125];
+    acc[77] = scratch[126];
+    acc[78] = scratch[127];
+    acc[79] = scratch[128];
+    acc[80] = scratch[129];
+    acc[81] = scratch[130];
+    acc[82] = scratch[131];
+    acc[83] = scratch[132];
+    acc[84] = scratch[133];
+    acc[85] = scratch[134];
+    acc[86] = scratch[135];
+    acc[87] = scratch[136];
+    acc[88] = scratch[137];
+    acc[89] = scratch[138];
+    acc[90] = scratch[139];
+    acc[91] = scratch[140];
+    acc[92] = scratch[141];
+    acc[93] = scratch[142];
+    acc[94] = scratch[143];
+    acc[95] = scratch[144];
+    acc[96] = scratch[145];
+    acc[97] = scratch[146];
+    acc[98] = scratch[147];
+    acc[99] = scratch[148];
 }
 void hgp_accum_3030(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[149];
@@ -4457,7 +5274,7 @@ void hgp_accum_3030(const PrimLaneBatch& in, Vec* __restrict__ acc) {
 }
 
 template <bool Accum>
-static inline void hgp_core_3100(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+static inline void hgp_core_3100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -4537,7 +5354,6 @@ static inline void hgp_core_3100(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n59 = v_fmadd(pa1, n30, v_mul(wp1, n54));
     const Vec n60 = v_fmadd(hp3, v_fnmadd(rp, n25, n24), v_fmadd(pa2, n30, v_mul(wp2, n54)));
     if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
         acc[0] = v_add(acc[0], n9);
         acc[1] = v_add(acc[1], n10);
         acc[2] = v_add(acc[2], n11);
@@ -4564,28 +5380,50 @@ static inline void hgp_core_3100(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[23] = v_add(acc[23], n59);
         acc[24] = v_add(acc[24], n60);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n9, n10, n11, n17, n23, n26, n27, n28);
-        v_store_lanes_8(lane_out, lane_stride, 8, n29, n30, n35, n36, n37, n41, n43, n47);
-        v_store_lanes_8(lane_out, lane_stride, 16, n49, n51, n53, n55, n56, n57, n58, n59);
-        alignas(64) double tmp[8];
-        v_storeu(tmp, n60);
-        for (int l = 0; l < 8; ++l) lane_out[l * std::ptrdiff_t(lane_stride) + 24] = tmp[l];
+        acc[0] = n9;
+        acc[1] = n10;
+        acc[2] = n11;
+        acc[3] = n17;
+        acc[4] = n23;
+        acc[5] = n26;
+        acc[6] = n27;
+        acc[7] = n28;
+        acc[8] = n29;
+        acc[9] = n30;
+        acc[10] = n35;
+        acc[11] = n36;
+        acc[12] = n37;
+        acc[13] = n41;
+        acc[14] = n43;
+        acc[15] = n47;
+        acc[16] = n49;
+        acc[17] = n51;
+        acc[18] = n53;
+        acc[19] = n55;
+        acc[20] = n56;
+        acc[21] = n57;
+        acc[22] = n58;
+        acc[23] = n59;
+        acc[24] = n60;
     }
 }
 
+void hgp_init_3100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_3100<false>(in, acc);
+}
 void hgp_accum_3100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_3100<true>(in, acc, nullptr, 0);
+    hgp_core_3100<true>(in, acc);
 }
 void hgp_eval_3100(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_3100<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[25];
+    hgp_core_3100<false>(in, acc);
+    v_unpack_lanes(acc, lane_out, lane_stride, 25);
 }
 void hgp_q1_3100(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_3100(in.base, lane_out, lane_stride);
 }
 
-template <bool Accum>
-static inline void hgp_core_3110(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_3110(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -4785,8 +5623,7 @@ static inline void hgp_core_3110(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n168 = v_fmadd(qc0, n166, v_mul(wq0, n167));
     const Vec n169 = v_fmadd(qc1, n166, v_mul(wq1, n167));
     const Vec n170 = v_fmadd(hpq4, n77, v_fmadd(qc2, n166, v_mul(wq2, n167)));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n14);
         acc[1] = v_add(acc[1], n15);
         acc[2] = v_add(acc[2], n16);
@@ -4863,25 +5700,94 @@ static inline void hgp_core_3110(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[73] = v_add(acc[73], n169);
         acc[74] = v_add(acc[74], n170);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n14, n15, n16, n22, n23, n24, n30, n31);
-        v_store_lanes_8(lane_out, lane_stride, 8, n32, n40, n41, n42, n50, n51, n52, n58);
-        v_store_lanes_8(lane_out, lane_stride, 16, n59, n60, n63, n64, n65, n68, n69, n70);
-        v_store_lanes_8(lane_out, lane_stride, 24, n73, n74, n75, n78, n79, n80, n87, n88);
-        v_store_lanes_8(lane_out, lane_stride, 32, n89, n92, n93, n94, n97, n98, n99, n105);
-        v_store_lanes_8(lane_out, lane_stride, 40, n106, n107, n111, n112, n113, n119, n120, n121);
-        v_store_lanes_8(lane_out, lane_stride, 48, n125, n126, n127, n131, n132, n133, n137, n138);
-        v_store_lanes_8(lane_out, lane_stride, 56, n139, n143, n144, n145, n148, n149, n150, n153);
-        v_store_lanes_8(lane_out, lane_stride, 64, n154, n155, n158, n159, n160, n163, n164, n165);
-        v_store_lanes_4(lane_out, lane_stride, 72, n168, n169, n170, v_zero());
+        acc[0] = n14;
+        acc[1] = n15;
+        acc[2] = n16;
+        acc[3] = n22;
+        acc[4] = n23;
+        acc[5] = n24;
+        acc[6] = n30;
+        acc[7] = n31;
+        acc[8] = n32;
+        acc[9] = n40;
+        acc[10] = n41;
+        acc[11] = n42;
+        acc[12] = n50;
+        acc[13] = n51;
+        acc[14] = n52;
+        acc[15] = n58;
+        acc[16] = n59;
+        acc[17] = n60;
+        acc[18] = n63;
+        acc[19] = n64;
+        acc[20] = n65;
+        acc[21] = n68;
+        acc[22] = n69;
+        acc[23] = n70;
+        acc[24] = n73;
+        acc[25] = n74;
+        acc[26] = n75;
+        acc[27] = n78;
+        acc[28] = n79;
+        acc[29] = n80;
+        acc[30] = n87;
+        acc[31] = n88;
+        acc[32] = n89;
+        acc[33] = n92;
+        acc[34] = n93;
+        acc[35] = n94;
+        acc[36] = n97;
+        acc[37] = n98;
+        acc[38] = n99;
+        acc[39] = n105;
+        acc[40] = n106;
+        acc[41] = n107;
+        acc[42] = n111;
+        acc[43] = n112;
+        acc[44] = n113;
+        acc[45] = n119;
+        acc[46] = n120;
+        acc[47] = n121;
+        acc[48] = n125;
+        acc[49] = n126;
+        acc[50] = n127;
+        acc[51] = n131;
+        acc[52] = n132;
+        acc[53] = n133;
+        acc[54] = n137;
+        acc[55] = n138;
+        acc[56] = n139;
+        acc[57] = n143;
+        acc[58] = n144;
+        acc[59] = n145;
+        acc[60] = n148;
+        acc[61] = n149;
+        acc[62] = n150;
+        acc[63] = n153;
+        acc[64] = n154;
+        acc[65] = n155;
+        acc[66] = n158;
+        acc[67] = n159;
+        acc[68] = n160;
+        acc[69] = n163;
+        acc[70] = n164;
+        acc[71] = n165;
+        acc[72] = n168;
+        acc[73] = n169;
+        acc[74] = n170;
     }
 }
 
+void hgp_init_3110(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_3110(in, acc, false);
+}
 void hgp_accum_3110(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_3110<true>(in, acc, nullptr, 0);
+    hgp_core_3110(in, acc, true);
 }
 void hgp_eval_3110(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_3110<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[75];
+    hgp_core_3110(in, acc, false);
+    v_unpack_lanes(acc, lane_out, lane_stride, 75);
 }
 
 struct alignas(64) HgpCtx_3111 {
@@ -5702,7 +6608,7 @@ __attribute__((noinline)) static void hgp_stage_3111_1(const HgpCtx_3111& ctx, V
     const Vec n448 = v_fmadd(hpq4, scratch[151], v_fmadd(h2q, v_fnmadd(rq, n435, n434), v_fmadd(qc2, n438, v_mul(wq2, n444))));
     scratch[294] = n448;
 }
-static inline void hgp_run_stages_3111(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3111(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -5758,6 +6664,235 @@ static inline void hgp_run_stages_3111(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_3111_0(ctx, scratch);
     hgp_stage_3111_1(ctx, scratch);
+}
+void hgp_init_3111(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[295];
+    hgp_run_stages_3111(in, scratch);
+    acc[0] = scratch[1];
+    acc[1] = scratch[2];
+    acc[2] = scratch[3];
+    acc[3] = scratch[6];
+    acc[4] = scratch[7];
+    acc[5] = scratch[8];
+    acc[6] = scratch[9];
+    acc[7] = scratch[10];
+    acc[8] = scratch[11];
+    acc[9] = scratch[13];
+    acc[10] = scratch[14];
+    acc[11] = scratch[15];
+    acc[12] = scratch[19];
+    acc[13] = scratch[20];
+    acc[14] = scratch[21];
+    acc[15] = scratch[23];
+    acc[16] = scratch[24];
+    acc[17] = scratch[26];
+    acc[18] = scratch[29];
+    acc[19] = scratch[30];
+    acc[20] = scratch[31];
+    acc[21] = scratch[35];
+    acc[22] = scratch[36];
+    acc[23] = scratch[37];
+    acc[24] = scratch[39];
+    acc[25] = scratch[41];
+    acc[26] = scratch[42];
+    acc[27] = scratch[47];
+    acc[28] = scratch[48];
+    acc[29] = scratch[49];
+    acc[30] = scratch[54];
+    acc[31] = scratch[56];
+    acc[32] = scratch[57];
+    acc[33] = scratch[58];
+    acc[34] = scratch[59];
+    acc[35] = scratch[61];
+    acc[36] = scratch[63];
+    acc[37] = scratch[64];
+    acc[38] = scratch[65];
+    acc[39] = scratch[69];
+    acc[40] = scratch[71];
+    acc[41] = scratch[73];
+    acc[42] = scratch[74];
+    acc[43] = scratch[75];
+    acc[44] = scratch[76];
+    acc[45] = scratch[82];
+    acc[46] = scratch[83];
+    acc[47] = scratch[84];
+    acc[48] = scratch[88];
+    acc[49] = scratch[89];
+    acc[50] = scratch[91];
+    acc[51] = scratch[93];
+    acc[52] = scratch[94];
+    acc[53] = scratch[95];
+    acc[54] = scratch[98];
+    acc[55] = scratch[99];
+    acc[56] = scratch[100];
+    acc[57] = scratch[103];
+    acc[58] = scratch[105];
+    acc[59] = scratch[107];
+    acc[60] = scratch[108];
+    acc[61] = scratch[109];
+    acc[62] = scratch[110];
+    acc[63] = scratch[113];
+    acc[64] = scratch[114];
+    acc[65] = scratch[115];
+    acc[66] = scratch[118];
+    acc[67] = scratch[120];
+    acc[68] = scratch[122];
+    acc[69] = scratch[123];
+    acc[70] = scratch[124];
+    acc[71] = scratch[125];
+    acc[72] = scratch[128];
+    acc[73] = scratch[129];
+    acc[74] = scratch[130];
+    acc[75] = scratch[133];
+    acc[76] = scratch[135];
+    acc[77] = scratch[137];
+    acc[78] = scratch[138];
+    acc[79] = scratch[139];
+    acc[80] = scratch[140];
+    acc[81] = scratch[143];
+    acc[82] = scratch[144];
+    acc[83] = scratch[145];
+    acc[84] = scratch[148];
+    acc[85] = scratch[150];
+    acc[86] = scratch[152];
+    acc[87] = scratch[153];
+    acc[88] = scratch[154];
+    acc[89] = scratch[155];
+    acc[90] = scratch[156];
+    acc[91] = scratch[157];
+    acc[92] = scratch[158];
+    acc[93] = scratch[161];
+    acc[94] = scratch[162];
+    acc[95] = scratch[163];
+    acc[96] = scratch[164];
+    acc[97] = scratch[165];
+    acc[98] = scratch[166];
+    acc[99] = scratch[167];
+    acc[100] = scratch[168];
+    acc[101] = scratch[169];
+    acc[102] = scratch[170];
+    acc[103] = scratch[171];
+    acc[104] = scratch[172];
+    acc[105] = scratch[173];
+    acc[106] = scratch[174];
+    acc[107] = scratch[175];
+    acc[108] = scratch[176];
+    acc[109] = scratch[177];
+    acc[110] = scratch[178];
+    acc[111] = scratch[179];
+    acc[112] = scratch[180];
+    acc[113] = scratch[181];
+    acc[114] = scratch[182];
+    acc[115] = scratch[183];
+    acc[116] = scratch[184];
+    acc[117] = scratch[187];
+    acc[118] = scratch[188];
+    acc[119] = scratch[189];
+    acc[120] = scratch[190];
+    acc[121] = scratch[191];
+    acc[122] = scratch[192];
+    acc[123] = scratch[193];
+    acc[124] = scratch[194];
+    acc[125] = scratch[195];
+    acc[126] = scratch[196];
+    acc[127] = scratch[197];
+    acc[128] = scratch[198];
+    acc[129] = scratch[199];
+    acc[130] = scratch[200];
+    acc[131] = scratch[201];
+    acc[132] = scratch[202];
+    acc[133] = scratch[203];
+    acc[134] = scratch[204];
+    acc[135] = scratch[205];
+    acc[136] = scratch[206];
+    acc[137] = scratch[207];
+    acc[138] = scratch[208];
+    acc[139] = scratch[209];
+    acc[140] = scratch[210];
+    acc[141] = scratch[211];
+    acc[142] = scratch[212];
+    acc[143] = scratch[213];
+    acc[144] = scratch[214];
+    acc[145] = scratch[215];
+    acc[146] = scratch[216];
+    acc[147] = scratch[217];
+    acc[148] = scratch[218];
+    acc[149] = scratch[219];
+    acc[150] = scratch[220];
+    acc[151] = scratch[221];
+    acc[152] = scratch[222];
+    acc[153] = scratch[223];
+    acc[154] = scratch[224];
+    acc[155] = scratch[225];
+    acc[156] = scratch[226];
+    acc[157] = scratch[227];
+    acc[158] = scratch[228];
+    acc[159] = scratch[229];
+    acc[160] = scratch[230];
+    acc[161] = scratch[231];
+    acc[162] = scratch[232];
+    acc[163] = scratch[233];
+    acc[164] = scratch[234];
+    acc[165] = scratch[235];
+    acc[166] = scratch[236];
+    acc[167] = scratch[237];
+    acc[168] = scratch[238];
+    acc[169] = scratch[239];
+    acc[170] = scratch[240];
+    acc[171] = scratch[241];
+    acc[172] = scratch[242];
+    acc[173] = scratch[243];
+    acc[174] = scratch[244];
+    acc[175] = scratch[245];
+    acc[176] = scratch[246];
+    acc[177] = scratch[247];
+    acc[178] = scratch[248];
+    acc[179] = scratch[249];
+    acc[180] = scratch[250];
+    acc[181] = scratch[251];
+    acc[182] = scratch[252];
+    acc[183] = scratch[253];
+    acc[184] = scratch[254];
+    acc[185] = scratch[255];
+    acc[186] = scratch[256];
+    acc[187] = scratch[257];
+    acc[188] = scratch[258];
+    acc[189] = scratch[259];
+    acc[190] = scratch[260];
+    acc[191] = scratch[261];
+    acc[192] = scratch[262];
+    acc[193] = scratch[263];
+    acc[194] = scratch[264];
+    acc[195] = scratch[265];
+    acc[196] = scratch[266];
+    acc[197] = scratch[267];
+    acc[198] = scratch[268];
+    acc[199] = scratch[269];
+    acc[200] = scratch[270];
+    acc[201] = scratch[271];
+    acc[202] = scratch[272];
+    acc[203] = scratch[273];
+    acc[204] = scratch[274];
+    acc[205] = scratch[275];
+    acc[206] = scratch[276];
+    acc[207] = scratch[277];
+    acc[208] = scratch[278];
+    acc[209] = scratch[279];
+    acc[210] = scratch[280];
+    acc[211] = scratch[281];
+    acc[212] = scratch[282];
+    acc[213] = scratch[283];
+    acc[214] = scratch[284];
+    acc[215] = scratch[285];
+    acc[216] = scratch[286];
+    acc[217] = scratch[287];
+    acc[218] = scratch[288];
+    acc[219] = scratch[289];
+    acc[220] = scratch[290];
+    acc[221] = scratch[291];
+    acc[222] = scratch[292];
+    acc[223] = scratch[293];
+    acc[224] = scratch[294];
 }
 void hgp_accum_3111(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[295];
@@ -6732,7 +7867,7 @@ __attribute__((noinline)) static void hgp_stage_3120_1(const HgpCtx_3120& ctx, V
     const Vec n448 = v_fmadd(hpq4, scratch[121], v_fmadd(h2q, v_fnmadd(rq, n435, n434), v_fmadd(qc2, n443, v_mul(wq2, n444))));
     scratch[219] = n448;
 }
-static inline void hgp_run_stages_3120(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3120(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -6788,6 +7923,160 @@ static inline void hgp_run_stages_3120(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_3120_0(ctx, scratch);
     hgp_stage_3120_1(ctx, scratch);
+}
+void hgp_init_3120(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[220];
+    hgp_run_stages_3120(in, scratch);
+    acc[0] = scratch[3];
+    acc[1] = scratch[4];
+    acc[2] = scratch[5];
+    acc[3] = scratch[6];
+    acc[4] = scratch[7];
+    acc[5] = scratch[8];
+    acc[6] = scratch[13];
+    acc[7] = scratch[14];
+    acc[8] = scratch[15];
+    acc[9] = scratch[17];
+    acc[10] = scratch[18];
+    acc[11] = scratch[20];
+    acc[12] = scratch[26];
+    acc[13] = scratch[27];
+    acc[14] = scratch[28];
+    acc[15] = scratch[30];
+    acc[16] = scratch[32];
+    acc[17] = scratch[33];
+    acc[18] = scratch[42];
+    acc[19] = scratch[44];
+    acc[20] = scratch[45];
+    acc[21] = scratch[46];
+    acc[22] = scratch[47];
+    acc[23] = scratch[49];
+    acc[24] = scratch[54];
+    acc[25] = scratch[56];
+    acc[26] = scratch[58];
+    acc[27] = scratch[59];
+    acc[28] = scratch[60];
+    acc[29] = scratch[61];
+    acc[30] = scratch[70];
+    acc[31] = scratch[71];
+    acc[32] = scratch[73];
+    acc[33] = scratch[75];
+    acc[34] = scratch[76];
+    acc[35] = scratch[77];
+    acc[36] = scratch[82];
+    acc[37] = scratch[84];
+    acc[38] = scratch[86];
+    acc[39] = scratch[87];
+    acc[40] = scratch[88];
+    acc[41] = scratch[89];
+    acc[42] = scratch[94];
+    acc[43] = scratch[96];
+    acc[44] = scratch[98];
+    acc[45] = scratch[99];
+    acc[46] = scratch[100];
+    acc[47] = scratch[101];
+    acc[48] = scratch[106];
+    acc[49] = scratch[108];
+    acc[50] = scratch[110];
+    acc[51] = scratch[111];
+    acc[52] = scratch[112];
+    acc[53] = scratch[113];
+    acc[54] = scratch[118];
+    acc[55] = scratch[120];
+    acc[56] = scratch[122];
+    acc[57] = scratch[123];
+    acc[58] = scratch[124];
+    acc[59] = scratch[125];
+    acc[60] = scratch[128];
+    acc[61] = scratch[129];
+    acc[62] = scratch[130];
+    acc[63] = scratch[131];
+    acc[64] = scratch[132];
+    acc[65] = scratch[133];
+    acc[66] = scratch[134];
+    acc[67] = scratch[135];
+    acc[68] = scratch[136];
+    acc[69] = scratch[137];
+    acc[70] = scratch[138];
+    acc[71] = scratch[139];
+    acc[72] = scratch[140];
+    acc[73] = scratch[141];
+    acc[74] = scratch[142];
+    acc[75] = scratch[143];
+    acc[76] = scratch[144];
+    acc[77] = scratch[145];
+    acc[78] = scratch[148];
+    acc[79] = scratch[149];
+    acc[80] = scratch[150];
+    acc[81] = scratch[151];
+    acc[82] = scratch[152];
+    acc[83] = scratch[153];
+    acc[84] = scratch[154];
+    acc[85] = scratch[155];
+    acc[86] = scratch[156];
+    acc[87] = scratch[157];
+    acc[88] = scratch[158];
+    acc[89] = scratch[159];
+    acc[90] = scratch[160];
+    acc[91] = scratch[161];
+    acc[92] = scratch[162];
+    acc[93] = scratch[163];
+    acc[94] = scratch[164];
+    acc[95] = scratch[165];
+    acc[96] = scratch[166];
+    acc[97] = scratch[167];
+    acc[98] = scratch[168];
+    acc[99] = scratch[169];
+    acc[100] = scratch[170];
+    acc[101] = scratch[171];
+    acc[102] = scratch[172];
+    acc[103] = scratch[173];
+    acc[104] = scratch[174];
+    acc[105] = scratch[175];
+    acc[106] = scratch[176];
+    acc[107] = scratch[177];
+    acc[108] = scratch[178];
+    acc[109] = scratch[179];
+    acc[110] = scratch[180];
+    acc[111] = scratch[181];
+    acc[112] = scratch[182];
+    acc[113] = scratch[183];
+    acc[114] = scratch[184];
+    acc[115] = scratch[185];
+    acc[116] = scratch[186];
+    acc[117] = scratch[187];
+    acc[118] = scratch[188];
+    acc[119] = scratch[189];
+    acc[120] = scratch[190];
+    acc[121] = scratch[191];
+    acc[122] = scratch[192];
+    acc[123] = scratch[193];
+    acc[124] = scratch[194];
+    acc[125] = scratch[195];
+    acc[126] = scratch[196];
+    acc[127] = scratch[197];
+    acc[128] = scratch[198];
+    acc[129] = scratch[199];
+    acc[130] = scratch[200];
+    acc[131] = scratch[201];
+    acc[132] = scratch[202];
+    acc[133] = scratch[203];
+    acc[134] = scratch[204];
+    acc[135] = scratch[205];
+    acc[136] = scratch[206];
+    acc[137] = scratch[207];
+    acc[138] = scratch[208];
+    acc[139] = scratch[209];
+    acc[140] = scratch[210];
+    acc[141] = scratch[211];
+    acc[142] = scratch[212];
+    acc[143] = scratch[213];
+    acc[144] = scratch[214];
+    acc[145] = scratch[215];
+    acc[146] = scratch[216];
+    acc[147] = scratch[217];
+    acc[148] = scratch[218];
+    acc[149] = scratch[219];
 }
 void hgp_accum_3120(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[220];
@@ -6972,8 +8261,7 @@ void hgp_eval_3120(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
     for (int l = 0; l < 8; ++l) lane_out[l * lane_stride + 149] = tmp[l];
 }
 
-template <bool Accum>
-static inline void hgp_core_3200(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_3200(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -7099,8 +8387,7 @@ static inline void hgp_core_3200(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n104 = v_fmadd(h2p, v_fnmadd(rp, n54, n30), v_fmadd(pa1, n59, v_mul(wp1, n97)));
     const Vec n105 = v_fmadd(pa1, n60, v_mul(wp1, n99));
     const Vec n106 = v_fmadd(hp4, v_fnmadd(rp, n54, n30), v_fmadd(pa2, n60, v_mul(wp2, n99)));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n9);
         acc[1] = v_add(acc[1], n10);
         acc[2] = v_add(acc[2], n11);
@@ -7148,22 +8435,65 @@ static inline void hgp_core_3200(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[44] = v_add(acc[44], n105);
         acc[45] = v_add(acc[45], n106);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n9, n10, n11, n17, n23, n26, n27, n28);
-        v_store_lanes_8(lane_out, lane_stride, 8, n29, n30, n35, n36, n37, n41, n43, n47);
-        v_store_lanes_8(lane_out, lane_stride, 16, n49, n51, n53, n55, n56, n57, n58, n59);
-        v_store_lanes_8(lane_out, lane_stride, 24, n60, n66, n67, n68, n70, n72, n73, n78);
-        v_store_lanes_8(lane_out, lane_stride, 32, n81, n86, n89, n91, n93, n96, n98, n100);
-        v_store_lanes_4(lane_out, lane_stride, 40, n101, n102, n103, n104);
-        v_store_lanes_4(lane_out, lane_stride, 44, n105, n106, v_zero(), v_zero());
+        acc[0] = n9;
+        acc[1] = n10;
+        acc[2] = n11;
+        acc[3] = n17;
+        acc[4] = n23;
+        acc[5] = n26;
+        acc[6] = n27;
+        acc[7] = n28;
+        acc[8] = n29;
+        acc[9] = n30;
+        acc[10] = n35;
+        acc[11] = n36;
+        acc[12] = n37;
+        acc[13] = n41;
+        acc[14] = n43;
+        acc[15] = n47;
+        acc[16] = n49;
+        acc[17] = n51;
+        acc[18] = n53;
+        acc[19] = n55;
+        acc[20] = n56;
+        acc[21] = n57;
+        acc[22] = n58;
+        acc[23] = n59;
+        acc[24] = n60;
+        acc[25] = n66;
+        acc[26] = n67;
+        acc[27] = n68;
+        acc[28] = n70;
+        acc[29] = n72;
+        acc[30] = n73;
+        acc[31] = n78;
+        acc[32] = n81;
+        acc[33] = n86;
+        acc[34] = n89;
+        acc[35] = n91;
+        acc[36] = n93;
+        acc[37] = n96;
+        acc[38] = n98;
+        acc[39] = n100;
+        acc[40] = n101;
+        acc[41] = n102;
+        acc[42] = n103;
+        acc[43] = n104;
+        acc[44] = n105;
+        acc[45] = n106;
     }
 }
 
+void hgp_init_3200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_3200(in, acc, false);
+}
 void hgp_accum_3200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_3200<true>(in, acc, nullptr, 0);
+    hgp_core_3200(in, acc, true);
 }
 void hgp_eval_3200(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_3200<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[46];
+    hgp_core_3200(in, acc, false);
+    v_unpack_lanes(acc, lane_out, lane_stride, 46);
 }
 void hgp_q1_3200(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_3200(in.base, lane_out, lane_stride);
@@ -7704,7 +9034,7 @@ __attribute__((noinline)) static void hgp_stage_3210_1(const HgpCtx_3210& ctx, V
     const Vec n300 = v_fmadd(hpq5, scratch[90], v_fmadd(qc2, n296, v_mul(wq2, n297)));
     scratch[160] = n300;
 }
-static inline void hgp_run_stages_3210(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3210(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -7761,6 +9091,148 @@ static inline void hgp_run_stages_3210(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 6; ++m) ctx.F[m] = F[m];
     hgp_stage_3210_0(ctx, scratch);
     hgp_stage_3210_1(ctx, scratch);
+}
+void hgp_init_3210(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[161];
+    hgp_run_stages_3210(in, scratch);
+    acc[0] = scratch[0];
+    acc[1] = scratch[1];
+    acc[2] = scratch[2];
+    acc[3] = scratch[3];
+    acc[4] = scratch[4];
+    acc[5] = scratch[5];
+    acc[6] = scratch[6];
+    acc[7] = scratch[7];
+    acc[8] = scratch[8];
+    acc[9] = scratch[9];
+    acc[10] = scratch[10];
+    acc[11] = scratch[11];
+    acc[12] = scratch[12];
+    acc[13] = scratch[13];
+    acc[14] = scratch[14];
+    acc[15] = scratch[16];
+    acc[16] = scratch[17];
+    acc[17] = scratch[18];
+    acc[18] = scratch[21];
+    acc[19] = scratch[22];
+    acc[20] = scratch[23];
+    acc[21] = scratch[24];
+    acc[22] = scratch[25];
+    acc[23] = scratch[26];
+    acc[24] = scratch[27];
+    acc[25] = scratch[28];
+    acc[26] = scratch[29];
+    acc[27] = scratch[32];
+    acc[28] = scratch[33];
+    acc[29] = scratch[34];
+    acc[30] = scratch[35];
+    acc[31] = scratch[36];
+    acc[32] = scratch[37];
+    acc[33] = scratch[38];
+    acc[34] = scratch[39];
+    acc[35] = scratch[40];
+    acc[36] = scratch[41];
+    acc[37] = scratch[42];
+    acc[38] = scratch[43];
+    acc[39] = scratch[44];
+    acc[40] = scratch[45];
+    acc[41] = scratch[46];
+    acc[42] = scratch[47];
+    acc[43] = scratch[48];
+    acc[44] = scratch[49];
+    acc[45] = scratch[51];
+    acc[46] = scratch[52];
+    acc[47] = scratch[53];
+    acc[48] = scratch[55];
+    acc[49] = scratch[56];
+    acc[50] = scratch[57];
+    acc[51] = scratch[58];
+    acc[52] = scratch[59];
+    acc[53] = scratch[60];
+    acc[54] = scratch[62];
+    acc[55] = scratch[63];
+    acc[56] = scratch[64];
+    acc[57] = scratch[67];
+    acc[58] = scratch[68];
+    acc[59] = scratch[69];
+    acc[60] = scratch[72];
+    acc[61] = scratch[73];
+    acc[62] = scratch[74];
+    acc[63] = scratch[77];
+    acc[64] = scratch[78];
+    acc[65] = scratch[79];
+    acc[66] = scratch[81];
+    acc[67] = scratch[82];
+    acc[68] = scratch[83];
+    acc[69] = scratch[86];
+    acc[70] = scratch[87];
+    acc[71] = scratch[88];
+    acc[72] = scratch[91];
+    acc[73] = scratch[92];
+    acc[74] = scratch[93];
+    acc[75] = scratch[94];
+    acc[76] = scratch[95];
+    acc[77] = scratch[96];
+    acc[78] = scratch[97];
+    acc[79] = scratch[98];
+    acc[80] = scratch[99];
+    acc[81] = scratch[100];
+    acc[82] = scratch[101];
+    acc[83] = scratch[102];
+    acc[84] = scratch[103];
+    acc[85] = scratch[104];
+    acc[86] = scratch[105];
+    acc[87] = scratch[106];
+    acc[88] = scratch[107];
+    acc[89] = scratch[108];
+    acc[90] = scratch[109];
+    acc[91] = scratch[110];
+    acc[92] = scratch[111];
+    acc[93] = scratch[112];
+    acc[94] = scratch[113];
+    acc[95] = scratch[114];
+    acc[96] = scratch[115];
+    acc[97] = scratch[116];
+    acc[98] = scratch[117];
+    acc[99] = scratch[118];
+    acc[100] = scratch[119];
+    acc[101] = scratch[120];
+    acc[102] = scratch[122];
+    acc[103] = scratch[123];
+    acc[104] = scratch[124];
+    acc[105] = scratch[126];
+    acc[106] = scratch[127];
+    acc[107] = scratch[128];
+    acc[108] = scratch[130];
+    acc[109] = scratch[131];
+    acc[110] = scratch[132];
+    acc[111] = scratch[133];
+    acc[112] = scratch[134];
+    acc[113] = scratch[135];
+    acc[114] = scratch[137];
+    acc[115] = scratch[138];
+    acc[116] = scratch[139];
+    acc[117] = scratch[140];
+    acc[118] = scratch[141];
+    acc[119] = scratch[142];
+    acc[120] = scratch[143];
+    acc[121] = scratch[144];
+    acc[122] = scratch[145];
+    acc[123] = scratch[146];
+    acc[124] = scratch[147];
+    acc[125] = scratch[148];
+    acc[126] = scratch[149];
+    acc[127] = scratch[150];
+    acc[128] = scratch[151];
+    acc[129] = scratch[152];
+    acc[130] = scratch[153];
+    acc[131] = scratch[154];
+    acc[132] = scratch[155];
+    acc[133] = scratch[156];
+    acc[134] = scratch[157];
+    acc[135] = scratch[158];
+    acc[136] = scratch[159];
+    acc[137] = scratch[160];
 }
 void hgp_accum_3210(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[161];
@@ -7931,8 +9403,7 @@ void hgp_eval_3210(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
     for (int l = 0; l < 8; ++l) lane_out[l * lane_stride + 137] = tmp[l];
 }
 
-template <bool Accum>
-static inline void hgp_core_3300(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {
+__attribute__((noinline)) static void hgp_core_3300(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -8124,8 +9595,7 @@ static inline void hgp_core_3300(const PrimLaneBatch& in, Vec* __restrict__ acc,
     const Vec n169 = v_fmadd(h2p, v_fnmadd(rp, n99, n60), v_fmadd(pa1, n105, v_mul(wp1, n161)));
     const Vec n170 = v_fmadd(pa1, n106, v_mul(wp1, n163));
     const Vec n171 = v_fmadd(hp5, v_fnmadd(rp, n99, n60), v_fmadd(pa2, n106, v_mul(wp2, n163)));
-    if constexpr (Accum) {
-        (void)lane_out; (void)lane_stride;
+    if (accum) {
         acc[0] = v_add(acc[0], n9);
         acc[1] = v_add(acc[1], n10);
         acc[2] = v_add(acc[2], n11);
@@ -8201,25 +9671,93 @@ static inline void hgp_core_3300(const PrimLaneBatch& in, Vec* __restrict__ acc,
         acc[72] = v_add(acc[72], n170);
         acc[73] = v_add(acc[73], n171);
     } else {
-        (void)acc;
-        v_store_lanes_8(lane_out, lane_stride, 0, n9, n10, n11, n17, n23, n26, n27, n28);
-        v_store_lanes_8(lane_out, lane_stride, 8, n29, n30, n35, n36, n37, n41, n43, n47);
-        v_store_lanes_8(lane_out, lane_stride, 16, n49, n51, n53, n55, n56, n57, n58, n59);
-        v_store_lanes_8(lane_out, lane_stride, 24, n60, n66, n67, n68, n70, n72, n73, n78);
-        v_store_lanes_8(lane_out, lane_stride, 32, n81, n86, n89, n91, n93, n96, n98, n100);
-        v_store_lanes_8(lane_out, lane_stride, 40, n101, n102, n103, n104, n105, n106, n113, n114);
-        v_store_lanes_8(lane_out, lane_stride, 48, n115, n117, n119, n120, n126, n129, n132, n138);
-        v_store_lanes_8(lane_out, lane_stride, 56, n141, n142, n146, n147, n150, n152, n154, n157);
-        v_store_lanes_8(lane_out, lane_stride, 64, n160, n162, n164, n165, n166, n167, n168, n169);
-        v_store_lanes_4(lane_out, lane_stride, 72, n170, n171, v_zero(), v_zero());
+        acc[0] = n9;
+        acc[1] = n10;
+        acc[2] = n11;
+        acc[3] = n17;
+        acc[4] = n23;
+        acc[5] = n26;
+        acc[6] = n27;
+        acc[7] = n28;
+        acc[8] = n29;
+        acc[9] = n30;
+        acc[10] = n35;
+        acc[11] = n36;
+        acc[12] = n37;
+        acc[13] = n41;
+        acc[14] = n43;
+        acc[15] = n47;
+        acc[16] = n49;
+        acc[17] = n51;
+        acc[18] = n53;
+        acc[19] = n55;
+        acc[20] = n56;
+        acc[21] = n57;
+        acc[22] = n58;
+        acc[23] = n59;
+        acc[24] = n60;
+        acc[25] = n66;
+        acc[26] = n67;
+        acc[27] = n68;
+        acc[28] = n70;
+        acc[29] = n72;
+        acc[30] = n73;
+        acc[31] = n78;
+        acc[32] = n81;
+        acc[33] = n86;
+        acc[34] = n89;
+        acc[35] = n91;
+        acc[36] = n93;
+        acc[37] = n96;
+        acc[38] = n98;
+        acc[39] = n100;
+        acc[40] = n101;
+        acc[41] = n102;
+        acc[42] = n103;
+        acc[43] = n104;
+        acc[44] = n105;
+        acc[45] = n106;
+        acc[46] = n113;
+        acc[47] = n114;
+        acc[48] = n115;
+        acc[49] = n117;
+        acc[50] = n119;
+        acc[51] = n120;
+        acc[52] = n126;
+        acc[53] = n129;
+        acc[54] = n132;
+        acc[55] = n138;
+        acc[56] = n141;
+        acc[57] = n142;
+        acc[58] = n146;
+        acc[59] = n147;
+        acc[60] = n150;
+        acc[61] = n152;
+        acc[62] = n154;
+        acc[63] = n157;
+        acc[64] = n160;
+        acc[65] = n162;
+        acc[66] = n164;
+        acc[67] = n165;
+        acc[68] = n166;
+        acc[69] = n167;
+        acc[70] = n168;
+        acc[71] = n169;
+        acc[72] = n170;
+        acc[73] = n171;
     }
 }
 
+void hgp_init_3300(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    hgp_core_3300(in, acc, false);
+}
 void hgp_accum_3300(const PrimLaneBatch& in, Vec* __restrict__ acc) {
-    hgp_core_3300<true>(in, acc, nullptr, 0);
+    hgp_core_3300(in, acc, true);
 }
 void hgp_eval_3300(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
-    hgp_core_3300<false>(in, nullptr, lane_out, lane_stride);
+    alignas(64) Vec acc[74];
+    hgp_core_3300(in, acc, false);
+    v_unpack_lanes(acc, lane_out, lane_stride, 74);
 }
 void hgp_q1_3300(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {
     hgp_eval_3300(in.base, lane_out, lane_stride);
@@ -9078,7 +10616,7 @@ __attribute__((noinline)) static void hgp_stage_3310_1(const HgpCtx_3310& ctx, V
     const Vec n477 = v_fmadd(hpq6, n297, v_fmadd(qc2, n473, v_mul(wq2, n474)));
     scratch[295] = n477;
 }
-static inline void hgp_run_stages_3310(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
+__attribute__((noinline)) static void hgp_run_stages_3310(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rq = v_mul(in.p, inv_pq);
@@ -9139,6 +10677,232 @@ static inline void hgp_run_stages_3310(const PrimLaneBatch& in, Vec* __restrict_
     for (int m = 0; m <= 7; ++m) ctx.F[m] = F[m];
     hgp_stage_3310_0(ctx, scratch);
     hgp_stage_3310_1(ctx, scratch);
+}
+void hgp_init_3310(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    alignas(64) Vec scratch[296];
+    hgp_run_stages_3310(in, scratch);
+    acc[0] = scratch[0];
+    acc[1] = scratch[1];
+    acc[2] = scratch[2];
+    acc[3] = scratch[3];
+    acc[4] = scratch[4];
+    acc[5] = scratch[5];
+    acc[6] = scratch[6];
+    acc[7] = scratch[7];
+    acc[8] = scratch[8];
+    acc[9] = scratch[9];
+    acc[10] = scratch[10];
+    acc[11] = scratch[11];
+    acc[12] = scratch[12];
+    acc[13] = scratch[13];
+    acc[14] = scratch[14];
+    acc[15] = scratch[16];
+    acc[16] = scratch[17];
+    acc[17] = scratch[18];
+    acc[18] = scratch[21];
+    acc[19] = scratch[22];
+    acc[20] = scratch[23];
+    acc[21] = scratch[24];
+    acc[22] = scratch[25];
+    acc[23] = scratch[26];
+    acc[24] = scratch[27];
+    acc[25] = scratch[28];
+    acc[26] = scratch[29];
+    acc[27] = scratch[32];
+    acc[28] = scratch[33];
+    acc[29] = scratch[34];
+    acc[30] = scratch[41];
+    acc[31] = scratch[42];
+    acc[32] = scratch[43];
+    acc[33] = scratch[44];
+    acc[34] = scratch[45];
+    acc[35] = scratch[46];
+    acc[36] = scratch[47];
+    acc[37] = scratch[48];
+    acc[38] = scratch[49];
+    acc[39] = scratch[52];
+    acc[40] = scratch[53];
+    acc[41] = scratch[54];
+    acc[42] = scratch[55];
+    acc[43] = scratch[56];
+    acc[44] = scratch[57];
+    acc[45] = scratch[60];
+    acc[46] = scratch[61];
+    acc[47] = scratch[62];
+    acc[48] = scratch[66];
+    acc[49] = scratch[67];
+    acc[50] = scratch[68];
+    acc[51] = scratch[69];
+    acc[52] = scratch[70];
+    acc[53] = scratch[71];
+    acc[54] = scratch[73];
+    acc[55] = scratch[74];
+    acc[56] = scratch[75];
+    acc[57] = scratch[79];
+    acc[58] = scratch[80];
+    acc[59] = scratch[81];
+    acc[60] = scratch[84];
+    acc[61] = scratch[85];
+    acc[62] = scratch[86];
+    acc[63] = scratch[89];
+    acc[64] = scratch[90];
+    acc[65] = scratch[91];
+    acc[66] = scratch[94];
+    acc[67] = scratch[95];
+    acc[68] = scratch[96];
+    acc[69] = scratch[99];
+    acc[70] = scratch[100];
+    acc[71] = scratch[101];
+    acc[72] = scratch[104];
+    acc[73] = scratch[105];
+    acc[74] = scratch[106];
+    acc[75] = scratch[114];
+    acc[76] = scratch[115];
+    acc[77] = scratch[116];
+    acc[78] = scratch[119];
+    acc[79] = scratch[120];
+    acc[80] = scratch[121];
+    acc[81] = scratch[124];
+    acc[82] = scratch[125];
+    acc[83] = scratch[126];
+    acc[84] = scratch[130];
+    acc[85] = scratch[131];
+    acc[86] = scratch[132];
+    acc[87] = scratch[135];
+    acc[88] = scratch[136];
+    acc[89] = scratch[137];
+    acc[90] = scratch[140];
+    acc[91] = scratch[141];
+    acc[92] = scratch[142];
+    acc[93] = scratch[149];
+    acc[94] = scratch[150];
+    acc[95] = scratch[151];
+    acc[96] = scratch[153];
+    acc[97] = scratch[154];
+    acc[98] = scratch[155];
+    acc[99] = scratch[159];
+    acc[100] = scratch[160];
+    acc[101] = scratch[161];
+    acc[102] = scratch[166];
+    acc[103] = scratch[167];
+    acc[104] = scratch[168];
+    acc[105] = scratch[172];
+    acc[106] = scratch[173];
+    acc[107] = scratch[174];
+    acc[108] = scratch[177];
+    acc[109] = scratch[178];
+    acc[110] = scratch[179];
+    acc[111] = scratch[184];
+    acc[112] = scratch[185];
+    acc[113] = scratch[186];
+    acc[114] = scratch[188];
+    acc[115] = scratch[189];
+    acc[116] = scratch[190];
+    acc[117] = scratch[191];
+    acc[118] = scratch[192];
+    acc[119] = scratch[193];
+    acc[120] = scratch[194];
+    acc[121] = scratch[195];
+    acc[122] = scratch[196];
+    acc[123] = scratch[197];
+    acc[124] = scratch[198];
+    acc[125] = scratch[199];
+    acc[126] = scratch[200];
+    acc[127] = scratch[201];
+    acc[128] = scratch[202];
+    acc[129] = scratch[203];
+    acc[130] = scratch[204];
+    acc[131] = scratch[205];
+    acc[132] = scratch[206];
+    acc[133] = scratch[207];
+    acc[134] = scratch[208];
+    acc[135] = scratch[209];
+    acc[136] = scratch[210];
+    acc[137] = scratch[211];
+    acc[138] = scratch[212];
+    acc[139] = scratch[213];
+    acc[140] = scratch[214];
+    acc[141] = scratch[215];
+    acc[142] = scratch[216];
+    acc[143] = scratch[217];
+    acc[144] = scratch[218];
+    acc[145] = scratch[219];
+    acc[146] = scratch[220];
+    acc[147] = scratch[221];
+    acc[148] = scratch[222];
+    acc[149] = scratch[223];
+    acc[150] = scratch[224];
+    acc[151] = scratch[225];
+    acc[152] = scratch[226];
+    acc[153] = scratch[227];
+    acc[154] = scratch[228];
+    acc[155] = scratch[229];
+    acc[156] = scratch[230];
+    acc[157] = scratch[231];
+    acc[158] = scratch[232];
+    acc[159] = scratch[233];
+    acc[160] = scratch[234];
+    acc[161] = scratch[235];
+    acc[162] = scratch[236];
+    acc[163] = scratch[237];
+    acc[164] = scratch[238];
+    acc[165] = scratch[239];
+    acc[166] = scratch[240];
+    acc[167] = scratch[241];
+    acc[168] = scratch[242];
+    acc[169] = scratch[243];
+    acc[170] = scratch[244];
+    acc[171] = scratch[245];
+    acc[172] = scratch[246];
+    acc[173] = scratch[247];
+    acc[174] = scratch[248];
+    acc[175] = scratch[249];
+    acc[176] = scratch[250];
+    acc[177] = scratch[251];
+    acc[178] = scratch[252];
+    acc[179] = scratch[253];
+    acc[180] = scratch[254];
+    acc[181] = scratch[255];
+    acc[182] = scratch[256];
+    acc[183] = scratch[257];
+    acc[184] = scratch[258];
+    acc[185] = scratch[259];
+    acc[186] = scratch[260];
+    acc[187] = scratch[261];
+    acc[188] = scratch[262];
+    acc[189] = scratch[263];
+    acc[190] = scratch[264];
+    acc[191] = scratch[265];
+    acc[192] = scratch[266];
+    acc[193] = scratch[267];
+    acc[194] = scratch[268];
+    acc[195] = scratch[269];
+    acc[196] = scratch[270];
+    acc[197] = scratch[271];
+    acc[198] = scratch[272];
+    acc[199] = scratch[273];
+    acc[200] = scratch[274];
+    acc[201] = scratch[275];
+    acc[202] = scratch[276];
+    acc[203] = scratch[277];
+    acc[204] = scratch[278];
+    acc[205] = scratch[279];
+    acc[206] = scratch[280];
+    acc[207] = scratch[281];
+    acc[208] = scratch[282];
+    acc[209] = scratch[283];
+    acc[210] = scratch[284];
+    acc[211] = scratch[285];
+    acc[212] = scratch[286];
+    acc[213] = scratch[287];
+    acc[214] = scratch[288];
+    acc[215] = scratch[289];
+    acc[216] = scratch[290];
+    acc[217] = scratch[291];
+    acc[218] = scratch[292];
+    acc[219] = scratch[293];
+    acc[220] = scratch[294];
+    acc[221] = scratch[295];
 }
 void hgp_accum_3310(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     alignas(64) Vec scratch[296];

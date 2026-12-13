@@ -20,6 +20,7 @@ struct PrimLaneBatchQ1 {
     __m256d ab_x, ab_y, ab_z;
     __m256d cd_x, cd_y, cd_z;
 };
+using InitFn    = void (*)(const PrimLaneBatch& in, __m256d* __restrict__ acc);
 using AccumFn   = void (*)(const PrimLaneBatch& in, __m256d* __restrict__ acc);
 using EvalFn    = void (*)(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride);
 using Q1Fn      = void (*)(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride);
@@ -28,6 +29,7 @@ using SpAccumFn = void (*)(const PrimLaneBatch& in, __m256d pref_p,
                            __m256d* __restrict__ acc_s, __m256d* __restrict__ acc_p);
 struct ClassKernels {
     Q1Fn q1_fn;
+    InitFn init_fn;
     AccumFn acc_fn;
     EvalFn ev_fn;
     bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]
@@ -51,6 +53,7 @@ struct PrimLaneBatchQ1 {
     __m512d ab_x, ab_y, ab_z;
     __m512d cd_x, cd_y, cd_z;
 };
+using InitFn    = void (*)(const PrimLaneBatch& in, __m512d* __restrict__ acc);
 using AccumFn   = void (*)(const PrimLaneBatch& in, __m512d* __restrict__ acc);
 using EvalFn    = void (*)(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride);
 using Q1Fn      = void (*)(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride);
@@ -59,6 +62,7 @@ using SpAccumFn = void (*)(const PrimLaneBatch& in, __m512d pref_p,
                            __m512d* __restrict__ acc_s, __m512d* __restrict__ acc_p);
 struct ClassKernels {
     Q1Fn q1_fn;
+    InitFn init_fn;
     AccumFn acc_fn;
     EvalFn ev_fn;
     bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]

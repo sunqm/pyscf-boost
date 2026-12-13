@@ -18,6 +18,19 @@ namespace jk_avx2 {
 namespace jk_avx512 {
 #endif
 
+struct HighLQ1Item {
+    double p, q, h2p, h2q, g;
+    double pa[3], qc[3], pq[3], ab[3], cd[3];
+    int32_t si, sj, sk, sl;
+    uint8_t diag_abcd;
+};
+
+struct HighLQ1Bucket {
+    uint16_t key = 0;
+    int count = 0;
+    HighLQ1Item items[kSimdW];
+};
+
 struct HighLScratch {
     std::vector<Vec> vrr_1d;         // [3 * (LAB+1) * (LCD+1) * Nr]
     std::vector<Vec> I1d_vec;        // [3 * sa * sb * sc * sd * Nr] (for 1D-HRR two-center lb/ld>=3)
@@ -34,6 +47,12 @@ struct HighLScratch {
     std::vector<double> work_b;      // intermediate [nf*nsab] or [nscd*nsab] or [nsab*nscd]
     std::vector<double> canon_sph;   // [nsab * nscd] or [nab * ncd]
     std::vector<std::pair<int, int>> surv;
+
+    // Batched independent m==1 high-L quartets keyed by canonical (la, lb, lc, ld)
+    std::vector<int16_t> q1_key_to_slot;
+    std::vector<HighLQ1Bucket> q1_buckets;
+    std::vector<int> q1_nonempty;
+    std::vector<double> q1_lanes;
 };
 
 static inline void hl_scale_pd(double* __restrict__ dst, const double* __restrict__ src,
@@ -692,6 +711,128 @@ static inline void assemble_e0f0_hsum_add(const PairEyzPlan& pe, const PairEyzPl
     }
 }
 
+static inline void hl_finish_e0f0_to_target(
+    int la, int lb, int lc, int ld, int nf, bool cart,
+    const double* AB, const double* CD, const double* e0f0_src,
+    double* dst_out, HighLScratch& sc) {
+    const int na = jk::ncart(la), nb = jk::ncart(lb), nc = jk::ncart(lc), nd = jk::ncart(ld);
+    const int nsa = jk::nsph(la), nsb = jk::nsph(lb), nsc = jk::nsph(lc), nsd = jk::nsph(ld);
+    const int bra_out = cart ? (na * nb) : (nsa * nsb);
+    const int ket_out = cart ? (nc * nd) : (nsc * nsd);
+    const bool ket_triv = cart ? (ld == 0) : (lc <= 1 && ld == 0);
+    if (ket_triv) {
+        hl_pair_hrr_c2s(la, lb, nf, AB, cart, e0f0_src, dst_out,
+                        sc.hrr_b0, sc.hrr_b1, sc.work_a);
+        return;
+    }
+    const size_t sz_bra_nf = size_t(bra_out) * nf;
+    const size_t sz_ket_bra = size_t(ket_out) * bra_out;
+    const size_t need = std::max(sz_bra_nf, sz_ket_bra);
+    if (sc.work_a.size() < need) sc.work_a.resize(need);
+    if (sc.work_b.size() < need) sc.work_b.resize(need);
+    hl_pair_hrr_c2s(la, lb, nf, AB, cart, e0f0_src, sc.work_a.data(),
+                    sc.hrr_b0, sc.hrr_b1, sc.work_b);
+    if (sc.work_b.size() < sz_bra_nf) sc.work_b.resize(sz_bra_nf);
+    hl_transpose_2d(bra_out, nf, sc.work_a.data(), sc.work_b.data());
+    std::vector<double>& ktmp = (e0f0_src != sc.e0f0_dbl.data()) ? sc.e0f0_dbl : sc.row_lanes;
+    hl_pair_hrr_c2s(lc, ld, bra_out, CD, cart, sc.work_b.data(), sc.work_a.data(),
+                    sc.hrr_b0, sc.hrr_b1, ktmp);
+    hl_transpose_2d(ket_out, bra_out, sc.work_a.data(), dst_out);
+}
+
+template <typename ContractFn, typename ContractStripFn>
+static void hl_flush_q1_bucket(
+    int slot, bool cart, HighLScratch& sc,
+    ContractFn&& contract_full, ContractStripFn&& contract_strip) {
+    auto& b = sc.q1_buckets[slot];
+    const int cnt = b.count;
+    if (cnt == 0) return;
+    const uint16_t key = b.key;
+    const int la = (key >> 9) & 7, lb = (key >> 6) & 7;
+    const int lc = (key >> 3) & 7, ld = key & 7;
+    const int LAB = la + lb, LCD = lc + ld;
+    const int Nr = (LAB + LCD) / 2 + 1;
+    const auto& pe = get_eyz_plan(la, lb);
+    const auto& pf = get_eyz_plan(lc, ld);
+    const int ne = pe.ne, nf = pf.ne;
+    const size_t nene = size_t(ne) * nf;
+    const int lstr = ((int(nene) + 7) & ~7) + 8;
+
+    const size_t need_vrr = size_t(3) * (LAB + 1) * (LCD + 1) * Nr;
+    if (sc.vrr_1d.size() < need_vrr) sc.vrr_1d.resize(need_vrr);
+    if (sc.e0f0_vec.size() < nene) sc.e0f0_vec.resize(nene);
+    if (sc.q1_lanes.size() < size_t(kSimdW) * lstr) sc.q1_lanes.resize(size_t(kSimdW) * lstr);
+
+    alignas(64) double p_a[kSimdW], q_a[kSimdW], h2p_a[kSimdW], h2q_a[kSimdW], g_a[kSimdW];
+    alignas(64) double pax[kSimdW], pay[kSimdW], paz[kSimdW];
+    alignas(64) double qcx[kSimdW], qcy[kSimdW], qcz[kSimdW];
+    alignas(64) double pqx[kSimdW], pqy[kSimdW], pqz[kSimdW];
+    for (int l = 0; l < kSimdW; ++l) {
+        const auto& it = b.items[l < cnt ? l : 0];
+        p_a[l] = it.p; q_a[l] = it.q;
+        h2p_a[l] = it.h2p; h2q_a[l] = it.h2q;
+        pax[l] = it.pa[0]; pay[l] = it.pa[1]; paz[l] = it.pa[2];
+        qcx[l] = it.qc[0]; qcy[l] = it.qc[1]; qcz[l] = it.qc[2];
+        pqx[l] = it.pq[0]; pqy[l] = it.pq[1]; pqz[l] = it.pq[2];
+        g_a[l] = (l < cnt) ? it.g : 0.0;
+    }
+    const Vec PA_v[3] = {v_loadu(pax), v_loadu(pay), v_loadu(paz)};
+    const Vec QC_v[3] = {v_loadu(qcx), v_loadu(qcy), v_loadu(qcz)};
+    const Vec PQ_v[3] = {v_loadu(pqx), v_loadu(pqy), v_loadu(pqz)};
+    compute_1d_rys_vrr_vec(LAB, LCD, Nr,
+                           v_loadu(p_a), v_loadu(q_a), v_loadu(h2p_a), v_loadu(h2q_a),
+                           PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data());
+    assemble_e0f0_vec<false>(pe, pf, LAB, LCD, Nr, sc.vrr_1d.data(), sc.e0f0_vec.data());
+    v_unpack_lanes(sc.e0f0_vec.data(), sc.q1_lanes.data(), lstr, int(nene));
+
+    const int na = jk::ncart(la), nb = jk::ncart(lb), nc = jk::ncart(lc), nd = jk::ncart(ld);
+    const int nab = na * nb, ncd = nc * nd;
+    const int nsa = jk::nsph(la), nsb = jk::nsph(lb), nsc = jk::nsph(lc), nsd = jk::nsph(ld);
+    const int nsph_q = nsa * nsb * nsc * nsd;
+
+    if (cart) {
+        const size_t n_cart_q = size_t(nab) * ncd;
+        if (sc.canon_sph.size() < n_cart_q) sc.canon_sph.resize(n_cart_q);
+        for (int l = 0; l < cnt; ++l) {
+            const auto& it = b.items[l];
+            hl_finish_e0f0_to_target(la, lb, lc, ld, nf, true, it.ab, it.cd,
+                                     sc.q1_lanes.data() + size_t(l) * lstr,
+                                     sc.canon_sph.data(), sc);
+            constexpr int B_TILE = 32;
+            const bool dab = (it.si == it.sj), dcd = (it.sk == it.sl);
+            for (int ab0 = 0; ab0 < nab; ab0 += B_TILE) {
+                const int B = std::min(B_TILE, nab - ab0);
+                contract_strip(sc.canon_sph.data() + size_t(ab0) * ncd,
+                               it.si, it.sj, it.sk, it.sl, na, nb, nc, nd, ab0, B, ncd,
+                               dab, dcd, it.diag_abcd != 0);
+            }
+        }
+    } else {
+        if ((int)sc.canon_sph.size() < nsph_q) sc.canon_sph.resize(nsph_q);
+        for (int l = 0; l < cnt; ++l) {
+            const auto& it = b.items[l];
+            hl_finish_e0f0_to_target(la, lb, lc, ld, nf, false, it.ab, it.cd,
+                                     sc.q1_lanes.data() + size_t(l) * lstr,
+                                     sc.canon_sph.data(), sc);
+            contract_full(sc.canon_sph.data(), it.si, it.sj, it.sk, it.sl,
+                          nsa, nsb, nsc, nsd, it.si == it.sj, it.sk == it.sl, it.diag_abcd != 0);
+        }
+    }
+    b.count = 0;
+}
+
+template <typename ContractFn, typename ContractStripFn>
+static void hl_drain_q1_buckets(
+    bool cart, HighLScratch& sc,
+    ContractFn&& contract_full, ContractStripFn&& contract_strip) {
+    for (int slot : sc.q1_nonempty) {
+        if (sc.q1_buckets[slot].count > 0) {
+            hl_flush_q1_bucket(slot, cart, sc, contract_full, contract_strip);
+        }
+    }
+    sc.q1_nonempty.clear();
+}
+
 template <typename ContractFn, typename ContractStripFn>
 static void rys_eval_high_l(
     const jk::DirectJKOpt& opt, int ig, int jg, double rem_m,
@@ -1130,6 +1271,44 @@ static void rys_eval_high_l(
         const bool diag_ab = (si == sj), diag_cd = (sk == sl), diag_abcd = (ig == jg);
 
         const size_t n_surv = surv.size();
+        if (n_surv == 1 && nene <= 8192ULL) {
+            const uint16_t key = uint16_t((la << 9) | (lb << 6) | (lc << 3) | ld);
+            if (sc.q1_key_to_slot.empty()) sc.q1_key_to_slot.assign(4096, -1);
+            int16_t slot = sc.q1_key_to_slot[key];
+            if (slot < 0) {
+                slot = int16_t(sc.q1_buckets.size());
+                sc.q1_buckets.push_back(HighLQ1Bucket{key, 0, {}});
+                sc.q1_key_to_slot[key] = slot;
+            }
+            auto& b = sc.q1_buckets[slot];
+            if (b.count == 0) sc.q1_nonempty.push_back(slot);
+            const uint32_t pi = gb.prim_off + surv[0].first;
+            const uint32_t pj = gk.prim_off + surv[0].second;
+            auto& it = b.items[b.count++];
+            it.p = opt.flat_p[pi];
+            it.q = opt.flat_p[pj];
+            it.h2p = opt.flat_h2p[pi];
+            it.h2q = opt.flat_h2p[pj];
+            it.g = opt.flat_g_over_p[pi] * opt.flat_g_over_p[pj];
+            it.pa[0] = opt.flat_px[pi] - cA[0];
+            it.pa[1] = opt.flat_py[pi] - cA[1];
+            it.pa[2] = opt.flat_pz[pi] - cA[2];
+            it.qc[0] = opt.flat_px[pj] - cC[0];
+            it.qc[1] = opt.flat_py[pj] - cC[1];
+            it.qc[2] = opt.flat_pz[pj] - cC[2];
+            it.pq[0] = opt.flat_px[pi] - opt.flat_px[pj];
+            it.pq[1] = opt.flat_py[pi] - opt.flat_py[pj];
+            it.pq[2] = opt.flat_pz[pi] - opt.flat_pz[pj];
+            it.ab[0] = AB[0]; it.ab[1] = AB[1]; it.ab[2] = AB[2];
+            it.cd[0] = CD[0]; it.cd[1] = CD[1]; it.cd[2] = CD[2];
+            it.si = si; it.sj = sj; it.sk = sk; it.sl = sl;
+            it.diag_abcd = diag_abcd ? 1 : 0;
+            if (b.count == kSimdW) {
+                hl_flush_q1_bucket(slot, opt.cart, sc, contract_full, contract_strip);
+            }
+            return;
+        }
+
         if (sc.e0f0_dbl.size() < nene) sc.e0f0_dbl.resize(nene);
 
         if (nene <= 24576ULL && n_surv > size_t(kSimdW)) {

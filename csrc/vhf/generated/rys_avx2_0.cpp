@@ -146,7 +146,8 @@ void rys_q1_0000(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     for (int l = 0; l < 4; ++l) lane_out[l * lane_stride] = tmp[l];
 }
 
-void rys_accum_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+template <bool Accum>
+static inline void rys_core_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -189,16 +190,23 @@ void rys_accum_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
             Vec* __restrict__ dst = acc + int(kEIdx[m]) * 1;
             {
                 Vec a0 = v_mul(gx[0], yz[0]);
-                dst[0] = v_add(dst[0], a0);
+                if constexpr (Accum) dst[0] = v_add(dst[0], a0);
+                else dst[0] = a0;
             }
         }
     }
 }
 
+void rys_init_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_1000<false>(in, acc);
+}
+void rys_accum_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_1000<true>(in, acc);
+}
+
 void rys_eval_1000(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
     alignas(64) Vec acc[3];
-    for (int i = 0; i < 3; ++i) acc[i] = v_zero();
-    rys_accum_1000(in, acc);
+    rys_core_1000<false>(in, acc);
     v_unpack_lanes(acc, lane_out, lane_stride, 3);
 }
 
@@ -764,7 +772,7 @@ void rys_q1_2120(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_2121(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -860,10 +868,17 @@ void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[34], a1);
                 a2 = v_fmadd(gx[16], yz[35], a2);
                 a3 = v_fmadd(gx[15], yz[36], a3);
-                dst[0] = v_add(dst[0], a0);
-                dst[1] = v_add(dst[1], a1);
-                dst[2] = v_add(dst[2], a2);
-                dst[3] = v_add(dst[3], a3);
+                if (accum) {
+                    dst[0] = v_add(dst[0], a0);
+                    dst[1] = v_add(dst[1], a1);
+                    dst[2] = v_add(dst[2], a2);
+                    dst[3] = v_add(dst[3], a3);
+                } else {
+                    dst[0] = a0;
+                    dst[1] = a1;
+                    dst[2] = a2;
+                    dst[3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[4]);
@@ -882,10 +897,17 @@ void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[38], a1);
                 a2 = v_fmadd(gx[18], yz[33], a2);
                 a3 = v_fmadd(gx[17], yz[34], a3);
-                dst[4] = v_add(dst[4], a0);
-                dst[5] = v_add(dst[5], a1);
-                dst[6] = v_add(dst[6], a2);
-                dst[7] = v_add(dst[7], a3);
+                if (accum) {
+                    dst[4] = v_add(dst[4], a0);
+                    dst[5] = v_add(dst[5], a1);
+                    dst[6] = v_add(dst[6], a2);
+                    dst[7] = v_add(dst[7], a3);
+                } else {
+                    dst[4] = a0;
+                    dst[5] = a1;
+                    dst[6] = a2;
+                    dst[7] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[2], yz[2]);
@@ -904,10 +926,17 @@ void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[36], a1);
                 a2 = v_fmadd(gx[16], yz[37], a2);
                 a3 = v_fmadd(gx[16], yz[38], a3);
-                dst[8] = v_add(dst[8], a0);
-                dst[9] = v_add(dst[9], a1);
-                dst[10] = v_add(dst[10], a2);
-                dst[11] = v_add(dst[11], a3);
+                if (accum) {
+                    dst[8] = v_add(dst[8], a0);
+                    dst[9] = v_add(dst[9], a1);
+                    dst[10] = v_add(dst[10], a2);
+                    dst[11] = v_add(dst[11], a3);
+                } else {
+                    dst[8] = a0;
+                    dst[9] = a1;
+                    dst[10] = a2;
+                    dst[11] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[6]);
@@ -926,13 +955,27 @@ void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[40], a1);
                 a2 = v_fmadd(gx[15], yz[41], a2);
                 a3 = v_fmadd(gx[15], yz[42], a3);
-                dst[12] = v_add(dst[12], a0);
-                dst[13] = v_add(dst[13], a1);
-                dst[14] = v_add(dst[14], a2);
-                dst[15] = v_add(dst[15], a3);
+                if (accum) {
+                    dst[12] = v_add(dst[12], a0);
+                    dst[13] = v_add(dst[13], a1);
+                    dst[14] = v_add(dst[14], a2);
+                    dst[15] = v_add(dst[15], a3);
+                } else {
+                    dst[12] = a0;
+                    dst[13] = a1;
+                    dst[14] = a2;
+                    dst[15] = a3;
+                }
             }
         }
     }
+}
+
+void rys_init_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2121(in, acc, false);
+}
+void rys_accum_2121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2121(in, acc, true);
 }
 
 void rys_q1_2121(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
@@ -1018,7 +1061,7 @@ void rys_q1_2121(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_2211(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -1098,10 +1141,17 @@ void rys_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[9], yz[22], a1);
                 a2 = v_fmadd(gx[9], yz[23], a2);
                 a3 = v_fmadd(gx[11], yz[21], a3);
-                dst[0] = v_add(dst[0], a0);
-                dst[1] = v_add(dst[1], a1);
-                dst[2] = v_add(dst[2], a2);
-                dst[3] = v_add(dst[3], a3);
+                if (accum) {
+                    dst[0] = v_add(dst[0], a0);
+                    dst[1] = v_add(dst[1], a1);
+                    dst[2] = v_add(dst[2], a2);
+                    dst[3] = v_add(dst[3], a3);
+                } else {
+                    dst[0] = a0;
+                    dst[1] = a1;
+                    dst[2] = a2;
+                    dst[3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[1], yz[1]);
@@ -1120,20 +1170,35 @@ void rys_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[10], yz[23], a1);
                 a2 = v_fmadd(gx[9], yz[24], a2);
                 a3 = v_fmadd(gx[9], yz[25], a3);
-                dst[4] = v_add(dst[4], a0);
-                dst[5] = v_add(dst[5], a1);
-                dst[6] = v_add(dst[6], a2);
-                dst[7] = v_add(dst[7], a3);
+                if (accum) {
+                    dst[4] = v_add(dst[4], a0);
+                    dst[5] = v_add(dst[5], a1);
+                    dst[6] = v_add(dst[6], a2);
+                    dst[7] = v_add(dst[7], a3);
+                } else {
+                    dst[4] = a0;
+                    dst[5] = a1;
+                    dst[6] = a2;
+                    dst[7] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[5]);
                 a0 = v_fmadd(gx[3], yz[12], a0);
                 a0 = v_fmadd(gx[6], yz[19], a0);
                 a0 = v_fmadd(gx[9], yz[26], a0);
-                dst[8] = v_add(dst[8], a0);
+                if (accum) dst[8] = v_add(dst[8], a0);
+                else dst[8] = a0;
             }
         }
     }
+}
+
+void rys_init_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2211(in, acc, false);
+}
+void rys_accum_2211(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2211(in, acc, true);
 }
 
 void rys_q1_2211(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
@@ -1299,7 +1364,7 @@ void rys_q1_2220(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_2221(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -1395,10 +1460,17 @@ void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[34], a1);
                 a2 = v_fmadd(gx[16], yz[35], a2);
                 a3 = v_fmadd(gx[15], yz[36], a3);
-                dst[0] = v_add(dst[0], a0);
-                dst[1] = v_add(dst[1], a1);
-                dst[2] = v_add(dst[2], a2);
-                dst[3] = v_add(dst[3], a3);
+                if (accum) {
+                    dst[0] = v_add(dst[0], a0);
+                    dst[1] = v_add(dst[1], a1);
+                    dst[2] = v_add(dst[2], a2);
+                    dst[3] = v_add(dst[3], a3);
+                } else {
+                    dst[0] = a0;
+                    dst[1] = a1;
+                    dst[2] = a2;
+                    dst[3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[4]);
@@ -1417,10 +1489,17 @@ void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[38], a1);
                 a2 = v_fmadd(gx[18], yz[33], a2);
                 a3 = v_fmadd(gx[17], yz[34], a3);
-                dst[4] = v_add(dst[4], a0);
-                dst[5] = v_add(dst[5], a1);
-                dst[6] = v_add(dst[6], a2);
-                dst[7] = v_add(dst[7], a3);
+                if (accum) {
+                    dst[4] = v_add(dst[4], a0);
+                    dst[5] = v_add(dst[5], a1);
+                    dst[6] = v_add(dst[6], a2);
+                    dst[7] = v_add(dst[7], a3);
+                } else {
+                    dst[4] = a0;
+                    dst[5] = a1;
+                    dst[6] = a2;
+                    dst[7] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[2], yz[2]);
@@ -1439,10 +1518,17 @@ void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[36], a1);
                 a2 = v_fmadd(gx[16], yz[37], a2);
                 a3 = v_fmadd(gx[16], yz[38], a3);
-                dst[8] = v_add(dst[8], a0);
-                dst[9] = v_add(dst[9], a1);
-                dst[10] = v_add(dst[10], a2);
-                dst[11] = v_add(dst[11], a3);
+                if (accum) {
+                    dst[8] = v_add(dst[8], a0);
+                    dst[9] = v_add(dst[9], a1);
+                    dst[10] = v_add(dst[10], a2);
+                    dst[11] = v_add(dst[11], a3);
+                } else {
+                    dst[8] = a0;
+                    dst[9] = a1;
+                    dst[10] = a2;
+                    dst[11] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[6]);
@@ -1461,19 +1547,32 @@ void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[40], a1);
                 a2 = v_fmadd(gx[15], yz[41], a2);
                 a3 = v_fmadd(gx[15], yz[42], a3);
-                dst[12] = v_add(dst[12], a0);
-                dst[13] = v_add(dst[13], a1);
-                dst[14] = v_add(dst[14], a2);
-                dst[15] = v_add(dst[15], a3);
+                if (accum) {
+                    dst[12] = v_add(dst[12], a0);
+                    dst[13] = v_add(dst[13], a1);
+                    dst[14] = v_add(dst[14], a2);
+                    dst[15] = v_add(dst[15], a3);
+                } else {
+                    dst[12] = a0;
+                    dst[13] = a1;
+                    dst[14] = a2;
+                    dst[15] = a3;
+                }
             }
         }
     }
 }
 
+void rys_init_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2221(in, acc, false);
+}
+void rys_accum_2221(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2221(in, acc, true);
+}
+
 void rys_eval_2221(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
     alignas(64) Vec acc[496];
-    for (int i = 0; i < 496; ++i) acc[i] = v_zero();
-    rys_accum_2221(in, acc);
+    rys_core_2221(in, acc, false);
     v_unpack_lanes(acc, lane_out, lane_stride, 496);
 }
 
@@ -1560,7 +1659,7 @@ void rys_q1_2221(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_2222(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -1701,10 +1800,17 @@ void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[20 + fx1], yz[60 + fyz1], a1);
                 a2 = v_fmadd(gx[20 + fx2], yz[60 + fyz2], a2);
                 a3 = v_fmadd(gx[20 + fx3], yz[60 + fyz3], a3);
-                dst[f + 0] = v_add(dst[f + 0], a0);
-                dst[f + 1] = v_add(dst[f + 1], a1);
-                dst[f + 2] = v_add(dst[f + 2], a2);
-                dst[f + 3] = v_add(dst[f + 3], a3);
+                if (accum) {
+                    dst[f + 0] = v_add(dst[f + 0], a0);
+                    dst[f + 1] = v_add(dst[f + 1], a1);
+                    dst[f + 2] = v_add(dst[f + 2], a2);
+                    dst[f + 3] = v_add(dst[f + 3], a3);
+                } else {
+                    dst[f + 0] = a0;
+                    dst[f + 1] = a1;
+                    dst[f + 2] = a2;
+                    dst[f + 3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[12]);
@@ -1712,7 +1818,8 @@ void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[42], a0);
                 a0 = v_fmadd(gx[15], yz[57], a0);
                 a0 = v_fmadd(gx[20], yz[72], a0);
-                dst[28] = v_add(dst[28], a0);
+                if (accum) dst[28] = v_add(dst[28], a0);
+                else dst[28] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[13]);
@@ -1720,7 +1827,8 @@ void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[43], a0);
                 a0 = v_fmadd(gx[15], yz[58], a0);
                 a0 = v_fmadd(gx[20], yz[73], a0);
-                dst[29] = v_add(dst[29], a0);
+                if (accum) dst[29] = v_add(dst[29], a0);
+                else dst[29] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[14]);
@@ -1728,16 +1836,23 @@ void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[44], a0);
                 a0 = v_fmadd(gx[15], yz[59], a0);
                 a0 = v_fmadd(gx[20], yz[74], a0);
-                dst[30] = v_add(dst[30], a0);
+                if (accum) dst[30] = v_add(dst[30], a0);
+                else dst[30] = a0;
             }
         }
     }
 }
 
+void rys_init_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2222(in, acc, false);
+}
+void rys_accum_2222(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_2222(in, acc, true);
+}
+
 void rys_eval_2222(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
     alignas(64) Vec acc[961];
-    for (int i = 0; i < 961; ++i) acc[i] = v_zero();
-    rys_accum_2222(in, acc);
+    rys_core_2222(in, acc, false);
     v_unpack_lanes(acc, lane_out, lane_stride, 961);
 }
 
@@ -2026,7 +2141,7 @@ void rys_q1_3021(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_3022(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_3022(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -2148,34 +2263,51 @@ void rys_accum_3022(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15 + fx1], yz[45 + fyz1], a1);
                 a2 = v_fmadd(gx[15 + fx2], yz[45 + fyz2], a2);
                 a3 = v_fmadd(gx[15 + fx3], yz[45 + fyz3], a3);
-                dst[f + 0] = v_add(dst[f + 0], a0);
-                dst[f + 1] = v_add(dst[f + 1], a1);
-                dst[f + 2] = v_add(dst[f + 2], a2);
-                dst[f + 3] = v_add(dst[f + 3], a3);
+                if (accum) {
+                    dst[f + 0] = v_add(dst[f + 0], a0);
+                    dst[f + 1] = v_add(dst[f + 1], a1);
+                    dst[f + 2] = v_add(dst[f + 2], a2);
+                    dst[f + 3] = v_add(dst[f + 3], a3);
+                } else {
+                    dst[f + 0] = a0;
+                    dst[f + 1] = a1;
+                    dst[f + 2] = a2;
+                    dst[f + 3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[12]);
                 a0 = v_fmadd(gx[5], yz[27], a0);
                 a0 = v_fmadd(gx[10], yz[42], a0);
                 a0 = v_fmadd(gx[15], yz[57], a0);
-                dst[28] = v_add(dst[28], a0);
+                if (accum) dst[28] = v_add(dst[28], a0);
+                else dst[28] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[13]);
                 a0 = v_fmadd(gx[5], yz[28], a0);
                 a0 = v_fmadd(gx[10], yz[43], a0);
                 a0 = v_fmadd(gx[15], yz[58], a0);
-                dst[29] = v_add(dst[29], a0);
+                if (accum) dst[29] = v_add(dst[29], a0);
+                else dst[29] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[14]);
                 a0 = v_fmadd(gx[5], yz[29], a0);
                 a0 = v_fmadd(gx[10], yz[44], a0);
                 a0 = v_fmadd(gx[15], yz[59], a0);
-                dst[30] = v_add(dst[30], a0);
+                if (accum) dst[30] = v_add(dst[30], a0);
+                else dst[30] = a0;
             }
         }
     }
+}
+
+void rys_init_3022(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3022(in, acc, false);
+}
+void rys_accum_3022(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3022(in, acc, true);
 }
 
 void rys_q1_3022(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
@@ -2503,7 +2635,7 @@ void rys_q1_3120(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_3121(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -2599,10 +2731,17 @@ void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[34], a1);
                 a2 = v_fmadd(gx[16], yz[35], a2);
                 a3 = v_fmadd(gx[15], yz[36], a3);
-                dst[0] = v_add(dst[0], a0);
-                dst[1] = v_add(dst[1], a1);
-                dst[2] = v_add(dst[2], a2);
-                dst[3] = v_add(dst[3], a3);
+                if (accum) {
+                    dst[0] = v_add(dst[0], a0);
+                    dst[1] = v_add(dst[1], a1);
+                    dst[2] = v_add(dst[2], a2);
+                    dst[3] = v_add(dst[3], a3);
+                } else {
+                    dst[0] = a0;
+                    dst[1] = a1;
+                    dst[2] = a2;
+                    dst[3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[4]);
@@ -2621,10 +2760,17 @@ void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[38], a1);
                 a2 = v_fmadd(gx[18], yz[33], a2);
                 a3 = v_fmadd(gx[17], yz[34], a3);
-                dst[4] = v_add(dst[4], a0);
-                dst[5] = v_add(dst[5], a1);
-                dst[6] = v_add(dst[6], a2);
-                dst[7] = v_add(dst[7], a3);
+                if (accum) {
+                    dst[4] = v_add(dst[4], a0);
+                    dst[5] = v_add(dst[5], a1);
+                    dst[6] = v_add(dst[6], a2);
+                    dst[7] = v_add(dst[7], a3);
+                } else {
+                    dst[4] = a0;
+                    dst[5] = a1;
+                    dst[6] = a2;
+                    dst[7] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[2], yz[2]);
@@ -2643,10 +2789,17 @@ void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[36], a1);
                 a2 = v_fmadd(gx[16], yz[37], a2);
                 a3 = v_fmadd(gx[16], yz[38], a3);
-                dst[8] = v_add(dst[8], a0);
-                dst[9] = v_add(dst[9], a1);
-                dst[10] = v_add(dst[10], a2);
-                dst[11] = v_add(dst[11], a3);
+                if (accum) {
+                    dst[8] = v_add(dst[8], a0);
+                    dst[9] = v_add(dst[9], a1);
+                    dst[10] = v_add(dst[10], a2);
+                    dst[11] = v_add(dst[11], a3);
+                } else {
+                    dst[8] = a0;
+                    dst[9] = a1;
+                    dst[10] = a2;
+                    dst[11] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[6]);
@@ -2665,13 +2818,27 @@ void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[15], yz[40], a1);
                 a2 = v_fmadd(gx[15], yz[41], a2);
                 a3 = v_fmadd(gx[15], yz[42], a3);
-                dst[12] = v_add(dst[12], a0);
-                dst[13] = v_add(dst[13], a1);
-                dst[14] = v_add(dst[14], a2);
-                dst[15] = v_add(dst[15], a3);
+                if (accum) {
+                    dst[12] = v_add(dst[12], a0);
+                    dst[13] = v_add(dst[13], a1);
+                    dst[14] = v_add(dst[14], a2);
+                    dst[15] = v_add(dst[15], a3);
+                } else {
+                    dst[12] = a0;
+                    dst[13] = a1;
+                    dst[14] = a2;
+                    dst[15] = a3;
+                }
             }
         }
     }
+}
+
+void rys_init_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3121(in, acc, false);
+}
+void rys_accum_3121(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3121(in, acc, true);
 }
 
 void rys_q1_3121(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
@@ -2757,7 +2924,7 @@ void rys_q1_3121(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_3122(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -2898,10 +3065,17 @@ void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[20 + fx1], yz[60 + fyz1], a1);
                 a2 = v_fmadd(gx[20 + fx2], yz[60 + fyz2], a2);
                 a3 = v_fmadd(gx[20 + fx3], yz[60 + fyz3], a3);
-                dst[f + 0] = v_add(dst[f + 0], a0);
-                dst[f + 1] = v_add(dst[f + 1], a1);
-                dst[f + 2] = v_add(dst[f + 2], a2);
-                dst[f + 3] = v_add(dst[f + 3], a3);
+                if (accum) {
+                    dst[f + 0] = v_add(dst[f + 0], a0);
+                    dst[f + 1] = v_add(dst[f + 1], a1);
+                    dst[f + 2] = v_add(dst[f + 2], a2);
+                    dst[f + 3] = v_add(dst[f + 3], a3);
+                } else {
+                    dst[f + 0] = a0;
+                    dst[f + 1] = a1;
+                    dst[f + 2] = a2;
+                    dst[f + 3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[12]);
@@ -2909,7 +3083,8 @@ void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[42], a0);
                 a0 = v_fmadd(gx[15], yz[57], a0);
                 a0 = v_fmadd(gx[20], yz[72], a0);
-                dst[28] = v_add(dst[28], a0);
+                if (accum) dst[28] = v_add(dst[28], a0);
+                else dst[28] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[13]);
@@ -2917,7 +3092,8 @@ void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[43], a0);
                 a0 = v_fmadd(gx[15], yz[58], a0);
                 a0 = v_fmadd(gx[20], yz[73], a0);
-                dst[29] = v_add(dst[29], a0);
+                if (accum) dst[29] = v_add(dst[29], a0);
+                else dst[29] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[14]);
@@ -2925,16 +3101,23 @@ void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[44], a0);
                 a0 = v_fmadd(gx[15], yz[59], a0);
                 a0 = v_fmadd(gx[20], yz[74], a0);
-                dst[30] = v_add(dst[30], a0);
+                if (accum) dst[30] = v_add(dst[30], a0);
+                else dst[30] = a0;
             }
         }
     }
 }
 
+void rys_init_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3122(in, acc, false);
+}
+void rys_accum_3122(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3122(in, acc, true);
+}
+
 void rys_eval_3122(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
     alignas(64) Vec acc[775];
-    for (int i = 0; i < 775; ++i) acc[i] = v_zero();
-    rys_accum_3122(in, acc);
+    rys_core_3122(in, acc, false);
     v_unpack_lanes(acc, lane_out, lane_stride, 775);
 }
 
@@ -2942,7 +3125,7 @@ void rys_q1_3122(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     rys_eval_3122(inq.base, lane_out, lane_stride);
 }
 
-void rys_accum_3130(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_3130(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -3038,10 +3221,17 @@ void rys_accum_3130(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[17], yz[34], a1);
                 a2 = v_fmadd(gx[17], yz[35], a2);
                 a3 = v_fmadd(gx[16], yz[36], a3);
-                dst[0] = v_add(dst[0], a0);
-                dst[1] = v_add(dst[1], a1);
-                dst[2] = v_add(dst[2], a2);
-                dst[3] = v_add(dst[3], a3);
+                if (accum) {
+                    dst[0] = v_add(dst[0], a0);
+                    dst[1] = v_add(dst[1], a1);
+                    dst[2] = v_add(dst[2], a2);
+                    dst[3] = v_add(dst[3], a3);
+                } else {
+                    dst[0] = a0;
+                    dst[1] = a1;
+                    dst[2] = a2;
+                    dst[3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[1], yz[4]);
@@ -3060,27 +3250,43 @@ void rys_accum_3130(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[16], yz[38], a1);
                 a2 = v_fmadd(gx[15], yz[39], a2);
                 a3 = v_fmadd(gx[15], yz[40], a3);
-                dst[4] = v_add(dst[4], a0);
-                dst[5] = v_add(dst[5], a1);
-                dst[6] = v_add(dst[6], a2);
-                dst[7] = v_add(dst[7], a3);
+                if (accum) {
+                    dst[4] = v_add(dst[4], a0);
+                    dst[5] = v_add(dst[5], a1);
+                    dst[6] = v_add(dst[6], a2);
+                    dst[7] = v_add(dst[7], a3);
+                } else {
+                    dst[4] = a0;
+                    dst[5] = a1;
+                    dst[6] = a2;
+                    dst[7] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[8]);
                 a0 = v_fmadd(gx[5], yz[19], a0);
                 a0 = v_fmadd(gx[10], yz[30], a0);
                 a0 = v_fmadd(gx[15], yz[41], a0);
-                dst[8] = v_add(dst[8], a0);
+                if (accum) dst[8] = v_add(dst[8], a0);
+                else dst[8] = a0;
             }
             {
                 Vec a0 = v_mul(gx[0], yz[9]);
                 a0 = v_fmadd(gx[5], yz[20], a0);
                 a0 = v_fmadd(gx[10], yz[31], a0);
                 a0 = v_fmadd(gx[15], yz[42], a0);
-                dst[9] = v_add(dst[9], a0);
+                if (accum) dst[9] = v_add(dst[9], a0);
+                else dst[9] = a0;
             }
         }
     }
+}
+
+void rys_init_3130(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3130(in, acc, false);
+}
+void rys_accum_3130(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3130(in, acc, true);
 }
 
 void rys_q1_3130(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
@@ -3178,7 +3384,7 @@ void rys_q1_3130(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
     }
 }
 
-void rys_accum_3131(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+__attribute__((noinline)) static void rys_core_3131(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec inv_pq = in.inv_pq;
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
@@ -3319,10 +3525,17 @@ void rys_accum_3131(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a1 = v_fmadd(gx[20 + fx1], yz[60 + fyz1], a1);
                 a2 = v_fmadd(gx[20 + fx2], yz[60 + fyz2], a2);
                 a3 = v_fmadd(gx[20 + fx3], yz[60 + fyz3], a3);
-                dst[f + 0] = v_add(dst[f + 0], a0);
-                dst[f + 1] = v_add(dst[f + 1], a1);
-                dst[f + 2] = v_add(dst[f + 2], a2);
-                dst[f + 3] = v_add(dst[f + 3], a3);
+                if (accum) {
+                    dst[f + 0] = v_add(dst[f + 0], a0);
+                    dst[f + 1] = v_add(dst[f + 1], a1);
+                    dst[f + 2] = v_add(dst[f + 2], a2);
+                    dst[f + 3] = v_add(dst[f + 3], a3);
+                } else {
+                    dst[f + 0] = a0;
+                    dst[f + 1] = a1;
+                    dst[f + 2] = a2;
+                    dst[f + 3] = a3;
+                }
             }
             {
                 Vec a0 = v_mul(gx[0], yz[14]);
@@ -3330,16 +3543,23 @@ void rys_accum_3131(const PrimLaneBatch& in, Vec* __restrict__ acc) {
                 a0 = v_fmadd(gx[10], yz[44], a0);
                 a0 = v_fmadd(gx[15], yz[59], a0);
                 a0 = v_fmadd(gx[20], yz[74], a0);
-                dst[24] = v_add(dst[24], a0);
+                if (accum) dst[24] = v_add(dst[24], a0);
+                else dst[24] = a0;
             }
         }
     }
 }
 
+void rys_init_3131(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3131(in, acc, false);
+}
+void rys_accum_3131(const PrimLaneBatch& in, Vec* __restrict__ acc) {
+    rys_core_3131(in, acc, true);
+}
+
 void rys_eval_3131(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {
     alignas(64) Vec acc[625];
-    for (int i = 0; i < 625; ++i) acc[i] = v_zero();
-    rys_accum_3131(in, acc);
+    rys_core_3131(in, acc, false);
     v_unpack_lanes(acc, lane_out, lane_stride, 625);
 }
 

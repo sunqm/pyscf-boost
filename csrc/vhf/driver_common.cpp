@@ -1145,6 +1145,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         opt->flat_h2p.push_back(0.5);
         opt->prim_vec64.push_back({1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
         opt->flat_bound.push_back(0.0);
+        opt->flat_suf_bounds.push_back(0.0);
     }
 
     // 6. Group backward suffix arrays & thread-invariant M_contrib
@@ -1389,6 +1390,8 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
             opt->sp_gp.push_back(0.0);
             opt->sp_bs.push_back(0.0);
             opt->sp_bp.push_back(0.0);
+            opt->sp_sufs.push_back(0.0);
+            opt->sp_sufp.push_back(0.0);
         }
         // Compute sp_outer_guard[ig] = max_{g1 < ig} (g2 + 1)
         int cur_max_g2 = 0;

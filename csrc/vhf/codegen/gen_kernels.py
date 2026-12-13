@@ -423,48 +423,41 @@ def gen_hgp_tu(out_path, width):
             used_cs.update(cs)
 
         if len(nodes) <= CHUNK_THRESHOLD:
-            w("template <bool Accum>")
-            w(f"static inline void hgp_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc, double* __restrict__ lane_out, int lane_stride) {{")
+            small_hgp = (len(nodes) <= 64)
+            if small_hgp:
+                w("template <bool Accum>")
+                w(f"static inline void hgp_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+            else:
+                w(f"__attribute__((noinline)) static void hgp_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {{")
             for ln in emit_setup(Ltot, used_cs):
                 w(ln)
             for vname, kind, args in nodes:
                 w(f"    const Vec {vname} = {hgp_format_expr(kind, args, lambda x: x)};")
-            w("    if constexpr (Accum) {")
-            w("        (void)lane_out; (void)lane_stride;")
+            if small_hgp:
+                w("    if constexpr (Accum) {")
+            else:
+                w("    if (accum) {")
             for i, ov in enumerate(out_vars):
                 w(f"        acc[{i}] = v_add(acc[{i}], {ov});")
             w("    } else {")
-            w("        (void)acc;")
-            i = 0
-            if width == 8:
-                while i + 8 <= ne_nf:
-                    vs = ", ".join(out_vars[i:i + 8])
-                    w(f"        v_store_lanes_8(lane_out, lane_stride, {i}, {vs});")
-                    i += 8
-            while i + 4 <= ne_nf:
-                vs = ", ".join(out_vars[i:i + 4])
-                w(f"        v_store_lanes_4(lane_out, lane_stride, {i}, {vs});")
-                i += 4
-            if i < ne_nf:
-                rem = ne_nf - i
-                if rem >= 2:
-                    pad = list(out_vars[i:ne_nf]) + ["v_zero()"] * (4 - rem)
-                    w(f"        v_store_lanes_4(lane_out, lane_stride, {i}, {', '.join(pad)});")
-                else:
-                    w(f"        alignas(64) double tmp[{width}];")
-                    w(f"        v_storeu(tmp, {out_vars[i]});")
-                    w(f"        for (int l = 0; l < {width}; ++l) lane_out[l * std::ptrdiff_t(lane_stride) + {i}] = tmp[l];")
+            for i, ov in enumerate(out_vars):
+                w(f"        acc[{i}] = {ov};")
             w("    }")
             w("}")
             w("")
 
             if need_acc:
+                w(f"void hgp_init_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                w(f"    hgp_core_{tag}{'<false>(in, acc)' if small_hgp else '(in, acc, false)'};")
+                w("}")
                 w(f"void hgp_accum_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
-                w(f"    hgp_core_{tag}<true>(in, acc, nullptr, 0);")
+                w(f"    hgp_core_{tag}{'<true>(in, acc)' if small_hgp else '(in, acc, true)'};")
                 w("}")
             if need_ev or need_q1:
                 w(f"void hgp_eval_{tag}(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {{")
-                w(f"    hgp_core_{tag}<false>(in, nullptr, lane_out, lane_stride);")
+                w(f"    alignas(64) Vec acc[{ne_nf}];")
+                w(f"    hgp_core_{tag}{'<false>(in, acc)' if small_hgp else '(in, acc, false)'};")
+                w(f"    v_unpack_lanes(acc, lane_out, lane_stride, {ne_nf});")
                 w("}")
             if need_q1:
                 w(f"void hgp_q1_{tag}(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int lane_stride) {{")
@@ -513,7 +506,7 @@ def gen_hgp_tu(out_path, width):
                         w(f"    scratch[{slots[vn]}] = {vn};")
                 w("}")
 
-            w(f"static inline void hgp_run_stages_{tag}(const PrimLaneBatch& in, Vec* __restrict__ scratch) {{")
+            w(f"__attribute__((noinline)) static void hgp_run_stages_{tag}(const PrimLaneBatch& in, Vec* __restrict__ scratch) {{")
             for ln in emit_setup(Ltot, used_cs):
                 w(ln)
             w(f"    HgpCtx_{tag} ctx;")
@@ -524,6 +517,12 @@ def gen_hgp_tu(out_path, width):
                 w(f"    hgp_stage_{tag}_{st}(ctx, scratch);")
             w("}")
             if need_acc:
+                w(f"void hgp_init_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                w(f"    alignas(64) Vec scratch[{len(slots)}];")
+                w(f"    hgp_run_stages_{tag}(in, scratch);")
+                for i, ov in enumerate(out_vars):
+                    w(f"    acc[{i}] = scratch[{slots[ov]}];")
+                w("}")
                 w(f"void hgp_accum_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
                 w(f"    alignas(64) Vec scratch[{len(slots)}];")
                 w(f"    hgp_run_stages_{tag}(in, scratch);")
@@ -589,8 +588,10 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 elif cid not in cid_range:
                     w(f"void rys_q1_{tag}(const PrimLaneBatchQ1&, double*, int);")
                 if sel[1] == 'H':
+                    w(f"void hgp_init_{tag}(const PrimLaneBatch&, Vec*);")
                     w(f"void hgp_accum_{tag}(const PrimLaneBatch&, Vec*);")
                 elif cid not in cid_range:
+                    w(f"void rys_init_{tag}(const PrimLaneBatch&, Vec*);")
                     w(f"void rys_accum_{tag}(const PrimLaneBatch&, Vec*);")
                 if sel[2] == 'H':
                     w(f"void hgp_eval_{tag}(const PrimLaneBatch&, double*, int);")
@@ -749,10 +750,14 @@ def gen_rys_tus(out_path_0, out_path_1, width):
             ne, nf = len(e_cs), len(f_cs)
             ne_nf = ne * nf
 
-            # --- 1. rys_accum_<tag> & rys_eval_<tag> with L1d YZ_row = Gy*Gz CSR factoring ---
+            # --- 1. rys_init_<tag>, rys_accum_<tag> & rys_eval_<tag> with L1d YZ_row = Gy*Gz CSR factoring ---
             if need_acc or need_ev:
-                acc_vis = "" if need_acc else "static inline "
-                w(f"{acc_vis}void rys_accum_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                small_rys_tpl = (ne_nf <= 36)
+                if small_rys_tpl:
+                    w("template <bool Accum>")
+                    w(f"static inline void rys_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                else:
+                    w(f"__attribute__((noinline)) static void rys_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {{")
                 w("    const Vec inv_pq = in.inv_pq;")
                 w("    const Vec rp = v_mul(in.q, inv_pq);")
                 w("    const Vec rho = v_mul(in.p, rp);")
@@ -760,7 +765,8 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 w(f"    Vec R[{Nr}], W[{Nr}];")
                 w(f"    eval_rys<{Nr}>(x, in.pref, R, W);")
                 if LAB == 0 and LCD == 0:
-                    w("    acc[0] = v_add(acc[0], W[0]);")
+                    w("    if constexpr (Accum) acc[0] = v_add(acc[0], W[0]);")
+                    w("    else acc[0] = W[0];")
                 else:
                     fstride_x = (LCD + 1) | 1
                     yz_e_list = []
@@ -837,6 +843,7 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                     w("        for (int m = kOff[g]; m < kOff[g + 1]; ++m) {")
                     w("            const Vec* __restrict__ gx = &Gx_all[kEx[m]][0][0];")
                     w(f"            Vec* __restrict__ dst = acc + int(kEIdx[m]) * {nf};")
+                    cond_acc = "if constexpr (Accum)" if small_rys_tpl else "if (accum)"
                     f_idx = 0
                     if nf > 16:
                         n_blk = (nf // reg_blk) * reg_blk
@@ -849,8 +856,13 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                             rx, ryz = r * fstride_x, r * fstride_yz
                             for u in range(reg_blk):
                                 w(f"                a{u} = v_fmadd(gx[{rx} + fx{u}], yz[{ryz} + fyz{u}], a{u});")
+                        w(f"                {cond_acc} {{")
                         for u in range(reg_blk):
-                            w(f"                dst[f + {u}] = v_add(dst[f + {u}], a{u});")
+                            w(f"                    dst[f + {u}] = v_add(dst[f + {u}], a{u});")
+                        w("                } else {")
+                        for u in range(reg_blk):
+                            w(f"                    dst[f + {u}] = a{u};")
+                        w("                }")
                         w("            }")
                         f_idx = n_blk
                     else:
@@ -864,8 +876,13 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                                 for u in range(reg_blk):
                                     ox, oyz = rx + f_fx[f_idx + u], ryz + f_yz[f_idx + u]
                                     w(f"                a{u} = v_fmadd(gx[{ox}], yz[{oyz}], a{u});")
+                            w(f"                {cond_acc} {{")
                             for u in range(reg_blk):
-                                w(f"                dst[{f_idx + u}] = v_add(dst[{f_idx + u}], a{u});")
+                                w(f"                    dst[{f_idx + u}] = v_add(dst[{f_idx + u}], a{u});")
+                            w("                } else {")
+                            for u in range(reg_blk):
+                                w(f"                    dst[{f_idx + u}] = a{u};")
+                            w("                }")
                             w("            }")
                             f_idx += reg_blk
                     if width == 8 and f_idx + 4 <= nf:
@@ -878,8 +895,13 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                             for u in range(4):
                                 ox, oyz = rx + f_fx[f_idx + u], ryz + f_yz[f_idx + u]
                                 w(f"                a{u} = v_fmadd(gx[{ox}], yz[{oyz}], a{u});")
+                        w(f"                {cond_acc} {{")
                         for u in range(4):
-                            w(f"                dst[{f_idx + u}] = v_add(dst[{f_idx + u}], a{u});")
+                            w(f"                    dst[{f_idx + u}] = v_add(dst[{f_idx + u}], a{u});")
+                        w("                } else {")
+                        for u in range(4):
+                            w(f"                    dst[{f_idx + u}] = a{u};")
+                        w("                }")
                         w("            }")
                         f_idx += 4
                     while f_idx < nf:
@@ -889,7 +911,8 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                         for r in range(1, Nr):
                             rx, ryz = r * fstride_x, r * fstride_yz
                             w(f"                a0 = v_fmadd(gx[{rx + ox}], yz[{ryz + oyz}], a0);")
-                        w(f"                dst[{f_idx}] = v_add(dst[{f_idx}], a0);")
+                        w(f"                {cond_acc} dst[{f_idx}] = v_add(dst[{f_idx}], a0);")
+                        w(f"                else dst[{f_idx}] = a0;")
                         w("            }")
                         f_idx += 1
                     w("        }")
@@ -897,11 +920,19 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 w("}")
                 w("")
 
+                if need_acc:
+                    w(f"void rys_init_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                    w(f"    rys_core_{tag}{'<false>(in, acc)' if small_rys_tpl else '(in, acc, false)'};")
+                    w("}")
+                    w(f"void rys_accum_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
+                    w(f"    rys_core_{tag}{'<true>(in, acc)' if small_rys_tpl else '(in, acc, true)'};")
+                    w("}")
+                    w("")
+
                 if need_ev:
                     w(f"void rys_eval_{tag}(const PrimLaneBatch& in, double* __restrict__ lane_out, int lane_stride) {{")
                     w(f"    alignas(64) Vec acc[{ne_nf}];")
-                    w(f"    for (int i = 0; i < {ne_nf}; ++i) acc[i] = v_zero();")
-                    w(f"    rys_accum_{tag}(in, acc);")
+                    w(f"    rys_core_{tag}{'<false>(in, acc)' if small_rys_tpl else '(in, acc, false)'};")
                     w(f"    v_unpack_lanes(acc, lane_out, lane_stride, {ne_nf});")
                     w("}")
                     w("")
@@ -1059,10 +1090,11 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 nab_ncd = ncart(cls[0]) * ncart(cls[1]) * ncart(cls[2]) * ncart(cls[3])
                 q1_e0f0 = (sel[0] == 'H') or (nab_ncd >= 900 and sel[2] == 'R')
                 q1_f = f"hgp_q1_{tag}" if sel[0] == 'H' else f"rys_q1_{tag}"
+                init_f = f"hgp_init_{tag}" if sel[1] == 'H' else f"rys_init_{tag}"
                 acc_f = f"hgp_accum_{tag}" if sel[1] == 'H' else f"rys_accum_{tag}"
                 ev_f = f"hgp_eval_{tag}" if sel[2] == 'H' else f"rys_eval_{tag}"
                 q1_out_abcd = "false" if q1_e0f0 else "true"
-                w(f"    {{{q1_f}, {acc_f}, {ev_f}, {q1_out_abcd}}},")
+                w(f"    {{{q1_f}, {init_f}, {acc_f}, {ev_f}, {q1_out_abcd}}},")
             w("};")
             w("")
 

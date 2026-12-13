@@ -209,3 +209,40 @@ def test_smp_regimes_and_screening():
                           screening='certified', return_stats=True)
         assert np.max(np.abs(kc_pos - k0_pos)) < tol
         assert st_pos.surviving_quartets >= st_sgn.surviving_quartets
+
+
+def test_mixed_basis_link():
+    # Spaced chain with ns >= 128, n_groups >= 4096, general contractions, and l=4 g shell
+    # so sparse LinK traversal runs on low-L segmented/gen-ctr pairs and dense handles cls==10.
+    atoms = ["C0 0.0 0.0 0.0", "H0 0.0 0.0 1.09"]
+    for i in range(1, 66):
+        z = i * 6.0
+        atoms.append(f"H 0.0 0.0 {z:.3f}")
+        atoms.append(f"H 0.0 0.0 {z + 0.74:.3f}")
+    c0_bas = list(gto.basis.load("cc-pvdz", "C")) + [[4, [0.9, 1.0]]]
+    mol = gto.M(
+        atom="; ".join(atoms),
+        basis={"C0": c0_bas, "H0": "cc-pvdz", "H": "sto-3g"},
+        spin=1,
+        verbose=0,
+    )
+    assert mol.nbas >= 128
+    # Sparse localized RHF-like density (dense on C0-H0 + dimer blocks) so dp_list < 0.6 * ns^2
+    s = mol.intor("int1e_ovlp")
+    h = mol.intor("int1e_kin") + mol.intor("int1e_nuc")
+    # Block-diagonalize first 40 AOs + diagonal blocks to keep DM localized and physical
+    dm = np.zeros((mol.nao, mol.nao), dtype=np.float64)
+    n0 = mol.aoslice_by_atom()[2, 3]
+    _, c0 = np.linalg.eigh(h[:n0, :n0])
+    dm[:n0, :n0] = 0.2 * (c0[:, :6] @ c0[:, :6].T)
+    for i in range(2, mol.natm, 2):
+        a0 = mol.aoslice_by_atom()[i, 2]
+        a1 = mol.aoslice_by_atom()[i + 1, 3]
+        dm[a0:a1, a0:a1] = np.array([[0.5, 0.3], [0.3, 0.5]])
+    dm = np.ascontiguousarray(0.5 * (dm + dm.T))
+
+    _, k_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False)
+    k_link, st = get_k(mol, dm, hermi=1, direct_scf_tol=1e-13, return_stats=True)
+    assert st.high_l_calls > 0
+    assert st.gen_ctr_calls > 0
+    assert np.max(np.abs(k_link - k_ref)) < 1e-11

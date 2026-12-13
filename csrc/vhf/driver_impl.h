@@ -20,12 +20,111 @@ namespace jk_avx2 {
 namespace jk_avx512 {
 #endif
 
+// Regime 2: 32-slot 64x64 L2 write-back tile cache (1 MiB/thread)
+struct KTileCache {
+    static constexpr int kSlots = 32;
+    static constexpr int kTile = 64;
+    static constexpr int kTileElems = kTile * kTile;
+
+    int nao = 0, n_dm = 0, n_tiles = 0;
+    double* K_global = nullptr;
+    jk::PaddedLock* locks = nullptr;
+
+    int64_t tags[kSlots];
+    alignas(64) double data[kSlots][kTileElems];
+
+    void init(int nao_, int n_dm_, double* Kg, jk::PaddedLock* lks) {
+        nao = nao_;
+        n_dm = n_dm_;
+        n_tiles = (nao + kTile - 1) / kTile;
+        K_global = Kg;
+        locks = lks;
+        for (int s = 0; s < kSlots; ++s) tags[s] = -1;
+    }
+
+    void evict_slot(int s) {
+        int64_t tid = tags[s];
+        if (tid < 0) return;
+        int h = int(tid % n_dm);
+        int64_t t_ij = tid / n_dm;
+        int ti = int(t_ij / n_tiles);
+        int tj = int(t_ij % n_tiles);
+        int r0 = ti * kTile, r1 = std::min(nao, r0 + kTile);
+        int c0 = tj * kTile, c1 = std::min(nao, c0 + kTile);
+        double* Kh = K_global + size_t(h) * size_t(nao) * size_t(nao);
+
+        locks[tid & 4095].lock();
+        for (int r = r0; r < r1; ++r) {
+            double* dst = Kh + size_t(r) * nao + c0;
+            const double* src = data[s] + (r - r0) * kTile;
+            for (int c = 0; c < c1 - c0; ++c) dst[c] += src[c];
+        }
+        locks[tid & 4095].unlock();
+        tags[s] = -1;
+    }
+
+    inline double* get_tile(int h, int ti, int tj) {
+        int64_t tid = (int64_t(ti) * n_tiles + tj) * n_dm + h;
+        int s = int((tid ^ (tid >> 5)) & (kSlots - 1));
+        if (tags[s] != tid) {
+            evict_slot(s);
+            std::memset(data[s], 0, kTileElems * sizeof(double));
+            tags[s] = tid;
+        }
+        return data[s];
+    }
+
+    inline void add_val(int h, int r, int c, double v) {
+        int ti = r >> 6, tj = c >> 6;
+        double* tile = get_tile(h, ti, tj);
+        tile[((r & 63) << 6) + (c & 63)] += v;
+    }
+
+    void flush_all() {
+        for (int s = 0; s < kSlots; ++s) evict_slot(s);
+    }
+};
+
 #include "post_vrr_isa.h"
 
 static constexpr int kSegMaxM = 16;
 
 static inline int skewed_stride(int len) {
     return ((len + 7) & ~7) + 8;
+}
+
+static inline int trim_ket_prims_simd(const double* __restrict__ sk_suf, int nb_p,
+                                      double ab_b, double rcap) {
+    const Vec v_ab = v_set1(ab_b);
+    const Vec v_rc = v_set1(rcap);
+    if (__builtin_expect(nb_p <= kSimdW, 1)) {
+#if JK_SIMD_WIDTH == 8
+        const unsigned m = static_cast<unsigned>(_mm512_cmp_pd_mask(v_mul(v_ab, v_loadu(sk_suf)), v_rc, _CMP_GT_OQ));
+#else
+        const unsigned m = static_cast<unsigned>(_mm256_movemask_pd(_mm256_cmp_pd(v_mul(v_ab, v_loadu(sk_suf)), v_rc, _CMP_GT_OQ)));
+#endif
+        return __builtin_popcount(m & ((1u << nb_p) - 1u));
+    }
+    int end = nb_p;
+    while (end >= kSimdW) {
+        const int base = end - kSimdW;
+#if JK_SIMD_WIDTH == 8
+        const unsigned m = static_cast<unsigned>(_mm512_cmp_pd_mask(v_mul(v_ab, v_loadu(sk_suf + base)), v_rc, _CMP_GT_OQ));
+#else
+        const unsigned m = static_cast<unsigned>(_mm256_movemask_pd(_mm256_cmp_pd(v_mul(v_ab, v_loadu(sk_suf + base)), v_rc, _CMP_GT_OQ)));
+#endif
+        if (m != 0u) return base + __builtin_popcount(m);
+        end = base;
+    }
+    if (end > 0) {
+#if JK_SIMD_WIDTH == 8
+        const unsigned m = static_cast<unsigned>(_mm512_cmp_pd_mask(v_mul(v_ab, v_loadu(sk_suf)), v_rc, _CMP_GT_OQ));
+#else
+        const unsigned m = static_cast<unsigned>(_mm256_movemask_pd(_mm256_cmp_pd(v_mul(v_ab, v_loadu(sk_suf)), v_rc, _CMP_GT_OQ)));
+#endif
+        return __builtin_popcount(m & ((1u << end) - 1u));
+    }
+    return 0;
 }
 
 static inline void vec_scale_pd(double* __restrict__ dst, const double* __restrict__ src,
@@ -147,71 +246,6 @@ static inline void vec_fma8_pd(double* __restrict__ dst,
 }
 #endif
 
-// Regime 2: 32-slot 64x64 L2 write-back tile cache (1 MiB/thread)
-struct KTileCache {
-    static constexpr int kSlots = 32;
-    static constexpr int kTile = 64;
-    static constexpr int kTileElems = kTile * kTile;
-
-    int nao = 0, n_dm = 0, n_tiles = 0;
-    double* K_global = nullptr;
-    jk::PaddedLock* locks = nullptr;
-
-    int64_t tags[kSlots];
-    alignas(64) double data[kSlots][kTileElems];
-
-    void init(int nao_, int n_dm_, double* Kg, jk::PaddedLock* lks) {
-        nao = nao_;
-        n_dm = n_dm_;
-        n_tiles = (nao + kTile - 1) / kTile;
-        K_global = Kg;
-        locks = lks;
-        for (int s = 0; s < kSlots; ++s) tags[s] = -1;
-    }
-
-    void evict_slot(int s) {
-        int64_t tid = tags[s];
-        if (tid < 0) return;
-        int h = int(tid % n_dm);
-        int64_t t_ij = tid / n_dm;
-        int ti = int(t_ij / n_tiles);
-        int tj = int(t_ij % n_tiles);
-        int r0 = ti * kTile, r1 = std::min(nao, r0 + kTile);
-        int c0 = tj * kTile, c1 = std::min(nao, c0 + kTile);
-        double* Kh = K_global + size_t(h) * size_t(nao) * size_t(nao);
-
-        locks[tid & 4095].lock();
-        for (int r = r0; r < r1; ++r) {
-            double* dst = Kh + size_t(r) * nao + c0;
-            const double* src = data[s] + (r - r0) * kTile;
-            for (int c = 0; c < c1 - c0; ++c) dst[c] += src[c];
-        }
-        locks[tid & 4095].unlock();
-        tags[s] = -1;
-    }
-
-    inline double* get_tile(int h, int ti, int tj) {
-        int64_t tid = (int64_t(ti) * n_tiles + tj) * n_dm + h;
-        int s = int((tid ^ (tid >> 5)) & (kSlots - 1));
-        if (tags[s] != tid) {
-            evict_slot(s);
-            std::memset(data[s], 0, kTileElems * sizeof(double));
-            tags[s] = tid;
-        }
-        return data[s];
-    }
-
-    inline void add_val(int h, int r, int c, double v) {
-        int ti = r >> 6, tj = c >> 6;
-        double* tile = get_tile(h, ti, tj);
-        tile[((r & 63) << 6) + (c & 63)] += v;
-    }
-
-    void flush_all() {
-        for (int s = 0; s < kSlots; ++s) evict_slot(s);
-    }
-};
-
 // Regime 2 tile-cached K contraction (handles any (ni,nj,nk,nl), hermi, diag)
 static void contract_k_tile_cached(const double* __restrict__ eri,
                                    const double* __restrict__ D_int,
@@ -222,6 +256,58 @@ static void contract_k_tile_cached(const double* __restrict__ eri,
                                    bool diag_ab, bool diag_cd, bool diag_abcd) {
     const size_t mat_sz = size_t(nao) * size_t(nao);
     const double wK = (hermi != 0 && diag_abcd) ? 0.5 : 1.0;
+
+    if (hermi != 0 && ni <= 13 && nj <= 13 && nk <= 13 && nl <= 13) {
+        double blk_ik[169], blk_il[169], blk_jk[169], blk_jl[169];
+        for (int h = 0; h < n_dm; ++h) {
+            const double* Dh = D_int + size_t(h) * mat_sz;
+            std::memset(blk_ik, 0, size_t(ni * nk) * sizeof(double));
+            if (!diag_cd) std::memset(blk_il, 0, size_t(ni * nl) * sizeof(double));
+            if (!diag_ab) {
+                std::memset(blk_jk, 0, size_t(nj * nk) * sizeof(double));
+                if (!diag_cd) std::memset(blk_jl, 0, size_t(nj * nl) * sizeof(double));
+            }
+            for (int a = 0; a < ni; ++a) {
+                const int ia = oi + a;
+                const double* D_ia_ol = Dh + size_t(ia) * nao + ol;
+                const double* D_ia_ok = Dh + size_t(ia) * nao + ok;
+                double* row_ik = blk_ik + a * nk;
+                double* row_il = blk_il + a * nl;
+                for (int b = 0; b < nj; ++b) {
+                    const int jb = oj + b;
+                    const double* e_ab = eri + size_t(a * nj + b) * size_t(nk * nl);
+                    const double* D_jb_ol = Dh + size_t(jb) * nao + ol;
+                    const double* D_jb_ok = Dh + size_t(jb) * nao + ok;
+                    double* row_jk = blk_jk + b * nk;
+                    double* row_jl = blk_jl + b * nl;
+                    for (int c = 0; c < nk; ++c) {
+                        const double* e_abc = e_ab + size_t(c) * nl;
+                        const double d_jb_c = wK * D_jb_ok[c];
+                        const double d_ia_c = wK * D_ia_ok[c];
+                        double s_jl = 0.0, s_il = 0.0;
+                        for (int d = 0; d < nl; ++d) {
+                            const double v = e_abc[d];
+                            s_jl += v * D_jb_ol[d];
+                            if (!diag_ab) s_il += v * D_ia_ol[d];
+                            if (!diag_cd) {
+                                row_il[d] += v * d_jb_c;
+                                if (!diag_ab) row_jl[d] += v * d_ia_c;
+                            }
+                        }
+                        row_ik[c] += wK * s_jl;
+                        if (!diag_ab) row_jk[c] += wK * s_il;
+                    }
+                }
+            }
+            scatter_block_tiled(cache, h, oi, ok, ni, nk, blk_ik);
+            if (!diag_cd) scatter_block_tiled(cache, h, oi, ol, ni, nl, blk_il);
+            if (!diag_ab) {
+                scatter_block_tiled(cache, h, oj, ok, nj, nk, blk_jk);
+                if (!diag_cd) scatter_block_tiled(cache, h, oj, ol, nj, nl, blk_jl);
+            }
+        }
+        return;
+    }
 
     for (int h = 0; h < n_dm; ++h) {
         const double* Dh = D_int + size_t(h) * mat_sz;
@@ -462,6 +548,9 @@ struct ThreadScratch {
     std::vector<uint8_t> rw_group_ready;
     std::vector<uint32_t> rw_group_off;
     std::vector<double> rw_pool;
+    std::vector<uint8_t> rwt_group_ready;
+    std::vector<uint32_t> rwt_group_off;
+    std::vector<double> rwt_pool;
     std::vector<double> stage_buf;
     std::vector<double> ctr_e0f0;
 
@@ -520,6 +609,10 @@ struct ThreadScratch {
                 rw_group_off.assign(n_groups, 0);
                 rw_pool.clear();
                 rw_pool.reserve(4096);
+                rwt_group_ready.assign(n_groups, 0);
+                rwt_group_off.assign(n_groups, 0);
+                rwt_pool.clear();
+                rwt_pool.reserve(4096);
                 cached_opt_id = opt_id;
             }
             if (stage_buf.capacity() < 32 * 84) stage_buf.reserve(32 * 84);
@@ -671,7 +764,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
     std::vector<uint32_t> dp_off;
     std::vector<DPartner> dp_list;
     bool use_link = false;
-    if (tol > 0.0 && ns >= 128 && n_groups >= 4096 && !opt.has_high_l && !opt.has_gen_ctr) {
+    if (tol > 0.0 && ns >= 128 && n_groups >= 4096) {
         dp_off.assign(ns + 1, 0);
         dp_list.reserve(size_t(ns) * 32);
         std::vector<DPartner> row_dp;
@@ -718,6 +811,17 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             if (pb0 >= pb1) continue;
             for (int p0 = pb0; p0 < pb1; p0 += B_P_LINK) {
                 tiles.push_back({int16_t(cls_p), int16_t(-1), p0, std::min(pb1, p0 + B_P_LINK)});
+            }
+        }
+        if (opt.has_high_l) {
+            const int pb0 = opt.cls_off[10], pb1 = opt.cls_off[11];
+            if (pb0 < pb1) {
+                for (int cls_q = 0; cls_q <= 10; ++cls_q) {
+                    if (opt.cls_off[cls_q] >= opt.cls_off[cls_q + 1]) continue;
+                    for (int p0 = pb0; p0 < pb1; p0 += B_P) {
+                        tiles.push_back({int16_t(10), int16_t(cls_q), p0, std::min(pb1, p0 + B_P)});
+                    }
+                }
             }
         }
     } else {
@@ -821,6 +925,27 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             return sc.rw_pool.data() + sc.rw_group_off[g_ket];
         };
 
+        auto get_right_rw_T = [&](int g_ket, int nb_p, int nn) -> const double* {
+            if (!sc.rwt_group_ready[g_ket]) {
+                const int nb_p_padW = (nb_p + kSimdW - 1) & ~(kSimdW - 1);
+                const uint32_t off = uint32_t(sc.rwt_pool.size());
+                const size_t need = size_t(nn) * nb_p_padW;
+                sc.rwt_pool.resize(off + need, 0.0);
+                double* dst = sc.rwt_pool.data() + off;
+                const auto& gk = opt.groups_hot[g_ket];
+                for (int pb = 0; pb < nb_p; ++pb) {
+                    const uint32_t p_idx = gk.prim_off + pb;
+                    for (uint32_t mwi = opt.member_offsets[p_idx]; mwi < opt.member_offsets[p_idx + 1]; ++mwi) {
+                        const auto& mw = opt.member_weights[mwi];
+                        dst[size_t(mw.im) * nb_p_padW + pb] = mw.w;
+                    }
+                }
+                sc.rwt_group_off[g_ket] = off;
+                sc.rwt_group_ready[g_ket] = 1;
+            }
+            return sc.rwt_pool.data() + sc.rwt_group_off[g_ket];
+        };
+
         auto contract_k_dispatch = [&](int cid, const double* eri,
                                        int si, int sj, int sk, int sl,
                                        int ni, int nj, int nk, int nl,
@@ -844,7 +969,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
         };
 
-        const bool use_vec_k4 = (!opt.cart && !use_regime2 && (hermi == 1 || hermi == 2));
+        const bool use_vec_k4 = (!opt.cart && (hermi == 1 || hermi == 2));
 
         auto run_vec_hrr_k4 = [&](int cid, int cnt,
                                   const Vec* e0f0_vec, const Vec AB_vec[3], const Vec CD_vec[3],
@@ -866,10 +991,18 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             const Vec* eri_sph = quartet_hrr_c2s_vec(cls_p, cls_q, e0f0_vec, AB_vec, CD_vec, *sc.pvw);
             const size_t mat_sz = size_t(nao) * size_t(nao);
             const bool dm_sym = (hermi == 1);
-            for (int h = 0; h < n_dm; ++h) {
-                contract_k4_vec(da, db, dc, dd, cnt, ao_a, ao_b, ao_c, ao_d, eri_sph,
-                                D_int.data() + size_t(h) * mat_sz,
-                                K_local + size_t(h) * mat_sz, nao, *sc.pvw, dm_sym);
+            if (__builtin_expect(use_regime2, 0)) {
+                for (int h = 0; h < n_dm; ++h) {
+                    contract_k4_vec_tiled(da, db, dc, dd, cnt, ao_a, ao_b, ao_c, ao_d, eri_sph,
+                                          D_int.data() + size_t(h) * mat_sz,
+                                          *sc.tile_cache, h, nao, *sc.pvw, dm_sym);
+                }
+            } else {
+                for (int h = 0; h < n_dm; ++h) {
+                    contract_k4_vec(da, db, dc, dd, cnt, ao_a, ao_b, ao_c, ao_d, eri_sph,
+                                    D_int.data() + size_t(h) * mat_sz,
+                                    K_local + size_t(h) * mat_sz, nao, *sc.pvw, dm_sym);
+                }
             }
         };
 
@@ -1039,8 +1172,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             if (use_vec_k4) {
                 if (m == 1) sc.q1_flushes++;
                 else sc.seg_flushes++;
-                const int ne_nf = jk::kClassNeNf[cid];
-                for (int i = 0; i < ne_nf; ++i) sc.acc_e0f0[i] = v_zero();
 
                 alignas(64) double w_sc[kSimdW];
                 for (int l = 0; l < kSimdW; ++l) w_sc[l] = (l < cnt) ? sb.w_q[l] : 0.0;
@@ -1053,11 +1184,18 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         }
                     }
                 }
-                const auto acc_fn = kKernels[cid].acc_fn;
-                for (int t = 0; t < m; ++t) {
+                {
                     PrimLaneBatch in;
-                    pack_prim_lanes(opt, need_h2p, need_h2q, sb.p_prim[t], sb.q_prim[t], w_sc, in);
-                    acc_fn(in, sc.acc_e0f0.data());
+                    pack_prim_lanes(opt, need_h2p, need_h2q, sb.p_prim[0], sb.q_prim[0], w_sc, in);
+                    kKernels[cid].init_fn(in, sc.acc_e0f0.data());
+                }
+                if (m > 1) {
+                    const auto acc_fn = kKernels[cid].acc_fn;
+                    for (int t = 1; t < m; ++t) {
+                        PrimLaneBatch in;
+                        pack_prim_lanes(opt, need_h2p, need_h2q, sb.p_prim[t], sb.q_prim[t], w_sc, in);
+                        acc_fn(in, sc.acc_e0f0.data());
+                    }
                 }
                 alignas(64) double abx[kSimdW], aby[kSimdW], abz[kSimdW];
                 alignas(64) double cdx[kSimdW], cdy[kSimdW], cdz[kSimdW];
@@ -1142,7 +1280,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
 
             sc.seg_flushes++;
             const int ne_nf = jk::kClassNeNf[cid];
-            for (int i = 0; i < ne_nf; ++i) sc.acc_e0f0[i] = v_zero();
 
             alignas(64) double w_sc[kSimdW];
             for (int l = 0; l < kSimdW; ++l) w_sc[l] = (l < cnt) ? sb.w_q[l] : 0.0;
@@ -1155,8 +1292,13 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     }
                 }
             }
+            {
+                PrimLaneBatch in;
+                pack_prim_lanes(opt, need_h2p, need_h2q, sb.p_prim[0], sb.q_prim[0], w_sc, in);
+                kKernels[cid].init_fn(in, sc.acc_e0f0.data());
+            }
             const auto acc_fn = kKernels[cid].acc_fn;
-            for (int t = 0; t < m; ++t) {
+            for (int t = 1; t < m; ++t) {
                 PrimLaneBatch in;
                 pack_prim_lanes(opt, need_h2p, need_h2q, sb.p_prim[t], sb.q_prim[t], w_sc, in);
                 acc_fn(in, sc.acc_e0f0.data());
@@ -1285,7 +1427,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     if (rem >= 0.0) {
                         const double ab_b = sb_bnd[pa];
                         const double rcap = rem * opt.inv_int_inward[na_p - pa];
-                        while (pb_end > 0 && ab_b * sk_suf[pb_end - 1] <= rcap) --pb_end;
+                        pb_end = trim_ket_prims_simd(sk_suf, nb_p, ab_b, rcap);
                         if (pb_end < nb_p) skipped_M += ab_b * sk_suf[pb_end];
                     }
                     pb_ends_ptr[pa] = pb_end;
@@ -1333,8 +1475,9 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             const int ne_nf = jk::kClassNeNf[cid];
             const bool need_h2p = (jk::kClassL[cid][0] + jk::kClassL[cid][1]) >= 2;
             const bool need_h2q = (jk::kClassL[cid][2] + jk::kClassL[cid][3]) >= 2;
+            const InitFn init_fn = kKernels[cid].init_fn;
             const AccumFn acc_fn = kKernels[cid].acc_fn;
-            for (int k = 0; k < ne_nf; ++k) sc.acc_e0f0[k] = v_zero();
+            bool acc_inited = false;
 
             const double* cA = &opt.group_coord_a[size_t(g_bra) * 3];
             const double* cC = &opt.group_coord_a[size_t(g_ket) * 3];
@@ -1383,7 +1526,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         }
                         in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
                         in.pref = v_mul(v_mul(vgp, v_loadu(kg_base + pb)), inv_sqrt);
-                        acc_fn(in, sc.acc_e0f0.data());
+                        if (!acc_inited) { init_fn(in, sc.acc_e0f0.data()); acc_inited = true; }
+                        else { acc_fn(in, sc.acc_e0f0.data()); }
                     }
                 }
                 for (; pb < pb_end; ++pb) {
@@ -1392,7 +1536,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     if (++ov_cnt == kSimdW) {
                         PrimLaneBatch in;
                         pack_prim_lanes(opt, need_h2p, need_h2q, ov_p, ov_q, ones_w, in);
-                        acc_fn(in, sc.acc_e0f0.data());
+                        if (!acc_inited) { init_fn(in, sc.acc_e0f0.data()); acc_inited = true; }
+                        else { acc_fn(in, sc.acc_e0f0.data()); }
                         ov_cnt = 0;
                     }
                 }
@@ -1406,7 +1551,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 }
                 PrimLaneBatch in;
                 pack_prim_lanes(opt, need_h2p, need_h2q, ov_p, ov_q, rem_w, in);
-                acc_fn(in, sc.acc_e0f0.data());
+                if (!acc_inited) { init_fn(in, sc.acc_e0f0.data()); acc_inited = true; }
+                else { acc_fn(in, sc.acc_e0f0.data()); }
             }
             for (int k = 0; k < ne_nf; ++k) sc.scalar_e0f0[k] = v_hsum(sc.acc_e0f0[k]);
             finish_e0f0_quartet(cid, sc.scalar_e0f0.data(),
@@ -1467,7 +1613,10 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             for (int im = 0; im < nm; ++im) row_nz_mask[im] = 0;
             bool any_eval = false;
             const double* right_rw = nullptr;
+            const double* right_rw_T = nullptr;
+            const int nb_p_padW = (nb_p + kSimdW - 1) & ~(kSimdW - 1);
             const auto ev_fn = kKernels[cid].ev_fn;
+            const auto init_fn = kKernels[cid].init_fn;
             const auto acc_fn = kKernels[cid].acc_fn;
 
             const double* kp_base = opt.flat_p.data() + gk.prim_off;
@@ -1553,7 +1702,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     if (rem >= 0.0) {
                         const double ab_b = sb_bnd[pa];
                         const double rcap = rem * opt.inv_int_inward[na_p - pa];
-                        while (pb_end > 0 && ab_b * sk_suf[pb_end - 1] <= rcap) --pb_end;
+                        pb_end = trim_ket_prims_simd(sk_suf, nb_p, ab_b, rcap);
                         if (pb_end < nb_p) skipped_M += ab_b * sk_suf[pb_end];
                     }
                 }
@@ -1600,7 +1749,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     const Vec vpay = v_set1(opt.flat_py[pi] - cA[1]);
                     const Vec vpaz = v_set1(opt.flat_pz[pi] - cA[2]);
 
-                    for (int k = 0; k < ne_nf; ++k) sc.acc_e0f0[k] = v_zero();
                     for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
                         const int cnt = std::min(kSimdW, pb_end - pb0);
                         const Vec vq = v_loadu(kp_base + pb0);
@@ -1620,7 +1768,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         }
                         in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
                         in.pref = v_mul(raw_g, inv_sqrt);
-                        acc_fn(in, sc.acc_e0f0.data());
+                        if (pb0 == 0) init_fn(in, sc.acc_e0f0.data());
+                        else acc_fn(in, sc.acc_e0f0.data());
                     }
                     if (ne_nf == 1) {
                         const double val = v_hsum(sc.acc_e0f0[0]);
@@ -1664,7 +1813,66 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     continue;
                 }
 
-                if (!right_rw) right_rw = get_right_rw(g_ket, nb_p, nn, nn_pad4);
+                // Dedicated (ss|ss) (ne_nf == 1): transposed ket weights for small nn <= 8 keep
+                // primitives in SIMD lanes across the entire ket sweep (single v_hsum at end).
+                if (ne_nf == 1 && nn <= 8) {
+                    if (!right_rw_T) right_rw_T = get_right_rw_T(g_ket, nb_p, nn);
+                    const Vec vp = v_set1(opt.flat_p[pi]);
+                    const Vec vpx = v_set1(opt.flat_px[pi]);
+                    const Vec vpy = v_set1(opt.flat_py[pi]);
+                    const Vec vpz = v_set1(opt.flat_pz[pi]);
+                    const Vec vgp = v_set1(opt.flat_g_over_p[pi]);
+
+                    Vec acc_jm[8];
+                    for (int jm = 0; jm < nn; ++jm) acc_jm[jm] = v_zero();
+                    for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
+                        const int cnt = std::min(kSimdW, pb_end - pb0);
+                        const Vec vq = v_loadu(kp_base + pb0);
+                        const Vec vqx = v_loadu(kpx_base + pb0);
+                        const Vec vqy = v_loadu(kpy_base + pb0);
+                        const Vec vqz = v_loadu(kpz_base + pb0);
+                        const Vec raw_g = load_masked_g(kg_base + pb0, vgp, cnt);
+                        const Vec inv_sqrt = v_rsqrt(v_add(vp, vq));
+                        PrimLaneBatch in;
+                        in.p = vp; in.q = vq;
+                        in.inv_pq = v_mul(inv_sqrt, inv_sqrt);
+                        in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
+                        in.pref = v_mul(raw_g, inv_sqrt);
+                        Vec eri_v;
+                        init_fn(in, &eri_v);
+                        for (int jm = 0; jm < nn; ++jm) {
+                            acc_jm[jm] = v_fmadd(eri_v, v_loadu(right_rw_T + size_t(jm) * nb_p_padW + pb0), acc_jm[jm]);
+                        }
+                    }
+                    alignas(64) double stage1[8];
+                    uint32_t s_mask = 0;
+                    for (int jm = 0; jm < nn; ++jm) {
+                        stage1[jm] = v_hsum(acc_jm[jm]);
+                        if (stage1[jm] != 0.0) s_mask |= (1u << jm);
+                    }
+                    if (s_mask != 0) {
+                        for (int bi = 0; bi < n_bra_act; ++bi) {
+                            const int im = bra_im[bi];
+                            const int jbound = same_grp ? (im + 1) : nn;
+                            const uint32_t jb_mask = (1u << jbound) - 1u;
+                            uint32_t m_ket = s_mask & jb_mask;
+                            if (!m_ket) continue;
+                            const uint32_t prev = row_nz_mask[im];
+                            row_nz_mask[im] = prev | m_ket;
+                            double* dst_row = sc.ctr_e0f0.data() + size_t(im * nn);
+                            const double wi = bra_w[bi];
+                            while (m_ket) {
+                                const int jm = __builtin_ctz(m_ket);
+                                const uint32_t bit = m_ket & -m_ket;
+                                m_ket ^= bit;
+                                if ((prev & bit) == 0) dst_row[jm] = wi * stage1[jm];
+                                else dst_row[jm] = std::fma(wi, stage1[jm], dst_row[jm]);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 const Vec vp = v_set1(opt.flat_p[pi]);
                 const Vec vh2p = v_set1(opt.flat_h2p[pi]);
                 const Vec vpx = v_set1(opt.flat_px[pi]);
@@ -1675,8 +1883,9 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 const Vec vpay = v_set1(opt.flat_py[pi] - cA[1]);
                 const Vec vpaz = v_set1(opt.flat_pz[pi] - cA[2]);
 
-                // Dedicated (ss|ss) (ne_nf == 1) W-wide broadcast register FMA fast path
+                // Dedicated (ss|ss) (ne_nf == 1, nn > 8) W-wide broadcast register FMA fast path
                 if (ne_nf == 1) {
+                    if (!right_rw) right_rw = get_right_rw(g_ket, nb_p, nn, nn_pad4);
                     alignas(64) double stage1[32] = {0.0};
                     for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
                         const int cnt = std::min(kSimdW, pb_end - pb0);
@@ -1807,7 +2016,62 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     w_scale = 1.0;
                 }
 
-                for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
+                if (ne_nf == 3 && jbound <= (kSimdW == 8 ? 4 : 3)) {
+                    if (!right_rw_T) right_rw_T = get_right_rw_T(g_ket, nb_p, nn);
+                    Vec acc_jm[4][3];
+                    for (int jm = 0; jm < jbound; ++jm) {
+                        acc_jm[jm][0] = v_zero();
+                        acc_jm[jm][1] = v_zero();
+                        acc_jm[jm][2] = v_zero();
+                    }
+                    for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
+                        const int cnt = std::min(kSimdW, pb_end - pb0);
+                        const Vec vq = v_loadu(kp_base + pb0);
+                        const Vec vqx = v_loadu(kpx_base + pb0);
+                        const Vec vqy = v_loadu(kpy_base + pb0);
+                        const Vec vqz = v_loadu(kpz_base + pb0);
+                        const Vec raw_g = load_masked_g(kg_base + pb0, vgp, cnt);
+                        const Vec inv_sqrt = v_rsqrt(v_add(vp, vq));
+                        PrimLaneBatch in;
+                        in.p = vp; in.q = vq;
+                        in.inv_pq = v_mul(inv_sqrt, inv_sqrt);
+                        in.h2p = vh2p;
+                        if (need_h2q) in.h2q = v_loadu(kh2p_base + pb0);
+                        in.pa_x = vpax; in.pa_y = vpay; in.pa_z = vpaz;
+                        in.qc_x = v_sub(vqx, vCx); in.qc_y = v_sub(vqy, vCy); in.qc_z = v_sub(vqz, vCz);
+                        in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
+                        in.pref = v_mul(raw_g, inv_sqrt);
+                        Vec eri_v[3];
+                        init_fn(in, eri_v);
+                        for (int jm = 0; jm < jbound; ++jm) {
+                            const Vec wv = v_loadu(right_rw_T + size_t(jm) * nb_p_padW + pb0);
+                            acc_jm[jm][0] = v_fmadd(eri_v[0], wv, acc_jm[jm][0]);
+                            acc_jm[jm][1] = v_fmadd(eri_v[1], wv, acc_jm[jm][1]);
+                            acc_jm[jm][2] = v_fmadd(eri_v[2], wv, acc_jm[jm][2]);
+                        }
+                    }
+                    for (int jm = 0; jm < jbound; ++jm) {
+                        const double s0 = v_hsum(acc_jm[jm][0]);
+                        const double s1 = v_hsum(acc_jm[jm][1]);
+                        const double s2 = v_hsum(acc_jm[jm][2]);
+                        if (s0 == 0.0 && s1 == 0.0 && s2 == 0.0) continue;
+                        double* st = base_dst + size_t(jm) * ctr_stride;
+                        const uint32_t bit = (1u << jm);
+                        if ((*mask_ptr & bit) == 0) {
+                            *mask_ptr |= bit;
+                            st[0] = w_scale * s0;
+                            st[1] = w_scale * s1;
+                            st[2] = w_scale * s2;
+                            st[3] = 0.0;
+                        } else {
+                            st[0] = std::fma(w_scale, s0, st[0]);
+                            st[1] = std::fma(w_scale, s1, st[1]);
+                            st[2] = std::fma(w_scale, s2, st[2]);
+                        }
+                    }
+                } else {
+                    if (!right_rw) right_rw = get_right_rw(g_ket, nb_p, nn, nn_pad4);
+                    for (int pb0 = 0; pb0 < pb_end; pb0 += kSimdW) {
                     const int cnt = std::min(kSimdW, pb_end - pb0);
                     const Vec vq = v_loadu(kp_base + pb0);
                     const Vec vqx = v_loadu(kpx_base + pb0);
@@ -1979,6 +2243,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         }
                     }
                 }
+                }
 
                 if (!direct_ctr && stage_mask != 0) {
                     uint32_t m_ket = stage_mask;
@@ -2119,11 +2384,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     } else if (rem >= 0.0) {
                         const double ab_b = lbs[pa];
                         const double rcap = rem * opt.inv_int_inward[na_p - pa];
-                        if (ab_b * rsuf[0] <= rcap) {
-                            pb_s = 0;
-                        } else {
-                            while (pb_s > 0 && ab_b * rsuf[pb_s - 1] <= rcap) --pb_s;
-                        }
+                        pb_s = trim_ket_prims_simd(rsuf, nb_p, ab_b, rcap);
                         if (pb_s < nb_p) skip_ms += ab_b * rsuf[pb_s];
                     }
                 }
@@ -2135,11 +2396,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     } else if (rem >= 0.0) {
                         const double ab_b = lbp[pa];
                         const double rcap = rem * opt.inv_int_inward[na_p - pa];
-                        if (ab_b * rsuf[0] <= rcap) {
-                            pb_p = 0;
-                        } else {
-                            while (pb_p > 0 && ab_b * rsuf[pb_p - 1] <= rcap) --pb_p;
-                        }
+                        pb_p = trim_ket_prims_simd(rsuf, nb_p, ab_b, rcap);
                         if (pb_p < nb_p) skip_mp += ab_b * rsuf[pb_p];
                     }
                 }
@@ -2420,7 +2677,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         auto run_tile = [&](int t_idx) {
             const auto& tile = tiles[t_idx];
             const int cls_p = tile.cls_p;
-            if (!use_link) {
+            if (tile.cls_q >= 0) {
                 switch_active_cls(cls_p, tile.cls_q);
                 for (int ig = tile.p_beg; ig < tile.p_end; ++ig) {
                     run_dense_row(cls_p, tile.cls_q, ig);
@@ -2449,11 +2706,18 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 const double B_row = has_sp
                                      ? std::max(ghi.shell_bound, opt.groups_hot[sib.g1].shell_bound)
                                      : ghi.shell_bound;
-                int shells_u[3];
+                int32_t shells_u_buf[3];
+                const int32_t* shells_u = shells_u_buf;
                 int nu = 0;
-                shells_u[nu++] = ghi.si;
-                if (ghi.sj != ghi.si) shells_u[nu++] = ghi.sj;
-                if (has_sp && sib.sh_s != ghi.si && sib.sh_s != ghi.sj) shells_u[nu++] = sib.sh_s;
+                if (ghi.nm == 1) {
+                    shells_u_buf[nu++] = ghi.si;
+                    if (ghi.sj != ghi.si) shells_u_buf[nu++] = ghi.sj;
+                    if (has_sp && sib.sh_s != ghi.si && sib.sh_s != ghi.sj) shells_u_buf[nu++] = sib.sh_s;
+                } else {
+                    const uint32_t s0 = opt.group_sh_off[ig], s1 = opt.group_sh_off[ig + 1];
+                    shells_u = opt.group_sh_ids.data() + s0;
+                    nu = int(s1 - s0);
+                }
 
                 int act_dp = 0;
                 for (int iu = 0; iu < nu; ++iu) {
@@ -2511,21 +2775,34 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     if (is_sp_head && jg < sib.g1) {
                         const int gs_sib = sib.g1;
                         const auto& ghs = opt.groups_hot[gs_sib];
-                        const double df_s = pair_d_factor(ghs.si, ghs.sj, ghj.si, ghj.sj, false);
-                        const double df_p = pair_d_factor(ghi.si, ghi.sj, ghj.si, ghj.sj, false);
-                        const bool s_ok = (ghs.shell_bound * ghj.shell_bound * df_s > group_quota);
-                        const bool p_ok = (ghi.shell_bound * ghj.shell_bound * df_p > group_quota);
-                        if (s_ok && p_ok) {
-                            sc.surviving_quartets += 2;
-                            eval_sp_pair(sib, jg, df_s, df_p);
-                        } else if (s_ok) {
-                            eval_single_pair(aux_cid, gs_sib, jg, df_s, sc.sbs_aux);
-                        } else if (p_ok) {
-                            eval_single_pair(cid, ig, jg, df_p, sc.sbs);
+                        if (ghj.nm == 1) {
+                            const double df_s = pair_d_factor(ghs.si, ghs.sj, ghj.si, ghj.sj, false);
+                            const double df_p = pair_d_factor(ghi.si, ghi.sj, ghj.si, ghj.sj, false);
+                            const bool s_ok = (ghs.shell_bound * ghj.shell_bound * df_s > group_quota);
+                            const bool p_ok = (ghi.shell_bound * ghj.shell_bound * df_p > group_quota);
+                            if (s_ok && p_ok) {
+                                sc.surviving_quartets += 2;
+                                eval_sp_pair(sib, jg, df_s, df_p);
+                            } else if (s_ok) {
+                                eval_single_pair(aux_cid, gs_sib, jg, df_s, sc.sbs_aux);
+                            } else if (p_ok) {
+                                eval_single_pair(cid, ig, jg, df_p, sc.sbs);
+                            }
+                        } else {
+                            const double df1 = group_d_factor(gs_sib, jg, 1, ghj.nm);
+                            if (ghs.shell_bound * ghj.shell_bound * df1 > group_quota) {
+                                eval_single_pair(aux_cid, gs_sib, jg, df1, sc.sbs_aux);
+                            }
+                            const double df2 = group_d_factor(ig, jg, 1, ghj.nm);
+                            if (ghi.shell_bound * ghj.shell_bound * df2 > group_quota) {
+                                eval_single_pair(cid, ig, jg, df2, sc.sbs);
+                            }
                         }
                         continue;
                     }
-                    const double df = pair_d_factor(ghi.si, ghi.sj, ghj.si, ghj.sj, ig == jg);
+                    const double df = (ghi.nm == 1 && ghj.nm == 1)
+                                      ? pair_d_factor(ghi.si, ghi.sj, ghj.si, ghj.sj, ig == jg)
+                                      : group_d_factor(ig, jg, ghi.nm, ghj.nm);
                     if (ghi.shell_bound * ghj.shell_bound * df <= group_quota) continue;
                     eval_single_pair(cid, ig, jg, df, sc.sbs);
                 }
@@ -2543,10 +2820,35 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             for (int t = 0; t < n_tiles; ++t) run_tile(t);
         }
 
-        // Drain active class buckets and sp1 before barrier
+        // Drain active class buckets, sp1, and batched m==1 high-L quartets before barrier
         drain_class_buckets(cur_cid, sc.sbs);
         drain_class_buckets(cur_aux_cid, sc.sbs_aux);
         for (int k = 0; k < 6; ++k) flush_sp1(k);
+        if (opt.has_high_l && !sc.hl.q1_nonempty.empty()) {
+            hl_drain_q1_buckets(
+                opt.cart, sc.hl,
+                [&](const double* eri, int si, int sj, int sk, int sl,
+                    int ni, int nj, int nk, int nl, bool dab, bool dcd, bool dabcd) {
+                    contract_k_dispatch(-1, eri, si, sj, sk, sl, ni, nj, nk, nl, dab, dcd, dabcd);
+                },
+                [&](const double* strip_eri, int si, int sj, int sk, int sl,
+                    int ni, int nj, int nk, int nl, int ab0, int n_ab, int ncd_pad,
+                    bool dab, bool dcd, bool dabcd) {
+                    const int oi = opt.shell_ao_off[si], oj = opt.shell_ao_off[sj];
+                    const int ok = opt.shell_ao_off[sk], ol = opt.shell_ao_off[sl];
+                    if (use_regime2) {
+                        contract_k_strip_cart_tile_cached(
+                            strip_eri, D_int.data(), *sc.tile_cache,
+                            nao, n_dm, hermi, oi, oj, ok, ol,
+                            ni, nj, nk, nl, ab0, n_ab, ncd_pad, dab, dcd, dabcd);
+                    } else {
+                        jk::contract_k_strip_cart(
+                            strip_eri, D_int.data(), K_local,
+                            nao, n_dm, hermi, oi, oj, ok, ol,
+                            ni, nj, nk, nl, ab0, n_ab, ncd_pad, dab, dcd, dabcd);
+                    }
+                });
+        }
         flush_pvb();
         if (use_regime2) sc.tile_cache->flush_all();
 

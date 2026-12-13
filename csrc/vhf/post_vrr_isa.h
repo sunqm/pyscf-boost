@@ -215,20 +215,34 @@ static inline void gather_dm_sub_vec(const double* __restrict__ dm, int nao,
         }
         return;
     }
-    if (dc == 1 && size_t(nao) * size_t(nao) < 2000000000ULL) {
-        int off[8] = {
-            ao_r[0] * nao + ao_c[0], ao_r[1] * nao + ao_c[1],
-            ao_r[2] * nao + ao_c[2], ao_r[3] * nao + ao_c[3],
-            ao_r[4] * nao + ao_c[4], ao_r[5] * nao + ao_c[5],
-            ao_r[6] * nao + ao_c[6], ao_r[7] * nao + ao_c[7]
-        };
-        __m256i v_off = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(off));
-        __m256i v_nao = _mm256_set1_epi32(nao);
-        for (int r = 0; r < dr; ++r) {
-            out_D[r] = _mm512_i32gather_pd(v_off, dm, 8);
-            v_off = _mm256_add_epi32(v_off, v_nao);
+    if (dc == 1) {
+        const bool same_r = (((ao_r[0] ^ ao_r[1]) | (ao_r[0] ^ ao_r[2]) |
+                              (ao_r[0] ^ ao_r[3]) | (ao_r[0] ^ ao_r[4]) |
+                              (ao_r[0] ^ ao_r[5]) | (ao_r[0] ^ ao_r[6]) |
+                              (ao_r[0] ^ ao_r[7])) == 0);
+        if (same_r) {
+            const __m256i v_c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ao_c));
+            const double* row = dm + size_t(ao_r[0]) * nao;
+            for (int r = 0; r < dr; ++r, row += nao) {
+                out_D[r] = _mm512_i32gather_pd(v_c, row, 8);
+            }
+            return;
         }
-        return;
+        if (size_t(nao) * size_t(nao) < 2000000000ULL) {
+            int off[8] = {
+                ao_r[0] * nao + ao_c[0], ao_r[1] * nao + ao_c[1],
+                ao_r[2] * nao + ao_c[2], ao_r[3] * nao + ao_c[3],
+                ao_r[4] * nao + ao_c[4], ao_r[5] * nao + ao_c[5],
+                ao_r[6] * nao + ao_c[6], ao_r[7] * nao + ao_c[7]
+            };
+            __m256i v_off = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(off));
+            __m256i v_nao = _mm256_set1_epi32(nao);
+            for (int r = 0; r < dr; ++r) {
+                out_D[r] = _mm512_i32gather_pd(v_off, dm, 8);
+                v_off = _mm256_add_epi32(v_off, v_nao);
+            }
+            return;
+        }
     }
     const __mmask8 mask = __mmask8((1u << dc) - 1u);
     const double* p0 = dm + size_t(ao_r[0]) * nao + ao_c[0];
@@ -257,28 +271,40 @@ static inline void gather_dm_sub_vec(const double* __restrict__ dm, int nao,
     }
 }
 
-static inline void accum_exact_dc_512(double* __restrict__ dst, __m512d acc, __mmask8 mask) {
-    __m512d cur = _mm512_maskz_loadu_pd(mask, dst);
-    _mm512_mask_storeu_pd(dst, mask, _mm512_add_pd(cur, acc));
+static inline void accum3_exact_512(double* __restrict__ dst, __m512d acc) {
+    __m128d lo = _mm512_castpd512_pd128(acc);
+    __m128d hi = _mm512_extractf64x2_pd(acc, 1);
+    _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), lo));
+    _mm_store_sd(dst + 2, _mm_add_sd(_mm_load_sd(dst + 2), hi));
 }
 
-static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
-                                     const int ao_r[8], const int ao_c[8],
-                                     int dr, int dc, const Vec* __restrict__ in_V) {
-    if (dc == 1) {
-        double* ptrs[8];
-        for (int l = 0; l < cnt; ++l) ptrs[l] = M + size_t(ao_r[l]) * nao + ao_c[l];
-        alignas(64) double tmp[8];
-        for (int r = 0; r < dr; ++r) {
-            _mm512_store_pd(tmp, in_V[r]);
-            for (int l = 0; l < cnt; ++l) {
-                *(ptrs[l]) += tmp[l];
-                ptrs[l] += nao;
-            }
-        }
-        return;
-    }
-    const __mmask8 mask = __mmask8((1u << dc) - 1u);
+static inline void accum5_exact_512(double* __restrict__ dst, __m512d acc) {
+    __m256d lo = _mm512_castpd512_pd256(acc);
+    __m128d hi = _mm512_extractf64x2_pd(acc, 2);
+    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lo));
+    _mm_store_sd(dst + 4, _mm_add_sd(_mm_load_sd(dst + 4), hi));
+}
+
+static inline void accum7_exact_512(double* __restrict__ dst, __m512d acc) {
+    __m256d lo = _mm512_castpd512_pd256(acc);
+    __m128d mid = _mm512_extractf64x2_pd(acc, 2);
+    __m128d hi = _mm512_extractf64x2_pd(acc, 3);
+    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lo));
+    _mm_storeu_pd(dst + 4, _mm_add_pd(_mm_loadu_pd(dst + 4), mid));
+    _mm_store_sd(dst + 6, _mm_add_sd(_mm_load_sd(dst + 6), hi));
+}
+
+template <int DC>
+static inline void accum_dc_exact_512(double* __restrict__ dst, __m512d acc) {
+    if constexpr (DC == 3) accum3_exact_512(dst, acc);
+    else if constexpr (DC == 5) accum5_exact_512(dst, acc);
+    else accum7_exact_512(dst, acc);
+}
+
+template <int DC>
+static inline void scatter_m_sub_dc_512(double* __restrict__ M, int nao, int cnt,
+                                        const int ao_r[8], const int ao_c[8],
+                                        int dr, const Vec* __restrict__ in_V) {
     double* run_ptr[8];
     uint8_t run_end[8];
     int n_runs = 0;
@@ -297,20 +323,20 @@ static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
     const __m512d zero = _mm512_setzero_pd();
     const bool no_coal = (n_runs == cnt);
     for (int r = 0; r < dr; ++r) {
-        const __m512d* src = in_V + r * dc;
+        const __m512d* src = in_V + r * DC;
         __m512d v0 = src[0];
-        __m512d v1 = (dc >= 3) ? src[1] : zero;
-        __m512d v2 = (dc >= 3) ? src[2] : zero;
-        __m512d v3 = (dc >= 5) ? src[3] : zero;
-        __m512d v4 = (dc >= 5) ? src[4] : zero;
-        __m512d v5 = (dc >= 7) ? src[5] : zero;
-        __m512d v6 = (dc >= 7) ? src[6] : zero;
+        __m512d v1 = (DC >= 3) ? src[1] : zero;
+        __m512d v2 = (DC >= 3) ? src[2] : zero;
+        __m512d v3 = (DC >= 5) ? src[3] : zero;
+        __m512d v4 = (DC >= 5) ? src[4] : zero;
+        __m512d v5 = (DC >= 7) ? src[5] : zero;
+        __m512d v6 = (DC >= 7) ? src[6] : zero;
         __m512d v7 = zero;
         v_transpose8x8(v0, v1, v2, v3, v4, v5, v6, v7);
         __m512d lv[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
         if (no_coal) {
             for (int l = 0; l < cnt; ++l) {
-                accum_exact_dc_512(run_ptr[l], lv[l], mask);
+                accum_dc_exact_512<DC>(run_ptr[l], lv[l]);
                 run_ptr[l] += nao;
             }
         } else {
@@ -319,11 +345,32 @@ static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
                 __m512d acc = lv[l++];
                 const int lend = run_end[g];
                 while (l < lend) acc = _mm512_add_pd(acc, lv[l++]);
-                accum_exact_dc_512(run_ptr[g], acc, mask);
+                accum_dc_exact_512<DC>(run_ptr[g], acc);
                 run_ptr[g] += nao;
             }
         }
     }
+}
+
+static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
+                                     const int ao_r[8], const int ao_c[8],
+                                     int dr, int dc, const Vec* __restrict__ in_V) {
+    if (dc == 1) {
+        double* ptrs[8];
+        for (int l = 0; l < cnt; ++l) ptrs[l] = M + size_t(ao_r[l]) * nao + ao_c[l];
+        alignas(64) double tmp[8];
+        for (int r = 0; r < dr; ++r) {
+            _mm512_store_pd(tmp, in_V[r]);
+            for (int l = 0; l < cnt; ++l) {
+                *(ptrs[l]) += tmp[l];
+                ptrs[l] += nao;
+            }
+        }
+        return;
+    }
+    if (dc == 3) scatter_m_sub_dc_512<3>(M, nao, cnt, ao_r, ao_c, dr, in_V);
+    else if (dc == 5) scatter_m_sub_dc_512<5>(M, nao, cnt, ao_r, ao_c, dr, in_V);
+    else scatter_m_sub_dc_512<7>(M, nao, cnt, ao_r, ao_c, dr, in_V);
 }
 
 #else // JK_SIMD_WIDTH == 4 (AVX2)
@@ -372,6 +419,15 @@ static inline void gather_dm_sub_vec(const double* __restrict__ dm, int nao,
         return;
     }
     if (dc == 1) {
+        const bool same_r = (((ao_r[0] ^ ao_r[1]) | (ao_r[0] ^ ao_r[2]) | (ao_r[0] ^ ao_r[3])) == 0);
+        if (same_r) {
+            const __m128i v_c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ao_c));
+            const double* row = dm + size_t(ao_r[0]) * nao;
+            for (int r = 0; r < dr; ++r, row += nao) {
+                out_D[r] = _mm256_i32gather_pd(row, v_c, 8);
+            }
+            return;
+        }
         if (size_t(nao) * size_t(nao) < 2000000000ULL) {
             int off[4] = {
                 ao_r[0] * nao + ao_c[0], ao_r[1] * nao + ao_c[1],
@@ -460,7 +516,23 @@ static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
         }
         return;
     }
-    // dc == 5 or dc == 7
+    // dc == 5 or dc == 7 with consecutive-lane run coalescing
+    double* run_ptr[4];
+    uint8_t run_end[4];
+    int n_runs = 0;
+    {
+        int cur_r = ao_r[0], cur_c = ao_c[0];
+        run_ptr[0] = M + size_t(cur_r) * nao + cur_c;
+        for (int l = 1; l < cnt; ++l) {
+            if (ao_r[l] != cur_r || ao_c[l] != cur_c) {
+                run_end[n_runs++] = uint8_t(l);
+                cur_r = ao_r[l]; cur_c = ao_c[l];
+                run_ptr[n_runs] = M + size_t(cur_r) * nao + cur_c;
+            }
+        }
+        run_end[n_runs++] = uint8_t(cnt);
+    }
+    const bool no_coal = (n_runs == cnt);
     for (int r = 0; r < dr; ++r) {
         const __m256d* src = in_V + r * dc;
         __m256d v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
@@ -469,19 +541,48 @@ static inline void scatter_m_sub_vec(double* __restrict__ M, int nao, int cnt,
         if (dc == 5) {
             alignas(32) double tail4[4];
             _mm256_store_pd(tail4, src[4]);
-            for (int l = 0; l < cnt; ++l) {
-                double* dst = M + size_t(ao_r[l] + r) * nao + ao_c[l];
-                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lv[l]));
-                dst[4] += tail4[l];
+            if (no_coal) {
+                for (int l = 0; l < cnt; ++l) {
+                    double* dst = run_ptr[l];
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lv[l]));
+                    dst[4] += tail4[l];
+                    run_ptr[l] += nao;
+                }
+            } else {
+                int l = 0;
+                for (int g = 0; g < n_runs; ++g) {
+                    __m256d acc = lv[l];
+                    double tacc = tail4[l++];
+                    const int lend = run_end[g];
+                    while (l < lend) { acc = _mm256_add_pd(acc, lv[l]); tacc += tail4[l++]; }
+                    double* dst = run_ptr[g];
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), acc));
+                    dst[4] += tacc;
+                    run_ptr[g] += nao;
+                }
             }
         } else {
             __m256d u0 = src[4], u1 = src[5], u2 = src[6], u3 = zero;
             v_transpose4x4_256(u0, u1, u2, u3);
             __m256d uv[4] = {u0, u1, u2, u3};
-            for (int l = 0; l < cnt; ++l) {
-                double* dst = M + size_t(ao_r[l] + r) * nao + ao_c[l];
-                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lv[l]));
-                accum3_exact_256(dst + 4, uv[l]);
+            if (no_coal) {
+                for (int l = 0; l < cnt; ++l) {
+                    double* dst = run_ptr[l];
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), lv[l]));
+                    accum3_exact_256(dst + 4, uv[l]);
+                    run_ptr[l] += nao;
+                }
+            } else {
+                int l = 0;
+                for (int g = 0; g < n_runs; ++g) {
+                    __m256d acc_lo = lv[l], acc_hi = uv[l++];
+                    const int lend = run_end[g];
+                    while (l < lend) { acc_lo = _mm256_add_pd(acc_lo, lv[l]); acc_hi = _mm256_add_pd(acc_hi, uv[l++]); }
+                    double* dst = run_ptr[g];
+                    _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), acc_lo));
+                    accum3_exact_256(dst + 4, acc_hi);
+                    run_ptr[g] += nao;
+                }
             }
         }
     }
@@ -555,6 +656,103 @@ static inline void contract_k4_dd(int da, int db, int dc,
     }
 }
 
+template <int DD>
+static inline void contract_k1_dd(int da, int db, int dc,
+                                  const Vec* __restrict__ eri_sph,
+                                  const Vec* __restrict__ D_bc,
+                                  Vec* __restrict__ V_ad) {
+    const Vec zero = v_zero();
+    const Vec v4 = v_set1(4.0);
+    int idx = 0;
+    for (int a = 0; a < da; ++a) {
+        Vec vad[DD];
+        for (int d = 0; d < DD; ++d) vad[d] = zero;
+        for (int b = 0; b < db; ++b) {
+            const Vec* __restrict__ D_bc_b = D_bc + b * dc;
+            for (int c = 0; c < dc; ++c) {
+                const Vec dbc = D_bc_b[c];
+                for (int d = 0; d < DD; ++d, ++idx) {
+                    vad[d] = v_fmadd(eri_sph[idx], dbc, vad[d]);
+                }
+            }
+        }
+        for (int d = 0; d < DD; ++d) V_ad[a * DD + d] = v_mul(v4, vad[d]);
+    }
+}
+
+template <int DD>
+static inline void contract_k2_ab_dd(int da, int db, int dc,
+                                     const Vec* __restrict__ eri_sph,
+                                     const Vec* __restrict__ D_bc,
+                                     const Vec* __restrict__ D_bd,
+                                     Vec* __restrict__ V_ad,
+                                     Vec* __restrict__ V_ac) {
+    const Vec zero = v_zero();
+    const Vec v2 = v_set1(2.0);
+    int idx = 0;
+    for (int a = 0; a < da; ++a) {
+        Vec vad[DD];
+        for (int d = 0; d < DD; ++d) vad[d] = zero;
+        Vec* __restrict__ V_ac_a = V_ac + a * dc;
+        for (int b = 0; b < db; ++b) {
+            const bool first_b = (b == 0);
+            const Vec* __restrict__ dbd = D_bd + b * DD;
+            const Vec* __restrict__ D_bc_b = D_bc + b * dc;
+            for (int c = 0; c < dc; ++c) {
+                const Vec dbc = D_bc_b[c];
+                Vec vac = first_b ? zero : V_ac_a[c];
+                for (int d = 0; d < DD; ++d, ++idx) {
+                    const Vec iv = eri_sph[idx];
+                    vad[d] = v_fmadd(iv, dbc, vad[d]);
+                    vac = v_fmadd(iv, dbd[d], vac);
+                }
+                V_ac_a[c] = vac;
+            }
+        }
+        for (int d = 0; d < DD; ++d) V_ad[a * DD + d] = v_mul(v2, vad[d]);
+        for (int c = 0; c < dc; ++c) V_ac_a[c] = v_mul(v2, V_ac_a[c]);
+    }
+}
+
+template <int DD>
+static inline void contract_k2_cd_dd(int da, int db, int dc,
+                                     const Vec* __restrict__ eri_sph,
+                                     const Vec* __restrict__ D_bc,
+                                     const Vec* __restrict__ D_ac,
+                                     Vec* __restrict__ V_ad,
+                                     Vec* __restrict__ V_bd) {
+    const Vec zero = v_zero();
+    const Vec v2 = v_set1(2.0);
+    int idx = 0;
+    for (int a = 0; a < da; ++a) {
+        const bool first_a = (a == 0);
+        Vec vad[DD];
+        for (int d = 0; d < DD; ++d) vad[d] = zero;
+        const Vec* __restrict__ D_ac_a = D_ac + a * dc;
+        for (int b = 0; b < db; ++b) {
+            Vec vbd[DD];
+            if (first_a) {
+                for (int d = 0; d < DD; ++d) vbd[d] = zero;
+            } else {
+                for (int d = 0; d < DD; ++d) vbd[d] = V_bd[b * DD + d];
+            }
+            const Vec* __restrict__ D_bc_b = D_bc + b * dc;
+            for (int c = 0; c < dc; ++c) {
+                const Vec dbc = D_bc_b[c];
+                const Vec dac = D_ac_a[c];
+                for (int d = 0; d < DD; ++d, ++idx) {
+                    const Vec iv = eri_sph[idx];
+                    vad[d] = v_fmadd(iv, dbc, vad[d]);
+                    vbd[d] = v_fmadd(iv, dac, vbd[d]);
+                }
+            }
+            for (int d = 0; d < DD; ++d) V_bd[b * DD + d] = vbd[d];
+        }
+        for (int d = 0; d < DD; ++d) V_ad[a * DD + d] = v_mul(v2, vad[d]);
+    }
+    for (int i = 0; i < db * DD; ++i) V_bd[i] = v_mul(v2, V_bd[i]);
+}
+
 static inline void contract_k4_vec(int da, int db, int dc, int dd,
                                    int cnt,
                                    const int ao_a[kSimdW], const int ao_b[kSimdW],
@@ -577,6 +775,12 @@ static inline void contract_k4_vec(int da, int db, int dc, int dd,
         return;
     }
 
+    int diff_ab = 0, diff_cd = 0;
+    for (int l = 0; l < cnt; ++l) {
+        diff_ab |= (ao_a[l] ^ ao_b[l]);
+        diff_cd |= (ao_c[l] ^ ao_d[l]);
+    }
+
     Vec* __restrict__ D_bc = wk.D_bc;
     Vec* __restrict__ D_bd = wk.D_bd;
     Vec* __restrict__ D_ac = wk.D_ac;
@@ -585,6 +789,47 @@ static inline void contract_k4_vec(int da, int db, int dc, int dd,
     Vec* __restrict__ V_ac = wk.V_ac;
     Vec* __restrict__ V_bd = wk.V_bd;
     Vec* __restrict__ V_bc = wk.V_bc;
+
+    if (diff_ab == 0 && diff_cd == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        switch (dd) {
+            case 1: contract_k1_dd<1>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 3: contract_k1_dd<3>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 5: contract_k1_dd<5>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 7: contract_k1_dd<7>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            default: break;
+        }
+        scatter_m_sub_vec(M, nao, cnt, ao_a, ao_d, da, dd, V_ad);
+        return;
+    }
+    if (diff_ab == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        gather_dm_sub_vec(dm, nao, ao_b, ao_d, db, dd, D_bd, dm_sym);
+        switch (dd) {
+            case 1: contract_k2_ab_dd<1>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 3: contract_k2_ab_dd<3>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 5: contract_k2_ab_dd<5>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 7: contract_k2_ab_dd<7>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            default: break;
+        }
+        scatter_m_sub_vec(M, nao, cnt, ao_a, ao_d, da, dd, V_ad);
+        scatter_m_sub_vec(M, nao, cnt, ao_a, ao_c, da, dc, V_ac);
+        return;
+    }
+    if (diff_cd == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        gather_dm_sub_vec(dm, nao, ao_a, ao_c, da, dc, D_ac, dm_sym);
+        switch (dd) {
+            case 1: contract_k2_cd_dd<1>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 3: contract_k2_cd_dd<3>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 5: contract_k2_cd_dd<5>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 7: contract_k2_cd_dd<7>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            default: break;
+        }
+        scatter_m_sub_vec(M, nao, cnt, ao_a, ao_d, da, dd, V_ad);
+        scatter_m_sub_vec(M, nao, cnt, ao_b, ao_d, db, dd, V_bd);
+        return;
+    }
 
     gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
     gather_dm_sub_vec(dm, nao, ao_b, ao_d, db, dd, D_bd, dm_sym);
@@ -603,4 +848,170 @@ static inline void contract_k4_vec(int da, int db, int dc, int dd,
     scatter_m_sub_vec(M, nao, cnt, ao_a, ao_c, da, dc, V_ac);
     scatter_m_sub_vec(M, nao, cnt, ao_b, ao_d, db, dd, V_bd);
     scatter_m_sub_vec(M, nao, cnt, ao_b, ao_c, db, dc, V_bc);
+}
+
+__attribute__((noinline)) static void scatter_block_tiled(KTileCache& cache, int h, int r0, int c0,
+                                                          int dr, int dc, const double* __restrict__ blk) {
+    const int rr = r0 & 63, cc = c0 & 63;
+    if (__builtin_expect(rr + dr <= 64 && cc + dc <= 64, 1)) {
+        double* __restrict__ tile = cache.get_tile(h, r0 >> 6, c0 >> 6) + (rr << 6) + cc;
+        for (int r = 0; r < dr; ++r) {
+            double* dst = tile + (r << 6);
+            const double* src = blk + r * dc;
+            for (int c = 0; c < dc; ++c) dst[c] += src[c];
+        }
+        return;
+    }
+    const int dr0 = std::min(dr, 64 - rr);
+    const int dc0 = std::min(dc, 64 - cc);
+    const int ti0 = r0 >> 6, tj0 = c0 >> 6;
+    {
+        double* __restrict__ tile = cache.get_tile(h, ti0, tj0) + (rr << 6) + cc;
+        for (int r = 0; r < dr0; ++r) {
+            double* dst = tile + (r << 6);
+            const double* src = blk + r * dc;
+            for (int c = 0; c < dc0; ++c) dst[c] += src[c];
+        }
+    }
+    if (dc0 < dc) {
+        double* __restrict__ tile = cache.get_tile(h, ti0, tj0 + 1) + (rr << 6);
+        for (int r = 0; r < dr0; ++r) {
+            double* dst = tile + (r << 6);
+            const double* src = blk + r * dc + dc0;
+            for (int c = 0; c < dc - dc0; ++c) dst[c] += src[c];
+        }
+    }
+    if (dr0 < dr) {
+        double* __restrict__ tile = cache.get_tile(h, ti0 + 1, tj0) + cc;
+        for (int r = 0; r < dr - dr0; ++r) {
+            double* dst = tile + (r << 6);
+            const double* src = blk + (dr0 + r) * dc;
+            for (int c = 0; c < dc0; ++c) dst[c] += src[c];
+        }
+        if (dc0 < dc) {
+            double* __restrict__ tile = cache.get_tile(h, ti0 + 1, tj0 + 1);
+            for (int r = 0; r < dr - dr0; ++r) {
+                double* dst = tile + (r << 6);
+                const double* src = blk + (dr0 + r) * dc + dc0;
+                for (int c = 0; c < dc - dc0; ++c) dst[c] += src[c];
+            }
+        }
+    }
+}
+
+__attribute__((noinline)) static void scatter_m_sub_vec_tiled(KTileCache& cache, int h, int cnt,
+                                                              const int ao_r[kSimdW], const int ao_c[kSimdW],
+                                                              int dr, int dc,
+                                                              const Vec* __restrict__ in_V) {
+    if (dr == 1 && dc == 1) {
+        alignas(64) double vals[kSimdW];
+        v_storeu(vals, in_V[0]);
+        for (int l = 0; l < cnt; ++l) {
+            cache.add_val(h, ao_r[l], ao_c[l], vals[l]);
+        }
+        return;
+    }
+    constexpr int kStr = 56;
+    alignas(64) double lane_buf[kSimdW * kStr];
+    v_unpack_lanes(in_V, lane_buf, kStr, dr * dc);
+    for (int l = 0; l < cnt; ++l) {
+        scatter_block_tiled(cache, h, ao_r[l], ao_c[l], dr, dc, lane_buf + l * kStr);
+    }
+}
+
+__attribute__((noinline)) static void contract_k4_vec_tiled(int da, int db, int dc, int dd,
+                                                            int cnt,
+                                                            const int ao_a[kSimdW], const int ao_b[kSimdW],
+                                                            const int ao_c[kSimdW], const int ao_d[kSimdW],
+                                                            const Vec* __restrict__ eri_sph,
+                                                            const double* __restrict__ dm,
+                                                            KTileCache& cache, int h, int nao,
+                                                            PostVrrWork& wk, bool dm_sym) {
+    if (da == 1 && db == 1 && dc == 1 && dd == 1) {
+        alignas(64) double iv[kSimdW];
+        v_storeu(iv, eri_sph[0]);
+        for (int l = 0; l < cnt; ++l) {
+            const double v = iv[l];
+            const int a = ao_a[l], b = ao_b[l], c = ao_c[l], d = ao_d[l];
+            cache.add_val(h, a, d, v * dm[size_t(b) * nao + c]);
+            cache.add_val(h, a, c, v * dm[size_t(b) * nao + d]);
+            cache.add_val(h, b, d, v * dm[size_t(a) * nao + c]);
+            cache.add_val(h, b, c, v * dm[size_t(a) * nao + d]);
+        }
+        return;
+    }
+
+    int diff_ab = 0, diff_cd = 0;
+    for (int l = 0; l < cnt; ++l) {
+        diff_ab |= (ao_a[l] ^ ao_b[l]);
+        diff_cd |= (ao_c[l] ^ ao_d[l]);
+    }
+
+    Vec* __restrict__ D_bc = wk.D_bc;
+    Vec* __restrict__ D_bd = wk.D_bd;
+    Vec* __restrict__ D_ac = wk.D_ac;
+    Vec* __restrict__ D_ad = wk.D_ad;
+    Vec* __restrict__ V_ad = wk.V_ad;
+    Vec* __restrict__ V_ac = wk.V_ac;
+    Vec* __restrict__ V_bd = wk.V_bd;
+    Vec* __restrict__ V_bc = wk.V_bc;
+
+    if (diff_ab == 0 && diff_cd == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        switch (dd) {
+            case 1: contract_k1_dd<1>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 3: contract_k1_dd<3>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 5: contract_k1_dd<5>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            case 7: contract_k1_dd<7>(da, db, dc, eri_sph, D_bc, V_ad); break;
+            default: break;
+        }
+        scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_d, da, dd, V_ad);
+        return;
+    }
+    if (diff_ab == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        gather_dm_sub_vec(dm, nao, ao_b, ao_d, db, dd, D_bd, dm_sym);
+        switch (dd) {
+            case 1: contract_k2_ab_dd<1>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 3: contract_k2_ab_dd<3>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 5: contract_k2_ab_dd<5>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            case 7: contract_k2_ab_dd<7>(da, db, dc, eri_sph, D_bc, D_bd, V_ad, V_ac); break;
+            default: break;
+        }
+        scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_d, da, dd, V_ad);
+        scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_c, da, dc, V_ac);
+        return;
+    }
+    if (diff_cd == 0) {
+        gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+        gather_dm_sub_vec(dm, nao, ao_a, ao_c, da, dc, D_ac, dm_sym);
+        switch (dd) {
+            case 1: contract_k2_cd_dd<1>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 3: contract_k2_cd_dd<3>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 5: contract_k2_cd_dd<5>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            case 7: contract_k2_cd_dd<7>(da, db, dc, eri_sph, D_bc, D_ac, V_ad, V_bd); break;
+            default: break;
+        }
+        scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_d, da, dd, V_ad);
+        scatter_m_sub_vec_tiled(cache, h, cnt, ao_b, ao_d, db, dd, V_bd);
+        return;
+    }
+
+    gather_dm_sub_vec(dm, nao, ao_b, ao_c, db, dc, D_bc, dm_sym);
+    gather_dm_sub_vec(dm, nao, ao_b, ao_d, db, dd, D_bd, dm_sym);
+    gather_dm_sub_vec(dm, nao, ao_a, ao_c, da, dc, D_ac, dm_sym);
+    gather_dm_sub_vec(dm, nao, ao_a, ao_d, da, dd, D_ad, dm_sym);
+
+    switch (dd) {
+        case 1: contract_k4_dd<1>(da, db, dc, eri_sph, D_bc, D_bd, D_ac, D_ad, V_ad, V_ac, V_bd, V_bc); break;
+        case 3: contract_k4_dd<3>(da, db, dc, eri_sph, D_bc, D_bd, D_ac, D_ad, V_ad, V_ac, V_bd, V_bc); break;
+        case 5: contract_k4_dd<5>(da, db, dc, eri_sph, D_bc, D_bd, D_ac, D_ad, V_ad, V_ac, V_bd, V_bc); break;
+        case 7: contract_k4_dd<7>(da, db, dc, eri_sph, D_bc, D_bd, D_ac, D_ad, V_ad, V_ac, V_bd, V_bc); break;
+        default: break;
+    }
+
+    scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_d, da, dd, V_ad);
+    scatter_m_sub_vec_tiled(cache, h, cnt, ao_a, ao_c, da, dc, V_ac);
+    scatter_m_sub_vec_tiled(cache, h, cnt, ao_b, ao_d, db, dd, V_bd);
+    scatter_m_sub_vec_tiled(cache, h, cnt, ao_b, ao_c, db, dc, V_bc);
 }
