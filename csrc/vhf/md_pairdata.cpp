@@ -1,5 +1,4 @@
 #include "md.h"
-#include <omp.h>
 
 namespace md {
 
@@ -121,21 +120,86 @@ void make_E_tensor(double *Et, int li, int lj, double ai, double aj,
 }
 
 // Constant shell orders let the compiler fold zero components and
-// unroll the E construction for the common s and p shell pairs.
+// unroll E for s through f pairs with total angular order up to three.
 static void get_E_tensor(double *Et, int li, int lj, double ai, double aj,
                   double *Ra, double *Rb, double *buf)
 {
-        if (li <= 1 && lj <= 1) {
-                switch (2*li+lj) {
-                case 0: make_E_tensor(Et, 0, 0, ai, aj, Ra, Rb, buf); return;
-                case 1: make_E_tensor(Et, 0, 1, ai, aj, Ra, Rb, buf); return;
-                case 2: make_E_tensor(Et, 1, 0, ai, aj, Ra, Rb, buf); return;
-                case 3: make_E_tensor(Et, 1, 1, ai, aj, Ra, Rb, buf); return;
-                }
+        if (li+lj >= factorized_order) {
+                get_E_cart_components(Et, li, lj, ai, aj, Ra, Rb);
+                return;
         }
-        make_E_tensor(Et, li, lj, ai, aj, Ra, Rb, buf);
+        switch (4*li+lj) {
+        case  0: make_E_tensor(Et, 0, 0, ai, aj, Ra, Rb, buf); return;
+        case  1: make_E_tensor(Et, 0, 1, ai, aj, Ra, Rb, buf); return;
+        case  2: make_E_tensor(Et, 0, 2, ai, aj, Ra, Rb, buf); return;
+        case  3: make_E_tensor(Et, 0, 3, ai, aj, Ra, Rb, buf); return;
+        case  4: make_E_tensor(Et, 1, 0, ai, aj, Ra, Rb, buf); return;
+        case  5: make_E_tensor(Et, 1, 1, ai, aj, Ra, Rb, buf); return;
+        case  6: make_E_tensor(Et, 1, 2, ai, aj, Ra, Rb, buf); return;
+        case  8: make_E_tensor(Et, 2, 0, ai, aj, Ra, Rb, buf); return;
+        case  9: make_E_tensor(Et, 2, 1, ai, aj, Ra, Rb, buf); return;
+        case 12: make_E_tensor(Et, 3, 0, ai, aj, Ra, Rb, buf); return;
+        }
 }
 
+
+// Contract a high-order E tensor as three one-dimensional factors.
+// For fixed x powers the Cartesian y,z components form contiguous rows.
+template<bool backward, bool bound = false>
+static void project(int li, int lj, const double *E, const double *in, double *out)
+{
+        const int l = li + lj;
+        const int stride = (li+1)*(lj+1)*(l+1);
+        const int nfj = jk::ncart(lj);
+        auto weight = [](double v) { return bound ? std::abs(v) : v; };
+        if constexpr (!backward) std::fill_n(out, hermite_count(l), 0.);
+        for (int ix = li; ix >= 0; --ix)
+        for (int jx = lj; jx >= 0; --jx) {
+                int mx = ix+jx, rem = l-mx;
+                const double *ex = E + (ix*(lj+1)+jx)*(l+1);
+                double yz[2*jk::kMaxL+1][2*jk::kMaxL+1];
+                for (int u = 0; u <= rem; ++u)
+                        std::fill_n(yz[u], rem-u+1, 0.);
+                if constexpr (backward) {
+                        for (int t = 0; t <= mx; ++t)
+                        for (int u = 0; u <= rem; ++u) {
+                                const double *row = in + hermite_offset(l,t,u,0);
+                                for (int v = 0; v <= rem-u; ++v)
+                                        yz[u][v] += weight(ex[t]) * row[v];
+                        }
+                }
+                const int a = li-ix, b = lj-jx;
+                for (int iz = 0; iz <= a; ++iz)
+                for (int jz = 0; jz <= b; ++jz) {
+                        const int iy = a-iz, jy = b-jz;
+                        const int ij = (a*(a+1)/2 + iz)*nfj + b*(b+1)/2 + jz;
+                        const double *ey = E + stride + (iy*(lj+1)+jy)*(l+1);
+                        const double *ez = E + 2*stride + (iz*(lj+1)+jz)*(l+1);
+                        double sum = 0.;
+                        for (int u = 0; u <= iy+jy; ++u) {
+                                if constexpr (backward) {
+                                        double z = 0.;
+                                        for (int v = 0; v <= iz+jz; ++v)
+                                                z += yz[u][v] * weight(ez[v]);
+                                        sum += z * weight(ey[u]);
+                                } else {
+                                        double d = in[ij] * ey[u];
+                                        for (int v = 0; v <= iz+jz; ++v)
+                                                yz[u][v] += d * ez[v];
+                                }
+                        }
+                        if (backward) out[ij] = sum;
+                }
+                if constexpr (!backward) {
+                        for (int t = 0; t <= mx; ++t)
+                        for (int u = 0; u <= rem; ++u) {
+                                double *row = out + hermite_offset(l,t,u,0);
+                                for (int v = 0; v <= rem-u; ++v)
+                                        row[v] += ex[t] * yz[u][v];
+                        }
+                }
+        }
+}
 
 // libcint stores coefficients by contraction, with s and p angular
 // normalization factored out.
@@ -162,7 +226,16 @@ static void hermite_norm(double *norm, int l, double p)
 
 static inline double square(double x) { return x*x; }
 
-// Exact Coulomb norm squared through degree two, divided by (s|s).
+// The odd-parity block for one axis consists of x, xxx, xyy, xzz
+// (and cyclic permutations). Complete the square against the trace.
+static inline double odd_norm2(double x, double xxx, double xyy, double xzz, double p)
+{
+        double tr = 3*xxx + xyy + xzz;
+        return (p/3)*square(x - (.6*p)*tr)
+             + (p*p*p/7)*(6*square(xxx) + 2*(square(xyy)+square(xzz)) + .16*square(tr));
+}
+
+// Exact Coulomb norm squared through degree three, divided by (s|s).
 // Completing the square for the trace of the second derivatives
 // avoids cancellation with the monopole.
 static inline double low_norm2(const double *e, int n, int l, double p)
@@ -170,6 +243,16 @@ static inline double low_norm2(const double *e, int n, int l, double p)
         if (l == 0) return square(e[0]);
         if (l == 1)
                 return square(e[0]) + (p/3)*(square(e[n])+square(e[2*n])+square(e[3*n]));
+        if (l == 3) {
+                double tr = e[2*n] + e[7*n] + e[16*n];
+                double diag = square(e[2*n]) + square(e[7*n]) + square(e[16*n]);
+                double mixed = square(e[5*n]) + square(e[11*n]) + square(e[13*n]);
+                return square(e[0]-p*tr/3) + (p*p/5)*(2*diag + mixed + (4./9.)*square(tr))
+                     + odd_norm2(e[n], e[3*n], e[8*n], e[17*n], p)
+                     + odd_norm2(e[4*n], e[9*n], e[6*n], e[18*n], p)
+                     + odd_norm2(e[10*n], e[19*n], e[12*n], e[15*n], p)
+                     + (p*p*p/7)*square(e[14*n]);
+        }
         // Packed components: 1, z, zz, y, yz, yy, x, xz, xy, xx.
         double tr = e[2*n] + e[5*n] + e[9*n];
         double first = square(e[n]) + square(e[3*n]) + square(e[6*n]);
@@ -179,20 +262,19 @@ static inline double low_norm2(const double *e, int n, int l, double p)
              + (p*p/5)*(2*diag + mixed + (4./9.)*square(tr));
 }
 
-void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *dm,
+// A low-order dense tensor and all three high-order factors fit here.
+constexpr int max_e = e_size(jk::kMaxL, jk::kMaxL);
+
+void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jvec, double *dm,
                      MDRow *rows, int *ao_loc,
-                     int *bas, int nbas, double *env, int nthreads)
+                     int *bas, int nbas, double *env, int nthreads, const Geometry *cached, double *new_coeff, double pre_cutoff)
 {
-        int l2 = 2*jk::kMaxL;
-        int Et_size = (l2+1)*(l2+2)*(l2+3)/6*jk::kMaxNcart*jk::kMaxNcart;
-        int Ex_size = (2*jk::kMaxL+1)*(jk::kMaxL+1)*(jk::kMaxL+1);
-        size_t stride = Et_size + 3*Ex_size;
-        std::unique_ptr<double[]> work(new double[stride * nthreads]);
         size_t nao = ao_loc[nbas];
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-        for (int ish = 0; ish < nbas; ish++) {
-                double *Et = work.get() + omp_get_thread_num()*stride;
-                double *buf = Et + Et_size;
+        for (int ish = nbas-1; ish >= 0; --ish) {
+                double tmp[max_e], buf[hermite_count(2*jk::kMaxL)];
+                size_t off = rows[ish].coeff;
+                double max_b = 0., sum_d = 0.;
                 MDPair *row = pairs + rows[ish].pair;
                 double *rho = Et_dm + rows[ish].loc;
                 int li = bas[ish*BAS_SLOTS+ANG_OF];
@@ -217,7 +299,17 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *dm,
                         int Et_len = (lij + 1) * (lij + 2) * (lij + 3) / 6;
                         for (int ip = 0; ip < iprim; ip++) {
                         for (int jp = 0; jp < jprim; jp++) {
-                                get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
+                                if (pre_cutoff > 0. && cached->bounds[row-pairs] < pre_cutoff) {
+                                        ++row;
+                                        rho += Et_len;
+                                        continue;
+                                }
+                                double *Et = new_coeff ? new_coeff + off : tmp;
+                                if (cached && cached->coefficients)
+                                        Et = cached->coefficients.get() + off;
+                                else
+                                        get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
+                                off += e_size(li,lj);
                                 // Contract the AO density once per primitive pair, then
                                 // apply E to a contiguous Cartesian block.
                                 double block[jk::kMaxNcart*jk::kMaxNcart];
@@ -236,8 +328,13 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *dm,
                                 MDPair *pair = row++;
                                 double p = ai[ip] + aj[jp];
                                 pair->a = p;
+                                // Always interpolate from the same center, even when
+                                // shared-exponent shells are sorted in opposite orders.
+                                const double *ra = ri >= rj ? ri : rj;
+                                const double *rb = ri >= rj ? rj : ri;
+                                const double f = (ri >= rj ? aj[jp] : ai[ip]) / p;
                                 for (int k = 0; k < 3; k++)
-                                        pair->r[k] = ri[k] + (rj[k]-ri[k]) * (aj[jp]/p);
+                                        pair->r[k] = ra[k] + (rb[k]-ra[k]) * f;
                                 double sym = ish == jsh ? .5 : 1.;
                                 // 1/(p*q*sqrt(p+q)) = (p*q)^(-3/2)/sqrt(1/p+1/q).
                                 pair->scale = sym / (p*sqrt(p));
@@ -245,7 +342,7 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *dm,
                                 pair->l = lij;
 
                                 double d = 0., b = 0.;
-                                if (lij <= 2) {
+                                if (lij < factorized_order) {
                                         double f = jk::k2Pi52 / (p*p*sqrt(2*p));
                                         for (int t = 0; t < Et_len; ++t) {
                                                 double sum = 0.;
@@ -253,58 +350,47 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *dm,
                                                         sum += Et[t*nc+n] * block[n];
                                                 rho[t] = sum;
                                         }
-                                        for (int n = 0; n < nc; ++n) {
-                                                double norm = low_norm2(Et+n, nc, lij, p);
-                                                b = std::max(b, norm);
+                                        if (!cached) {
+                                                for (int n = 0; n < nc; ++n)
+                                                        b = std::max(b, low_norm2(Et+n, nc, lij, p));
+                                                b = sqrt(f*b);
                                         }
-                                        b = sqrt(f*b);
                                         d = sqrt(f*low_norm2(rho, 1, lij, p));
                                         for (int t = 0; t < Et_len; ++t) rho[t] *= pair->scale;
                                 } else {
-                                        // Triangle inequalities bound both the largest output AO
-                                        // and the entire contracted density of this primitive pair.
                                         hermite_norm(buf, lij, p);
-                                        // Bound each Cartesian component before taking a
-                                        // maximum. Different Hermite terms generally peak
-                                        // on different AOs.
-                                        double bounds[jk::kMaxNcart*jk::kMaxNcart];
-                                        for (int n = 0; n < nfi*nfj; ++n) bounds[n] = 0.;
+                                        project<false>(li, lj, Et, block, rho);
                                         for (int t = 0; t < Et_len; ++t) {
-                                                double sum = 0.;
-                                                for (int n = 0; n < nc; ++n) {
-                                                        double e = Et[t*nc+n];
-                                                        sum += e * block[n];
-                                                        bounds[n] += fabs(e) * buf[t];
-                                                }
-                                                d += fabs(sum) * buf[t];
-                                                rho[t] = sum * pair->scale;
+                                                d += std::abs(rho[t]) * buf[t];
+                                                rho[t] *= pair->scale;
                                         }
-                                        for (int n = 0; n < nfi*nfj; ++n)
-                                                b = std::max(b, bounds[n]);
+                                        if (!cached) {
+                                                project<true, true>(li, lj, Et, buf, block);
+                                                b = *std::max_element(block, block+nc);
+                                        }
                                 }
                                 pair->density = 2 * sym * d;
-                                pair->bound = b * max_cc * c2s_norm[li] * c2s_norm[lj] * iprim * jprim;
+                                pair->bound = cached ? cached->bounds[pair-pairs] : b * max_cc * c2s_norm[li] * c2s_norm[lj] * iprim * jprim;
+                                max_b = std::max(max_b, pair->bound);
+                                sum_d += pair->density;
                                 rho += Et_len;
                         } }
                 }
+                std::fill(jvec + rows[ish].loc, jvec + (rho - Et_dm), 0.);
+                rows[ish].max_b = max_b;
+                rows[ish].sum_d = sum_d;
         }
 }
 
 void jengine_dot_Et(double *vj, double *jvec,
                     MDRow *rows, int *ao_loc,
-                    int *bas, int nbas, double *env, int nthreads)
+                    int *bas, int nbas, double *env, int nthreads, const double *coeff)
 {
-        int l2 = 2*jk::kMaxL;
-        int Et_size = (l2+1)*(l2+2)*(l2+3)/6*jk::kMaxNcart*jk::kMaxNcart;
-        int Ex_size = (2*jk::kMaxL+1)*(jk::kMaxL+1)*(jk::kMaxL+1);
-        size_t stride = Et_size + 3*Ex_size;
-        std::unique_ptr<double[]> work(new double[stride * nthreads]);
-
         size_t nao = ao_loc[nbas];
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-        for (int ish = 0; ish < nbas; ish++) {
-                double *Et = work.get() + omp_get_thread_num()*stride;
-                double *buf = Et + Et_size;
+        for (int ish = nbas-1; ish >= 0; --ish) {
+                double tmp[max_e], buf[hermite_count(2*jk::kMaxL)];
+                size_t off = rows[ish].coeff;
                 double *jvec_ij = jvec + rows[ish].loc;
                 int li = bas[ish*BAS_SLOTS+ANG_OF];
                 int iprim = bas[ish*BAS_SLOTS+NPRIM_OF];
@@ -328,6 +414,8 @@ void jengine_dot_Et(double *vj, double *jvec,
                         int Et_len = (lij + 1) * (lij + 2) * (lij + 3) / 6;
                         for (int ip = 0; ip < iprim; ip++) {
                         for (int jp = 0; jp < jprim; jp++) {
+                                const double *Et = coeff ? coeff + off : tmp;
+                                off += e_size(li,lj);
                                 // The screened-out primitive products have no potential.
                                 int k = 0;
                                 while (k < Et_len && jvec_ij[k] == 0.) ++k;
@@ -335,15 +423,19 @@ void jengine_dot_Et(double *vj, double *jvec,
                                         jvec_ij += Et_len;
                                         continue;
                                 }
-                                get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
+                                if (!coeff) get_E_tensor(tmp, li, lj, ai[ip], aj[jp], ri, rj, buf);
                                 // Transform the potential once per primitive pair.
                                 // All contraction pairs share this Cartesian block.
                                 int nc = nfi*nfj;
                                 double block[jk::kMaxNcart*jk::kMaxNcart];
-                                for (int n = 0; n < nc; ++n) block[n] = 0.;
-                                for (int t = 0; t < Et_len; ++t)
-                                for (int n = 0; n < nc; ++n)
-                                        block[n] += Et[t*nc+n] * jvec_ij[t];
+                                if (lij >= factorized_order) {
+                                        project<true>(li, lj, Et, jvec_ij, block);
+                                } else {
+                                        for (int n = 0; n < nc; ++n) block[n] = 0.;
+                                        for (int t = 0; t < Et_len; ++t)
+                                        for (int n = 0; n < nc; ++n)
+                                                block[n] += Et[t*nc+n] * jvec_ij[t];
+                                }
                                 for (int ic = 0; ic < ictr; ic++) {
                                 for (int jc = 0; jc < jctr; jc++) {
                                         double cc = fac_sp * ci[ic*iprim+ip] * cj[jc*jprim+jp];

@@ -12,39 +12,39 @@ void hgp_eval_0000(const PrimLaneBatch&, double*, int);
 void rys_q1_1000(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_1000(const PrimLaneBatch&, Vec*);
 void hgp_accum_1000(const PrimLaneBatch&, Vec*);
-void rys_eval_1000(const PrimLaneBatch&, double*, int);
+void hgp_eval_1000(const PrimLaneBatch&, double*, int);
 void rys_q1_1010(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_1010(const PrimLaneBatch&, Vec*);
 void hgp_accum_1010(const PrimLaneBatch&, Vec*);
-void rys_eval_1010(const PrimLaneBatch&, double*, int);
+void hgp_eval_1010(const PrimLaneBatch&, double*, int);
 void rys_q1_1100(const PrimLaneBatchQ1&, double*, int);
-void rys_init_1100(const PrimLaneBatch&, Vec*);
-void rys_accum_1100(const PrimLaneBatch&, Vec*);
-void rys_eval_1100(const PrimLaneBatch&, double*, int);
+void hgp_init_1100(const PrimLaneBatch&, Vec*);
+void hgp_accum_1100(const PrimLaneBatch&, Vec*);
+void hgp_eval_1100(const PrimLaneBatch&, double*, int);
 void rys_q1_1110(const PrimLaneBatchQ1&, double*, int);
-void rys_init_1110(const PrimLaneBatch&, Vec*);
-void rys_accum_1110(const PrimLaneBatch&, Vec*);
-void rys_eval_1110(const PrimLaneBatch&, double*, int);
+void hgp_init_1110(const PrimLaneBatch&, Vec*);
+void hgp_accum_1110(const PrimLaneBatch&, Vec*);
+void hgp_eval_1110(const PrimLaneBatch&, double*, int);
 void rys_q1_1111(const PrimLaneBatchQ1&, double*, int);
-void rys_init_1111(const PrimLaneBatch&, Vec*);
-void rys_accum_1111(const PrimLaneBatch&, Vec*);
-void rys_eval_1111(const PrimLaneBatch&, double*, int);
+void hgp_init_1111(const PrimLaneBatch&, Vec*);
+void hgp_accum_1111(const PrimLaneBatch&, Vec*);
+void hgp_eval_1111(const PrimLaneBatch&, double*, int);
 void rys_q1_2000(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_2000(const PrimLaneBatch&, Vec*);
 void hgp_accum_2000(const PrimLaneBatch&, Vec*);
-void rys_eval_2000(const PrimLaneBatch&, double*, int);
+void hgp_eval_2000(const PrimLaneBatch&, double*, int);
 void rys_q1_2010(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2010(const PrimLaneBatch&, Vec*);
-void rys_accum_2010(const PrimLaneBatch&, Vec*);
-void rys_eval_2010(const PrimLaneBatch&, double*, int);
+void hgp_init_2010(const PrimLaneBatch&, Vec*);
+void hgp_accum_2010(const PrimLaneBatch&, Vec*);
+void hgp_eval_2010(const PrimLaneBatch&, double*, int);
 void rys_q1_2011(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2011(const PrimLaneBatch&, Vec*);
-void rys_accum_2011(const PrimLaneBatch&, Vec*);
-void rys_eval_2011(const PrimLaneBatch&, double*, int);
+void hgp_init_2011(const PrimLaneBatch&, Vec*);
+void hgp_accum_2011(const PrimLaneBatch&, Vec*);
+void hgp_eval_2011(const PrimLaneBatch&, double*, int);
 void rys_q1_2020(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2020(const PrimLaneBatch&, Vec*);
-void rys_accum_2020(const PrimLaneBatch&, Vec*);
-void rys_eval_2020(const PrimLaneBatch&, double*, int);
+void hgp_init_2020(const PrimLaneBatch&, Vec*);
+void hgp_accum_2020(const PrimLaneBatch&, Vec*);
+void hgp_eval_2020(const PrimLaneBatch&, double*, int);
 void hgp_q1_2100(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_2100(const PrimLaneBatch&, Vec*);
 void hgp_accum_2100(const PrimLaneBatch&, Vec*);
@@ -52,15 +52,15 @@ void hgp_eval_2100(const PrimLaneBatch&, double*, int);
 void hgp_q1_2110(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_2110(const PrimLaneBatch&, Vec*);
 void hgp_accum_2110(const PrimLaneBatch&, Vec*);
-void rys_eval_2110(const PrimLaneBatch&, double*, int);
+void hgp_eval_2110(const PrimLaneBatch&, double*, int);
 void rys_q1_2111(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2111(const PrimLaneBatch&, Vec*);
-void rys_accum_2111(const PrimLaneBatch&, Vec*);
-void rys_eval_2111(const PrimLaneBatch&, double*, int);
+void hgp_init_2111(const PrimLaneBatch&, Vec*);
+void hgp_accum_2111(const PrimLaneBatch&, Vec*);
+void hgp_eval_2111(const PrimLaneBatch&, double*, int);
 void hgp_q1_2120(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2120(const PrimLaneBatch&, Vec*);
-void rys_accum_2120(const PrimLaneBatch&, Vec*);
-void rys_eval_2120(const PrimLaneBatch&, double*, int);
+void hgp_init_2120(const PrimLaneBatch&, Vec*);
+void hgp_accum_2120(const PrimLaneBatch&, Vec*);
+void hgp_eval_2120(const PrimLaneBatch&, double*, int);
 void rys_q1_2121(const PrimLaneBatchQ1&, double*, int);
 void rys_init_2121(const PrimLaneBatch&, Vec*);
 void rys_accum_2121(const PrimLaneBatch&, Vec*);
@@ -70,9 +70,9 @@ void hgp_init_2200(const PrimLaneBatch&, Vec*);
 void hgp_accum_2200(const PrimLaneBatch&, Vec*);
 void hgp_eval_2200(const PrimLaneBatch&, double*, int);
 void rys_q1_2210(const PrimLaneBatchQ1&, double*, int);
-void rys_init_2210(const PrimLaneBatch&, Vec*);
-void rys_accum_2210(const PrimLaneBatch&, Vec*);
-void rys_eval_2210(const PrimLaneBatch&, double*, int);
+void hgp_init_2210(const PrimLaneBatch&, Vec*);
+void hgp_accum_2210(const PrimLaneBatch&, Vec*);
+void hgp_eval_2210(const PrimLaneBatch&, double*, int);
 void rys_q1_2211(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_2211(const PrimLaneBatch&, Vec*);
 void hgp_accum_2211(const PrimLaneBatch&, Vec*);
@@ -90,21 +90,21 @@ void rys_init_2222(const PrimLaneBatch&, Vec*);
 void rys_accum_2222(const PrimLaneBatch&, Vec*);
 void rys_eval_2222(const PrimLaneBatch&, double*, int);
 void rys_q1_3000(const PrimLaneBatchQ1&, double*, int);
-void rys_init_3000(const PrimLaneBatch&, Vec*);
-void rys_accum_3000(const PrimLaneBatch&, Vec*);
-void rys_eval_3000(const PrimLaneBatch&, double*, int);
+void hgp_init_3000(const PrimLaneBatch&, Vec*);
+void hgp_accum_3000(const PrimLaneBatch&, Vec*);
+void hgp_eval_3000(const PrimLaneBatch&, double*, int);
 void rys_q1_3010(const PrimLaneBatchQ1&, double*, int);
-void rys_init_3010(const PrimLaneBatch&, Vec*);
-void rys_accum_3010(const PrimLaneBatch&, Vec*);
-void rys_eval_3010(const PrimLaneBatch&, double*, int);
+void hgp_init_3010(const PrimLaneBatch&, Vec*);
+void hgp_accum_3010(const PrimLaneBatch&, Vec*);
+void hgp_eval_3010(const PrimLaneBatch&, double*, int);
 void rys_q1_3011(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_3011(const PrimLaneBatch&, Vec*);
 void hgp_accum_3011(const PrimLaneBatch&, Vec*);
-void rys_eval_3011(const PrimLaneBatch&, double*, int);
+void hgp_eval_3011(const PrimLaneBatch&, double*, int);
 void rys_q1_3020(const PrimLaneBatchQ1&, double*, int);
-void rys_init_3020(const PrimLaneBatch&, Vec*);
-void rys_accum_3020(const PrimLaneBatch&, Vec*);
-void rys_eval_3020(const PrimLaneBatch&, double*, int);
+void hgp_init_3020(const PrimLaneBatch&, Vec*);
+void hgp_accum_3020(const PrimLaneBatch&, Vec*);
+void hgp_eval_3020(const PrimLaneBatch&, double*, int);
 void hgp_q1_3021(const PrimLaneBatchQ1&, double*, int);
 void hgp_init_3021(const PrimLaneBatch&, Vec*);
 void hgp_accum_3021(const PrimLaneBatch&, Vec*);
@@ -294,12 +294,13 @@ static inline void rys_vrr_hrr_1d_axis(int r, Vec w0, Vec c0, Vec cp, Vec b10, V
 
 void rys_q1_3210(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -358,12 +359,13 @@ void rys_q1_3210(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3211(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -500,12 +502,13 @@ void rys_eval_3211(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 
 void rys_q1_3211(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -583,12 +586,13 @@ void rys_q1_3211(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3220(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -709,12 +713,13 @@ void rys_eval_3220(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 
 void rys_q1_3220(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -784,12 +789,13 @@ void rys_q1_3220(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3221(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -1016,12 +1022,13 @@ void rys_q1_3221(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3222(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -1282,12 +1289,13 @@ void rys_q1_3222(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3230(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -1468,12 +1476,13 @@ void rys_eval_3230(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 
 void rys_q1_3230(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -1569,12 +1578,13 @@ void rys_q1_3230(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3231(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -1784,12 +1794,13 @@ void rys_q1_3231(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3232(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[6], W[6];
-    eval_rys<6>(x, in.pref, R, W);
+    eval_rys<6>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2107,12 +2118,13 @@ void rys_q1_3232(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 
 void rys_q1_3310(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[4], W[4];
-    eval_rys<4>(x, in.pref, R, W);
+    eval_rys<4>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2171,12 +2183,13 @@ void rys_q1_3310(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3311(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2331,12 +2344,13 @@ void rys_q1_3311(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3320(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2469,12 +2483,13 @@ void rys_eval_3320(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 
 void rys_q1_3320(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {
     const PrimLaneBatch& in = inq.base;
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2550,12 +2565,13 @@ void rys_q1_3320(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3321(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -2782,12 +2798,13 @@ void rys_q1_3321(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3322(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[6], W[6];
-    eval_rys<6>(x, in.pref, R, W);
+    eval_rys<6>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -3078,12 +3095,13 @@ void rys_q1_3322(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3330(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[5], W[5];
-    eval_rys<5>(x, in.pref, R, W);
+    eval_rys<5>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -3267,12 +3285,13 @@ void rys_q1_3330(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3331(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[6], W[6];
-    eval_rys<6>(x, in.pref, R, W);
+    eval_rys<6>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -3506,12 +3525,13 @@ void rys_q1_3331(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3332(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[6], W[6];
-    eval_rys<6>(x, in.pref, R, W);
+    eval_rys<6>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -3828,12 +3848,13 @@ void rys_q1_3332(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 }
 
 __attribute__((noinline)) static void rys_core_3333(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
-    const Vec inv_pq = in.inv_pq;
+    const Vec root = v_rsqrt(v_add(in.p, in.q));
+    const Vec inv_pq = v_mul(root, root);
     const Vec rp = v_mul(in.q, inv_pq);
     const Vec rho = v_mul(in.p, rp);
     const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));
     Vec R[7], W[7];
-    eval_rys<7>(x, in.pref, R, W);
+    eval_rys<7>(x, v_mul(in.pref, root), R, W);
     const Vec rq = v_mul(in.p, inv_pq);
     const Vec one = v_set1(1.0);
     const Vec h2p = in.h2p;
@@ -4194,30 +4215,30 @@ void rys_q1_3333(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int 
 
 const ClassKernels kKernels[55] = {
     {hgp_q1_0000, hgp_init_0000, hgp_accum_0000, hgp_eval_0000, false},
-    {rys_q1_1000, hgp_init_1000, hgp_accum_1000, rys_eval_1000, true},
-    {rys_q1_1010, hgp_init_1010, hgp_accum_1010, rys_eval_1010, true},
-    {rys_q1_1100, rys_init_1100, rys_accum_1100, rys_eval_1100, true},
-    {rys_q1_1110, rys_init_1110, rys_accum_1110, rys_eval_1110, true},
-    {rys_q1_1111, rys_init_1111, rys_accum_1111, rys_eval_1111, true},
-    {rys_q1_2000, hgp_init_2000, hgp_accum_2000, rys_eval_2000, true},
-    {rys_q1_2010, rys_init_2010, rys_accum_2010, rys_eval_2010, true},
-    {rys_q1_2011, rys_init_2011, rys_accum_2011, rys_eval_2011, true},
-    {rys_q1_2020, rys_init_2020, rys_accum_2020, rys_eval_2020, true},
+    {rys_q1_1000, hgp_init_1000, hgp_accum_1000, hgp_eval_1000, true},
+    {rys_q1_1010, hgp_init_1010, hgp_accum_1010, hgp_eval_1010, true},
+    {rys_q1_1100, hgp_init_1100, hgp_accum_1100, hgp_eval_1100, true},
+    {rys_q1_1110, hgp_init_1110, hgp_accum_1110, hgp_eval_1110, true},
+    {rys_q1_1111, hgp_init_1111, hgp_accum_1111, hgp_eval_1111, true},
+    {rys_q1_2000, hgp_init_2000, hgp_accum_2000, hgp_eval_2000, true},
+    {rys_q1_2010, hgp_init_2010, hgp_accum_2010, hgp_eval_2010, true},
+    {rys_q1_2011, hgp_init_2011, hgp_accum_2011, hgp_eval_2011, true},
+    {rys_q1_2020, hgp_init_2020, hgp_accum_2020, hgp_eval_2020, true},
     {hgp_q1_2100, hgp_init_2100, hgp_accum_2100, hgp_eval_2100, false},
-    {hgp_q1_2110, hgp_init_2110, hgp_accum_2110, rys_eval_2110, false},
-    {rys_q1_2111, rys_init_2111, rys_accum_2111, rys_eval_2111, true},
-    {hgp_q1_2120, rys_init_2120, rys_accum_2120, rys_eval_2120, false},
+    {hgp_q1_2110, hgp_init_2110, hgp_accum_2110, hgp_eval_2110, false},
+    {rys_q1_2111, hgp_init_2111, hgp_accum_2111, hgp_eval_2111, true},
+    {hgp_q1_2120, hgp_init_2120, hgp_accum_2120, hgp_eval_2120, false},
     {rys_q1_2121, rys_init_2121, rys_accum_2121, rys_eval_2121, true},
     {hgp_q1_2200, hgp_init_2200, hgp_accum_2200, hgp_eval_2200, false},
-    {rys_q1_2210, rys_init_2210, rys_accum_2210, rys_eval_2210, true},
+    {rys_q1_2210, hgp_init_2210, hgp_accum_2210, hgp_eval_2210, true},
     {rys_q1_2211, hgp_init_2211, hgp_accum_2211, rys_eval_2211, true},
     {rys_q1_2220, rys_init_2220, rys_accum_2220, rys_eval_2220, true},
     {rys_q1_2221, rys_init_2221, rys_accum_2221, rys_eval_2221, true},
     {rys_q1_2222, rys_init_2222, rys_accum_2222, rys_eval_2222, false},
-    {rys_q1_3000, rys_init_3000, rys_accum_3000, rys_eval_3000, true},
-    {rys_q1_3010, rys_init_3010, rys_accum_3010, rys_eval_3010, true},
-    {rys_q1_3011, hgp_init_3011, hgp_accum_3011, rys_eval_3011, true},
-    {rys_q1_3020, rys_init_3020, rys_accum_3020, rys_eval_3020, true},
+    {rys_q1_3000, hgp_init_3000, hgp_accum_3000, hgp_eval_3000, true},
+    {rys_q1_3010, hgp_init_3010, hgp_accum_3010, hgp_eval_3010, true},
+    {rys_q1_3011, hgp_init_3011, hgp_accum_3011, hgp_eval_3011, true},
+    {rys_q1_3020, hgp_init_3020, hgp_accum_3020, hgp_eval_3020, true},
     {hgp_q1_3021, hgp_init_3021, hgp_accum_3021, rys_eval_3021, false},
     {rys_q1_3022, rys_init_3022, rys_accum_3022, rys_eval_3022, true},
     {rys_q1_3030, hgp_init_3030, hgp_accum_3030, rys_eval_3030, true},

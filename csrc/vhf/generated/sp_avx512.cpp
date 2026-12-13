@@ -8,14 +8,12 @@ namespace jk_avx512 {
 // Case 0: E_MAX=1 (X=s), KET=0 (ss) -> acc_s[1] (s|s), acc_p[3] (p|s)
 static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
-    const Vec rpa = v_mul(p.q, inv_sum);
-    const Vec rho = v_mul(p.p, rpa);
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<1> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[2];
-    eval_boys<1>(v_mul(rho, d2), F);
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
+    const Vec rpa = v_mul(p.q, inv_sum);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec nrpa = v_neg(rpa);
@@ -32,16 +30,14 @@ static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
 // Case 1: E_MAX=1 (X=s), KET=1 (ps) -> acc_s[3] (0|p), acc_p[9] (p|p)
 static void sp_vrr_e1_ps_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[3];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);
     const Vec haa = v_mul(v_set1(0.5), inv_sum);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    Vec F[3];
-    eval_boys<2>(v_mul(rho, d2), F);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec f2 = v_mul(F[2], inv_sqrt);
@@ -82,16 +78,14 @@ static void sp_vrr_e1_ps_accum(const PrimLaneBatch& p, Vec pref_p,
 // Case 3: E_MAX=2 (X=p), KET=0 (ss) -> acc_s[3] (p|s), acc_p[9] (pd|s)
 static void sp_vrr_e2_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[3];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec hp = p.h2p;
     const Vec hp_rpa = v_mul(hp, rpa);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    Vec F[3];
-    eval_boys<2>(v_mul(rho, d2), F);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec f2 = v_mul(F[2], inv_sqrt);
@@ -132,9 +126,11 @@ static void sp_vrr_gen_accum(const PrimLaneBatch& p, Vec pref_p,
     constexpr int NE_ALL = (E_MAX == 1) ? 4 : 10;
 
     const Vec half = v_set1(0.5);
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<M_MAX> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[M_MAX + 1];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);
     const Vec haa = v_mul(half, inv_sum);
@@ -143,11 +139,6 @@ static void sp_vrr_gen_accum(const PrimLaneBatch& p, Vec pref_p,
     const Vec hp_rpa = v_mul(hp, rpa);
     const Vec hq = p.h2q;
     const Vec hq_rqa = v_mul(hq, rqa);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-
-    Vec F[M_MAX + 1];
-    eval_boys<M_MAX>(v_mul(rho, d2), F);
     for (int m = 0; m <= M_MAX; ++m) F[m] = v_mul(F[m], inv_sqrt);
 
     const Vec nrpa = v_neg(rpa);

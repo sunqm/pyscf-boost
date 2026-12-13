@@ -55,7 +55,6 @@ set(FLAGS_AVX2
 
 set(FLAGS_AVX512
   -O3 -mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma -mbmi -mbmi2
-  -mprefer-vector-width=256
   -fno-math-errno -fno-trapping-math -ffp-contract=fast
   -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
 )
@@ -63,8 +62,8 @@ set(FLAGS_AVX512
 target_link_libraries(md_avx2 PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(md_avx512 PRIVATE OpenMP::OpenMP_CXX)
 
-target_compile_options(md_avx2 PRIVATE ${FLAGS_AVX2} -mtune=skylake)
-target_compile_options(md_avx512 PRIVATE ${FLAGS_AVX512} -mtune=skylake-avx512)
+target_compile_options(md_avx2 PRIVATE ${FLAGS_AVX2})
+target_compile_options(md_avx512 PRIVATE ${FLAGS_AVX512})
 
 set_source_files_properties(${VHF_BASELINE_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_BASELINE}")
 set_source_files_properties(${VHF_SHARED_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX2}")

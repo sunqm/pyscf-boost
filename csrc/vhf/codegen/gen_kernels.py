@@ -28,7 +28,7 @@ CLASSES = [
 
 # Explicit 55-class (q1, acc, ev) dispatch table from pyscf-direct-jk-guide.md §4.1
 TABLE_AVX2 = [
-    'RHH','RRR','RHH','HHH','HHH','RHH','RHH','RHH','RHH','RHH',
+    'RHH','RHH','RHH','HHH','HHH','RHH','RHH','RHH','RHH','RHH',
     'HHH','HHH','RHH','RHH','RRH','HHH','HHH','RRH','RHH','RRR',
     'RRR','RHH','HHH','RHH','RHH','RHH','RRH','RHH','HHH','HHH',
     'RHH','RHH','RRH','RRR','RRH','RRR','HHH','HHH','RRH','RRR',
@@ -37,9 +37,9 @@ TABLE_AVX2 = [
 ]
 
 TABLE_AVX512 = [
-    'HHH','RHR','RHR','RRR','RRR','RRR','RHR','RRR','RRR','RRR',
-    'HHH','HHR','RRR','HRR','RRR','HHH','RRR','RHR','RRR','RRR',
-    'RRR','RRR','RRR','RHR','RRR','HHR','RRR','RHR','HHH','RHH',
+    'HHH','RHH','RHH','RHH','RHH','RHH','RHH','RHH','RHH','RHH',
+    'HHH','HHH','RHH','HHH','RRR','HHH','RHH','RHR','RRR','RRR',
+    'RRR','RHH','RHH','RHH','RHH','HHR','RRR','RHR','HHH','RHH',
     'RHR','RHH','RRR','RRR','RRR','RRR','HHH','RHH','RRR','RRR',
     'RRR','RRR','RRR','RRR','RRR','HHH','RHH','RRR','RRR','RRR',
     'RRR','RRR','RRR','RRR','RRR',
@@ -47,11 +47,11 @@ TABLE_AVX512 = [
 
 assert len(CLASSES) == 55 and len(TABLE_AVX2) == 55 and len(TABLE_AVX512) == 55
 assert sum(s[0] == 'H' for s in TABLE_AVX2) == 12
-assert sum(s[1] == 'H' for s in TABLE_AVX2) == 30
-assert sum(s[2] == 'H' for s in TABLE_AVX2) == 36
+assert sum(s[1] == 'H' for s in TABLE_AVX2) == 31
+assert sum(s[2] == 'H' for s in TABLE_AVX2) == 37
 assert sum(s[0] == 'H' for s in TABLE_AVX512) == 9
-assert sum(s[1] == 'H' for s in TABLE_AVX512) == 19
-assert sum(s[2] == 'H' for s in TABLE_AVX512) == 10
+assert sum(s[1] == 'H' for s in TABLE_AVX512) == 31
+assert sum(s[2] == 'H' for s in TABLE_AVX512) == 27
 
 
 def cart_comps(l):
@@ -363,15 +363,16 @@ def gen_hgp_tu(out_path, width):
 
     def emit_setup(Ltot, used_cs):
         sl = []
-        sl.append("    const Vec inv_pq = in.inv_pq;")
+        sl.append("    const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));")
+        sl.append(f"    Vec F[{Ltot + 1}];")
+        sl.append(f"    const BoysScale<{Ltot}> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));")
+        sl.append("    scale.eval(F);")
+        sl.append("    const Vec inv_pq = scale.inv;")
+        sl.append("    const Vec pref = v_mul(in.pref, scale.root);")
+        sl.append(f"    for (int m = 0; m <= {Ltot}; ++m) F[m] = v_mul(pref, F[m]);")
         sl.append("    const Vec rp = v_mul(in.q, inv_pq);")
         if "rq" in used_cs or any(c.startswith("wq") for c in used_cs):
             sl.append("    const Vec rq = v_mul(in.p, inv_pq);")
-        sl.append("    const Vec rho = v_mul(in.p, rp);")
-        sl.append("    const Vec T = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));")
-        sl.append(f"    Vec F[{Ltot + 1}];")
-        sl.append(f"    eval_boys<{Ltot}>(T, F);")
-        sl.append(f"    for (int m = 0; m <= {Ltot}; ++m) F[m] = v_mul(in.pref, F[m]);")
         need_wp = any(f"wp{ax}" in used_cs for ax in range(3))
         if need_wp:
             sl.append("    const Vec nrp = v_neg(rp);")
@@ -758,12 +759,13 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                     w(f"static inline void rys_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc) {{")
                 else:
                     w(f"__attribute__((noinline)) static void rys_core_{tag}(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {{")
-                w("    const Vec inv_pq = in.inv_pq;")
+                w("    const Vec root = v_rsqrt(v_add(in.p, in.q));")
+                w("    const Vec inv_pq = v_mul(root, root);")
                 w("    const Vec rp = v_mul(in.q, inv_pq);")
                 w("    const Vec rho = v_mul(in.p, rp);")
                 w("    const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));")
                 w(f"    Vec R[{Nr}], W[{Nr}];")
-                w(f"    eval_rys<{Nr}>(x, in.pref, R, W);")
+                w(f"    eval_rys<{Nr}>(x, v_mul(in.pref, root), R, W);")
                 if LAB == 0 and LCD == 0:
                     w("    if constexpr (Accum) acc[0] = v_add(acc[0], W[0]);")
                     w("    else acc[0] = W[0];")
@@ -959,12 +961,13 @@ def gen_rys_tus(out_path_0, out_path_1, width):
 
                 w(f"void rys_q1_{tag}(const PrimLaneBatchQ1& inq, double* __restrict__ lane_out, int lane_stride) {{")
                 w("    const PrimLaneBatch& in = inq.base;")
-                w("    const Vec inv_pq = in.inv_pq;")
+                w("    const Vec root = v_rsqrt(v_add(in.p, in.q));")
+                w("    const Vec inv_pq = v_mul(root, root);")
                 w("    const Vec rp = v_mul(in.q, inv_pq);")
                 w("    const Vec rho = v_mul(in.p, rp);")
                 w("    const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));")
                 w(f"    Vec R[{Nr}], W[{Nr}];")
-                w(f"    eval_rys<{Nr}>(x, in.pref, R, W);")
+                w(f"    eval_rys<{Nr}>(x, v_mul(in.pref, root), R, W);")
                 if LAB == 0 and LCD == 0:
                     w(f"    alignas(64) double tmp[{width}];")
                     w("    v_storeu(tmp, W[0]);")
@@ -1121,14 +1124,12 @@ namespace {ns} {{
 // Case 0: E_MAX=1 (X=s), KET=0 (ss) -> acc_s[1] (s|s), acc_p[3] (p|s)
 static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {{
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
-    const Vec rpa = v_mul(p.q, inv_sum);
-    const Vec rho = v_mul(p.p, rpa);
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<1> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[2];
-    eval_boys<1>(v_mul(rho, d2), F);
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
+    const Vec rpa = v_mul(p.q, inv_sum);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec nrpa = v_neg(rpa);
@@ -1145,16 +1146,14 @@ static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
 // Case 1: E_MAX=1 (X=s), KET=1 (ps) -> acc_s[3] (0|p), acc_p[9] (p|p)
 static void sp_vrr_e1_ps_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {{
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[3];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);
     const Vec haa = v_mul(v_set1(0.5), inv_sum);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    Vec F[3];
-    eval_boys<2>(v_mul(rho, d2), F);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec f2 = v_mul(F[2], inv_sqrt);
@@ -1195,16 +1194,14 @@ static void sp_vrr_e1_ps_accum(const PrimLaneBatch& p, Vec pref_p,
 // Case 3: E_MAX=2 (X=p), KET=0 (ss) -> acc_s[3] (p|s), acc_p[9] (pd|s)
 static void sp_vrr_e2_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {{
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[3];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec hp = p.h2p;
     const Vec hp_rpa = v_mul(hp, rpa);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    Vec F[3];
-    eval_boys<2>(v_mul(rho, d2), F);
     const Vec f0 = v_mul(F[0], inv_sqrt);
     const Vec f1 = v_mul(F[1], inv_sqrt);
     const Vec f2 = v_mul(F[2], inv_sqrt);
@@ -1245,9 +1242,11 @@ static void sp_vrr_gen_accum(const PrimLaneBatch& p, Vec pref_p,
     constexpr int NE_ALL = (E_MAX == 1) ? 4 : 10;
 
     const Vec half = v_set1(0.5);
-    const Vec sum = v_add(p.p, p.q);
-    const Vec inv_sqrt = v_rsqrt(sum);
-    const Vec inv_sum = v_mul(inv_sqrt, inv_sqrt);
+    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
+    const BoysScale<M_MAX> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
+    Vec F[M_MAX + 1];
+    scale.eval(F);
+    const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);
     const Vec haa = v_mul(half, inv_sum);
@@ -1256,11 +1255,6 @@ static void sp_vrr_gen_accum(const PrimLaneBatch& p, Vec pref_p,
     const Vec hp_rpa = v_mul(hp, rpa);
     const Vec hq = p.h2q;
     const Vec hq_rqa = v_mul(hq, rqa);
-    const Vec rho = v_mul(p.p, rpa);
-    const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-
-    Vec F[M_MAX + 1];
-    eval_boys<M_MAX>(v_mul(rho, d2), F);
     for (int m = 0; m <= M_MAX; ++m) F[m] = v_mul(F[m], inv_sqrt);
 
     const Vec nrpa = v_neg(rpa);
@@ -1451,10 +1445,15 @@ def gen_pair_hrr_vec_hdr(out_path):
             used_as_input.add(ss)
         assert not (used_as_input & set(out_map.keys())), f"HRR {tag} output reused as input"
 
-        def ref(slot):
-            return f"in_e[{slot}]" if slot < in_sz else f"t{slot}"
+        # Allow direct access to the columns of the ket result for d and f shells.
+        strided = la >= 2
+        step = " * stride" if strided else ""
+        param = ", int stride = 1" if strided else ""
 
-        w(f"static inline void pair_hrr_vec_{tag}(const Vec* __restrict__ in_e, const Vec AB[3], Vec* __restrict__ out_ab) {{")
+        def ref(slot):
+            return f"in_e[{slot}{step}]" if slot < in_sz else f"t{slot}"
+
+        w(f"static inline void pair_hrr_vec_{tag}(const Vec* __restrict__ in_e, const Vec AB[3], Vec* __restrict__ out_ab{param}) {{")
         w("    const Vec ab0 = AB[0], ab1 = AB[1], ab2 = AB[2];")
         w("    (void)ab0; (void)ab1; (void)ab2;")
         for dst, ps, ss, ax in steps:

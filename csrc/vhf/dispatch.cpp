@@ -48,7 +48,7 @@ JK_EXPORT void jk_inspect_vhfopt(void* opt_ptr, int* out_nshells, int* out_ngrou
     if (out_has_gen_ctr) *out_has_gen_ctr = opt->has_gen_ctr ? 1 : 0;
     if (out_has_high_l) *out_has_high_l = opt->has_high_l ? 1 : 0;
     if (out_m_contrib) *out_m_contrib = opt->M_contrib;
-    if (out_max_bound) *out_max_bound = (opt->n_groups > 0) ? opt->group_suf_max_b[0] : 0.0;
+    if (out_max_bound) *out_max_bound = opt->q_global_max;
 }
 
 JK_EXPORT int jk_build_k(void* opt_ptr, const double* dm, double* vk,

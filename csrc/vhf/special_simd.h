@@ -1,4 +1,4 @@
-// SIMD Boys (m = 0..12, <= 1 ULP) and Rys (N_r = 1..13, <= 2 ULP) evaluation,
+// SIMD Boys (m = 0..12, < 4 ULP) and Rys (N_r = 1..13, <= 2 ULP) evaluation,
 // plus in-register 4x4 / 8x8 SIMD lane transpose helpers.
 // Defines symbols strictly inside namespace jk_avx2 (JK_SIMD_WIDTH == 4)
 // or namespace jk_avx512 (JK_SIMD_WIDTH == 8) to prevent cross-ISA ODR/COMDAT leaks.
@@ -57,10 +57,6 @@ static inline Mask v_cmp_lt(Vec a, Vec b) { return _mm256_cmp_pd(a, b, _CMP_LT_O
 static inline Vec v_blend(Vec a, Vec b, Mask m) { return _mm256_blendv_pd(a, b, m); }
 static inline bool v_any(Mask m) { return _mm256_movemask_pd(m) != 0; }
 static inline bool v_all(Mask m) { return _mm256_movemask_pd(m) == 0xF; }
-static inline Vec v_round_nearest(Vec a) {
-    return _mm256_round_pd(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-}
-
 static inline void v_transpose4x4(__m256d& r0, __m256d& r1, __m256d& r2, __m256d& r3) {
     v_transpose4x4_256(r0, r1, r2, r3);
 }
@@ -101,16 +97,6 @@ static inline double v_hsum(Vec v) {
     __m128d s = _mm_add_pd(lo, hi);
     __m128d sh = _mm_unpackhi_pd(s, s);
     return _mm_cvtsd_f64(_mm_add_sd(s, sh));
-}
-
-static inline Vec v_pow2_neg_k(Vec k_f, Vec ta) {
-    __m128i ki = _mm256_cvtpd_epi32(k_f);
-    ki = _mm_max_epi32(ki, _mm_setzero_si128());
-    ki = _mm_min_epi32(ki, _mm_set1_epi32(1022));
-    __m256i e64 = _mm256_cvtepi32_epi64(_mm_sub_epi32(_mm_set1_epi32(1023), ki));
-    __m256d pow2 = _mm256_castsi256_pd(_mm256_slli_epi64(e64, 52));
-    Mask ok = v_cmp_lt(ta, v_set1(700.0));
-    return _mm256_and_pd(pow2, ok);
 }
 
 #else // JK_SIMD_WIDTH == 8
@@ -154,10 +140,6 @@ static inline Mask v_cmp_lt(Vec a, Vec b) { return _mm512_cmp_pd_mask(a, b, _CMP
 static inline Vec v_blend(Vec a, Vec b, Mask m) { return _mm512_mask_blend_pd(m, a, b); }
 static inline bool v_any(Mask m) { return m != 0; }
 static inline bool v_all(Mask m) { return m == __mmask8(0xFF); }
-static inline Vec v_round_nearest(Vec a) {
-    return _mm512_roundscale_pd(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-}
-
 static inline void v_transpose8x8(__m512d& r0, __m512d& r1, __m512d& r2, __m512d& r3,
                                   __m512d& r4, __m512d& r5, __m512d& r6, __m512d& r7) {
     __m512d t0 = _mm512_unpacklo_pd(r0, r1);
@@ -251,16 +233,6 @@ static inline double v_hsum(Vec v) {
     return _mm512_reduce_add_pd(v);
 }
 
-static inline Vec v_pow2_neg_k(Vec k_f, Vec ta) {
-    __m256i ki = _mm512_cvtpd_epi32(k_f);
-    ki = _mm256_max_epi32(ki, _mm256_setzero_si256());
-    ki = _mm256_min_epi32(ki, _mm256_set1_epi32(1022));
-    __m512i e64 = _mm512_cvtepi32_epi64(_mm256_sub_epi32(_mm256_set1_epi32(1023), ki));
-    __m512d pow2 = _mm512_castsi512_pd(_mm512_slli_epi64(e64, 52));
-    Mask ok = v_cmp_lt(ta, v_set1(700.0));
-    return _mm512_maskz_mov_pd(ok, pow2);
-}
-
 static inline __m512d pack2x4_pd(const double* p_lo, const double* p_hi) {
     return _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(p_lo)),
                               _mm256_loadu_pd(p_hi), 1);
@@ -273,134 +245,172 @@ static inline __m512d bcast2x4_pd(double s_lo, double s_hi) {
 
 #endif // JK_SIMD_WIDTH
 
-static inline void dd_mul(Vec a_hi, Vec a_lo, Vec b_hi, Vec b_lo, Vec& c_hi, Vec& c_lo) {
-    Vec p_hi = v_mul(a_hi, b_hi);
-    Vec p_lo = v_fmsub(a_hi, b_hi, p_hi);
-    Vec e = v_fmadd(a_hi, b_lo, v_mul(a_lo, b_hi));
-    Vec t = v_add(p_lo, e);
-    c_hi = v_add(p_hi, t);
-    c_lo = v_add(v_sub(p_hi, c_hi), t);
-}
-
-static inline Vec v_exp_neg(Vec ta) {
-    const Vec inv_ln2 = v_set1(1.44269504088896340736);
-    const Vec ln2_hi = v_set1(0.69314718036912381649);
-    const Vec ln2_lo = v_set1(1.90821492927058770002e-10);
-    Vec k_f = v_round_nearest(v_mul(ta, inv_ln2));
-    Vec r = v_fnmadd(k_f, ln2_lo, v_fnmadd(k_f, ln2_hi, ta));
-    Vec mr = v_neg(r);
-    Vec p = v_set1(1.0 / 5040.0);
-    p = v_fmadd(p, mr, v_set1(1.0 / 720.0));
-    p = v_fmadd(p, mr, v_set1(1.0 / 120.0));
-    p = v_fmadd(p, mr, v_set1(1.0 / 24.0));
-    p = v_fmadd(p, mr, v_set1(1.0 / 6.0));
-    p = v_fmadd(p, mr, v_set1(0.5));
-    p = v_fmadd(p, mr, v_set1(1.0));
-    p = v_fmadd(p, mr, v_set1(1.0));
-    return v_mul(p, v_pow2_neg_k(k_f, ta));
+// Keep the product and its residual separate until the final rounding.
+// At most twelve successive multiplications contribute to the residual.
+static inline void mul_with_error(Vec a_hi, Vec a_lo, Vec b_hi, Vec b_lo, Vec& hi, Vec& lo) {
+    hi = v_mul(a_hi, b_hi);
+    lo = v_fmadd(a_hi, b_lo, v_fmadd(a_lo, b_hi, v_fmsub(a_hi, b_hi, hi)));
 }
 
 template <int MAX_M, bool ShortRow = false>
-static inline void eval_boys_grid(Vec tg, Vec* __restrict__ dst) {
-    const Vec scaled = v_mul(tg, v_set1(16.0));
-    alignas(32) int32_t grid[kSimdW];
+static inline void eval_boys_grid_at(Vec tg, Vec scaled, Vec* __restrict__ dst) {
 #if JK_SIMD_WIDTH == 8
+    alignas(32) int32_t grid[kSimdW];
     const __m256i indices = _mm512_cvtpd_epi32(scaled);
     _mm256_store_si256(reinterpret_cast<__m256i*>(grid), indices);
     const Vec center = _mm512_cvtepi32_pd(indices);
 #else
+    alignas(16) uint32_t grid[kSimdW];
     const __m128i indices = _mm256_cvtpd_epi32(scaled);
     _mm_store_si128(reinterpret_cast<__m128i*>(grid), indices);
     const Vec center = _mm256_cvtepi32_pd(indices);
 #endif
-    const Vec delta = v_fmsub(center, v_set1(0.0625), tg);
+    const Vec delta = v_fmsub(center, v_set1(jk_tables::kBoysGridStep), tg);
 
-    // Adjacent Taylor polynomials share seven Boys values at the grid point.
+    // Adjacent Taylor polynomials share six Boys values at the grid point.
     // Load each row in contiguous blocks, then reuse its values across orders.
-    constexpr int count = ShortRow ? 8 : ((MAX_M + 8 + kSimdW - 1) / kSimdW) * kSimdW;
+    constexpr int count = ShortRow ? 8 : ((MAX_M + 7 + kSimdW - 1) / kSimdW) * kSimdW;
     static_assert(MAX_M <= 12);
-    Vec f[ShortRow ? MAX_M + 8 : count];
-    for (int i = 0; i < count; i += kSimdW) {
+    Vec f[ShortRow ? MAX_M + 7 : count];
+    constexpr bool half_tail = kSimdW == 8 && !ShortRow && (MAX_M+7)%8 > 0 && (MAX_M+7)%8 <= 4;
+    constexpr int full = half_tail ? count - 8 : count;
+    for (int i = 0; i < full; i += kSimdW) {
         for (int lane = 0; lane < kSimdW; ++lane)
-            f[i + lane] = i < jk_tables::kBoysGridStride
-                ? v_loadu(jk_tables::kBoysGrid[grid[lane]] + i)
-                : v_loadu(jk_tables::kBoysGridHigh[grid[lane]] + i - jk_tables::kBoysGridStride);
+            f[i + lane] = i < 8 ? v_loadu(jk_tables::kBoysGrid[grid[lane]] + i)
+                : i < 16 ? v_loadu(jk_tables::kBoysGridMid[grid[lane]] + (i-8))
+                         : v_loadu(jk_tables::kBoysGridHigh[grid[lane]] + (i-16));
 #if JK_SIMD_WIDTH == 8
         v_transpose8x8(f[i], f[i + 1], f[i + 2], f[i + 3], f[i + 4], f[i + 5], f[i + 6], f[i + 7]);
 #else
         v_transpose4x4(f[i], f[i + 1], f[i + 2], f[i + 3]);
 #endif
     }
-    if constexpr (ShortRow) {
-        // Read one cache line per grid point in the lowest-order MD rows.
-        static_assert(MAX_M == 1 || (MAX_M == 2 && kSimdW == 8));
-        if constexpr (MAX_M == 1) {
-            // F8 enters only the delta^7/7! term. Its ratio to F7 at
-            // zero keeps the relative correction to F1 below 2e-17.
-            f[8] = f[7] * (15./17.);
-        }
 #if JK_SIMD_WIDTH == 8
-        else {
-            // x(F8-F7) = 7.5 F7 - 6.5 F6. The factor multiplying F8 is
-            // at most (1/32)^6/6!, so a 14-bit reciprocal suffices.
-            Vec x = center * .0625;
-            Vec r = _mm512_rcp14_pd(v_max(x, v_set1(.0625)));
+    if constexpr (half_tail) {
+        // Interleave two pairs of rows at a time for the last four columns.
+        auto row = [&](int l) {
+            if constexpr (MAX_M <= 5) return jk_tables::kBoysGridMid[grid[l]];
+            else return jk_tables::kBoysGridHigh[grid[l]];
+        };
+        Vec a = pack2x4_pd(row(0), row(2)), b = pack2x4_pd(row(1), row(3));
+        Vec c = pack2x4_pd(row(4), row(6)), d = pack2x4_pd(row(5), row(7));
+        Vec x = _mm512_unpacklo_pd(a,b), y = _mm512_unpackhi_pd(a,b);
+        Vec z = _mm512_unpacklo_pd(c,d), w = _mm512_unpackhi_pd(c,d);
+        f[full]   = _mm512_shuffle_f64x2(x,z,0x88);
+        f[full+1] = _mm512_shuffle_f64x2(y,w,0x88);
+        f[full+2] = _mm512_shuffle_f64x2(x,z,0xdd);
+        f[full+3] = _mm512_shuffle_f64x2(y,w,0xdd);
+    }
+#endif
+    if constexpr (ShortRow) {
+        static_assert(MAX_M == 1 || ((MAX_M == 2 || MAX_M == 3) && kSimdW == 8));
+#if JK_SIMD_WIDTH == 8
+        if constexpr (MAX_M >= 2) {
+            // F8 enters at degree five or six. x(F8-F7) = 7.5 F7 - 6.5 F6.
+            Vec x = center * jk_tables::kBoysGridStep;
+            Vec r = _mm512_rcp14_pd(v_max(x, v_set1(jk_tables::kBoysGridStep)));
             Vec f8 = f[7] + (7.5*f[7] - 6.5*f[6])*r;
-            f[8] = v_blend(f8, v_set1(1./17.), v_cmp_lt(x, v_set1(.0625)));
-            // Use the ratio of successive differences at zero for F9.
-            f[9] = f[8] + (f[8]-f[7]) * (15./19.);
+            f[8] = v_blend(f8, v_set1(1./17.), v_cmp_lt(x, v_set1(jk_tables::kBoysGridStep)));
+            if constexpr (MAX_M == 3) f[9] = f[8] + (f[8]-f[7]) * (15./19.);
         }
 #endif
     }
+#if JK_SIMD_WIDTH == 8
+    // More independent FMAs fit the AVX-512 register file. AVX2
+    // favors a single Horner chain per order.
+    const Vec delta2 = v_mul(delta, delta);
     for (int m = 0; m <= MAX_M; ++m) {
-        Vec p = f[m + 7];
-        for (int j = 7; j >= 2; --j)
+        Vec even = f[m + 6], odd = f[m + 5];
+        for (int j = 6; j >= 2; j -= 2) {
+            even = v_fmadd(even, v_mul(delta2, v_set1(1. / (j*(j-1)))), f[m + j - 2]);
+            if (j < 6) odd = v_fmadd(odd, v_mul(delta2, v_set1(1. / (j*(j+1)))), f[m + j - 1]);
+        }
+        dst[m] = v_fmadd(odd, delta, even);
+    }
+#else
+    for (int m = 0; m <= MAX_M; ++m) {
+        Vec p = f[m + 6];
+        for (int j = 6; j >= 2; --j)
             p = v_fmadd(p, v_mul(delta, v_set1(1.0 / j)), f[m + j - 1]);
         dst[m] = v_fmadd(p, delta, f[m]);
     }
+#endif
 }
+
+template <int MAX_M, bool ShortRow = false>
+static inline void eval_boys_grid(Vec tg, Vec* __restrict__ dst) {
+    eval_boys_grid_at<MAX_M, ShortRow>(tg, v_mul(tg, v_set1(1./jk_tables::kBoysGridStep)), dst);
+}
+
+// Both recurrences use F_m(num/den) / den^(m+1/2). Beyond the
+// cutoff this is independent of den to double precision. Clamp den
+// so that even mixed batches need only a single grid interpolation.
+template <int MAX_M>
+struct BoysScale {
+    static constexpr int end = jk_tables::kBoysTailCutoff[MAX_M];
+    static_assert(end*32 < jk_tables::kBoysGridPts);
+    Vec num, inv, root, scaled;
+    Mask far;
+
+    BoysScale(Vec x, Vec den) : num(x) {
+#if JK_SIMD_WIDTH == 8
+        // Form the approximate grid index before the denominator clamp.
+        // The reciprocal estimate can increase the Taylor radius by up to
+        // 69/16384. Both the polynomial and the prefactor use refined values.
+        Vec step = v_mul(_mm512_rcp14_pd(den), v_set1(1./jk_tables::kBoysGridStep));
+        scaled = v_min(v_mul(step, num), v_set1(end/jk_tables::kBoysGridStep));
+#endif
+        Vec tail = v_mul(num, v_set1(1./end));
+        far = v_cmp_ge(tail, den);
+        den = v_max(den, tail);
+        inv = v_rcp(den);
+#if JK_SIMD_WIDTH == 8
+        root = v_rsqrt(den);
+#else
+        root = v_sqrt(inv);
+        scaled = v_mul(v_mul(inv, num), v_set1(1./jk_tables::kBoysGridStep));
+#endif
+    }
+
+    void eval(Vec* __restrict__ dst) const {
+        if (v_all(far)) {
+            for (int m = 0; m <= MAX_M; ++m)
+                dst[m] = v_set1(m < 8 ? jk_tables::kBoysGrid[32*end][m]
+                                      : jk_tables::kBoysGridMid[32*end][m-8]);
+        } else {
+            constexpr bool short_row = MAX_M == 1 || ((MAX_M == 2 || MAX_M == 3) && kSimdW == 8);
+            eval_boys_grid_at<MAX_M, short_row>(v_mul(inv, num), scaled, dst);
+        }
+    }
+};
 
 template <int MAX_M>
 static inline void eval_boys_asym(Vec ta, Vec* __restrict__ dst) {
     Vec one = v_set1(1.0);
-    Vec u_hi = v_div(one, ta);
-    Vec u_lo = v_mul(u_hi, v_fnmadd(ta, u_hi, one));
-    Vec s_hi = v_sqrt(u_hi);
-    Vec s_res = v_add(v_fnmadd(s_hi, s_hi, u_hi), u_lo);
-    Vec s_lo = v_mul(s_res, v_mul(v_set1(0.5), v_mul(ta, s_hi)));
-
-    Vec a_hi[MAX_M + 1], a_lo[MAX_M + 1];
+    // On AVX-512 the two estimates can run independently. The FMA
+    // residuals below correct both before forming higher powers.
+    // Use (8/t)^m / sqrt(t), leaving all the tabulated multipliers
+    // below one. This avoids premature underflow of the raw powers.
+    Vec eighth = v_mul(ta, v_set1(.125));
+    Vec u_hi = v_rcp(eighth);
+    Vec u_lo = v_mul(u_hi, v_fnmadd(eighth, u_hi, one));
+#if JK_SIMD_WIDTH == 8
+    Vec s_hi = v_rsqrt(ta);
+#else
+    Vec s_hi = v_sqrt(v_mul(u_hi, v_set1(.125)));
+#endif
+    // Evaluate the residual 1 - t*s*s without forming a subnormal s*s.
+    Vec ts = v_mul(ta, s_hi);
+    Vec residual = v_fmadd(v_fnmadd(ta, s_hi, ts), s_hi, v_fnmadd(ts, s_hi, one));
+    Vec s_lo = v_mul(residual, v_mul(v_set1(.5), s_hi));
     Vec pw_hi = s_hi, pw_lo = s_lo;
     for (int m = 0; m <= MAX_M; ++m) {
-        dd_mul(pw_hi, pw_lo,
-               v_set1(jk_tables::kBoysAsymHi[m]),
-               v_set1(jk_tables::kBoysAsymLo[m]),
-               a_hi[m], a_lo[m]);
+        dst[m] = v_mul(v_add(pw_hi, pw_lo), v_set1(jk_tables::kBoysAsym[m]));
         if (m < MAX_M) {
             Vec nh, nl;
-            dd_mul(pw_hi, pw_lo, u_hi, u_lo, nh, nl);
+            mul_with_error(pw_hi, pw_lo, u_hi, u_lo, nh, nl);
             pw_hi = nh;
             pw_lo = nl;
-        }
-    }
-
-    if (MAX_M >= 3 && v_any(v_cmp_lt(ta, v_set1(jk_tables::kBoysTailCutoff[MAX_M])))) {
-        Vec emx = v_exp_neg(ta);
-        Vec inv_2t = v_mul(v_set1(0.5), u_hi);
-        Vec q = v_fnmadd(inv_2t, v_set1(945.0), v_set1(105.0));
-        q = v_fnmadd(inv_2t, q, v_set1(15.0));
-        q = v_fnmadd(inv_2t, q, v_set1(3.0));
-        q = v_fnmadd(inv_2t, q, v_set1(1.0));
-        q = v_fnmadd(inv_2t, q, v_set1(1.0));
-        Vec delta = v_mul(v_mul(emx, inv_2t), q);
-        dst[0] = v_add(v_sub(a_hi[0], delta), a_lo[0]);
-        for (int m = 1; m <= MAX_M; ++m) {
-            delta = v_mul(v_fmadd(v_set1(double(2 * m - 1)), delta, emx), inv_2t);
-            dst[m] = v_add(v_sub(a_hi[m], delta), a_lo[m]);
-        }
-    } else {
-        for (int m = 0; m <= MAX_M; ++m) {
-            dst[m] = v_add(a_hi[m], a_lo[m]);
         }
     }
 }
@@ -408,8 +418,11 @@ static inline void eval_boys_asym(Vec ta, Vec* __restrict__ dst) {
 template <int MAX_M>
 static inline void eval_boys(Vec t, Vec* __restrict__ out) {
     static_assert(MAX_M >= 0 && MAX_M <= 12, "Boys supports m = 0..12");
-    const Vec v45 = v_set1(45.0);
-    const Mask m_asym = v_cmp_ge(t, v45);
+    // At the cutoff the exponential tail is negligible at every required order.
+    constexpr int end = jk_tables::kBoysTailCutoff[MAX_M];
+    static_assert(end*32 < jk_tables::kBoysGridPts);
+    const Vec cutoff = v_set1(end);
+    const Mask m_asym = v_cmp_ge(t, cutoff);
     if (__builtin_expect(!v_any(m_asym), 1)) {
         eval_boys_grid<MAX_M>(t, out);
         return;
@@ -419,8 +432,8 @@ static inline void eval_boys(Vec t, Vec* __restrict__ out) {
         return;
     }
     Vec grid_out[MAX_M + 1], asym_out[MAX_M + 1];
-    eval_boys_grid<MAX_M>(v_min(t, v45), grid_out);
-    eval_boys_asym<MAX_M>(v_max(t, v45), asym_out);
+    eval_boys_grid<MAX_M>(v_min(t, cutoff), grid_out);
+    eval_boys_asym<MAX_M>(v_max(t, cutoff), asym_out);
     for (int m = 0; m <= MAX_M; ++m) {
         out[m] = v_blend(grid_out[m], asym_out[m], m_asym);
     }

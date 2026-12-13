@@ -232,4 +232,20 @@ static inline __attribute__((always_inline)) void iter_Rt_6_simd(Vec *out, Vec *
         out[83] = rx * Rt[55] + 5 * Rt[52];
 }
 
+template<int L>
+static inline __attribute__((always_inline)) void recurrence(Vec *rt, Vec *boys, Vec *pq)
+{
+        rt[0] = boys[0];
+        if constexpr (L > 0) {
+                Vec prev[hermite_count(L-1)];
+                recurrence<L-1>(prev, boys+1, pq);
+                if constexpr (L == 1) iter_Rt_1_simd(rt, prev, pq[0], pq[1], pq[2]);
+                if constexpr (L == 2) iter_Rt_2_simd(rt, prev, pq[0], pq[1], pq[2]);
+                if constexpr (L == 3) iter_Rt_3_simd(rt, prev, pq[0], pq[1], pq[2]);
+                if constexpr (L == 4) iter_Rt_4_simd(rt, prev, pq[0], pq[1], pq[2]);
+                if constexpr (L == 5) iter_Rt_5_simd(rt, prev, pq[0], pq[1], pq[2]);
+                if constexpr (L == 6) iter_Rt_6_simd(rt, prev, pq[0], pq[1], pq[2]);
+        }
+}
+
 } // namespace MD_SIMD

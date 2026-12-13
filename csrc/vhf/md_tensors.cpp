@@ -120,21 +120,16 @@ void get_R_tensor_simd(Vec *Rt, int l, Vec a, Vec fac, Vec *rpq, Vec *buf)
         // The fixed kernels handle orders 0 through 4.
         Vec boys[4*jk::kMaxL+1];
         eval_boys_simd(boys, l, a, fac, rpq);
-        if (l % 2 == 0) std::swap(buf, Rt);
-        buf[0] = boys[l];
+        if (l == 5) return recurrence<5>(Rt, boys, rpq);
 
-        for (int n = 1; n <= l; n++) {
-                Rt[0] = boys[l-n];
-                switch (n) {
-                case 1: iter_Rt_1_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                case 2: iter_Rt_2_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                case 3: iter_Rt_3_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                case 4: iter_Rt_4_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                case 5: iter_Rt_5_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                case 6: iter_Rt_6_simd(Rt, buf, rpq[0], rpq[1], rpq[2]); break;
-                default: iter_Rt_n_simd(Rt, buf, rpq[0], rpq[1], rpq[2], n);
-                }
+        // Start with the same unrolled steps as the fixed kernels.
+        // Each additional order swaps buffers, ending in the caller's Rt.
+        if (l % 2) std::swap(buf, Rt);
+        recurrence<6>(Rt, boys+l-6, rpq);
+        for (int n = 7; n <= l; ++n) {
                 std::swap(buf, Rt);
+                Rt[0] = boys[l-n];
+                iter_Rt_n_simd(Rt, buf, rpq[0], rpq[1], rpq[2], n);
         }
 }
 

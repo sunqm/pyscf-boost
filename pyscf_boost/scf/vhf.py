@@ -2,7 +2,7 @@ import ctypes
 import numpy as np
 from scipy.sparse import csr_matrix
 from pyscf import lib
-from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, PTR_COORD, cart2sph
+from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, NPRIM_OF, PTR_COEFF, PTR_COORD, PTR_EXP, cart2sph
 
 from pyscf_boost.misc import active_isa, active_isa_code, has_supported_isa, load_library
 
@@ -69,7 +69,7 @@ def _mol_fingerprint(mol):
 
 
 class DirectJKOpt:
-    """C++-backed reusable precomputation for direct full-Coulomb K evaluation."""
+    """Reusable geometry data for direct full-Coulomb J and K evaluation."""
 
     def __init__(self, mol, direct_scf_tol=1e-13, *,
                  l2_bytes_override=0,
@@ -82,6 +82,7 @@ class DirectJKOpt:
 
         self.direct_scf_tol = float(direct_scf_tol)
         self._fingerprint = _mol_fingerprint(mol)
+        self._j_geometry = None
         if enable_sp_fusion is None:
             enable_sp_fusion = DEFAULT_ENABLE_SP_FUSION
         if enable_spatial_sort is None:
@@ -167,12 +168,12 @@ _SCREENING_MODES = {
 _lib.md_build_j.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_double, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p,
 ]
 _lib.md_build_j_avx512.argtypes = _lib.md_build_j.argtypes
 
 
-def _get_j(mol, dms, tol):
-    build_j = _lib.md_build_j_avx512 if active_isa_code() == 2 else _lib.md_build_j
+def _prepare_j(mol):
     bas = mol._bas.copy()
     bas[:, 7] = mol._atm[bas[:, ATOM_OF], PTR_COORD]
     # Subtract a common origin before forming Gaussian product centers.
@@ -203,24 +204,53 @@ def _get_j(mol, dms, tol):
             values.append(np.broadcast_to(c[i, j], ix.shape).ravel())
         c2s = csr_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
                          shape=(cart_loc[-1], mol.nao))
+    # Segmented contractions can be consecutive views of the same
+    # primitive block. Restore their original contraction dimension
+    # without changing AO order or copying contraction coefficients.
+    join = ((bas[1:, ATOM_OF] == bas[:-1, ATOM_OF]) &
+            (bas[1:, ANG_OF] == bas[:-1, ANG_OF]) &
+            (bas[1:, PTR_EXP] == bas[:-1, PTR_EXP]) &
+            (bas[1:, NPRIM_OF] == bas[:-1, NPRIM_OF]) &
+            (bas[1:, PTR_COEFF] == bas[:-1, PTR_COEFF] +
+             bas[:-1, NPRIM_OF] * bas[:-1, NCTR_OF]))
+    if join.any():
+        start = np.flatnonzero(np.r_[True, ~join])
+        count = np.add.reduceat(bas[:, NCTR_OF], start)
+        bas = bas[start]
+        bas[:, NCTR_OF] = count
+        cart_loc = cart_loc[np.r_[start, len(cart_loc)-1]]
+    return bas, env, cart_loc, c2s_norm, c2s
+
+
+def _get_j(mol, dms, tol, opt):
+    build_j = _lib.md_build_j_avx512 if active_isa_code() == 2 else _lib.md_build_j
+    geometry = opt._j_geometry if opt is not None else None
+    if geometry is None:
+        geometry = _prepare_j(mol)
+        if opt is not None:
+            opt._j_geometry = geometry
+    bas, env, cart_loc, c2s_norm, c2s = geometry
     vj = np.empty_like(dms)
-    for n, dm in enumerate(dms):
-        # Only the transpose-symmetric part contributes to J.
-        dm = (dm + dm.T) * .5
-        if c2s is not None:
-            dm = c2s @ dm @ c2s.T
+    for dm, result in zip(dms, vj):
+        # Use the result buffer for the symmetric density until J is ready.
+        np.add(dm, dm.T, out=result)
+        result *= .5
+        dm = result if c2s is None else c2s @ result @ c2s.T
         j = np.zeros_like(dm)
         rc = build_j(
             j.ctypes.data, dm.ctypes.data,
             cart_loc.ctypes.data, c2s_norm.ctypes.data, tol,
-            bas.ctypes.data, mol.nbas, env.ctypes.data, lib.num_threads())
+            bas.ctypes.data, len(bas), env.ctypes.data, lib.num_threads(),
+            opt._ptr if opt is not None else None)
+        del dm  # Release the Cartesian density before transforming the potential.
         if rc == -2:
             raise OverflowError('MD J pair offsets exceed the SIMD index range')
         if rc:
             raise MemoryError('MD J workspace allocation failed')
         if c2s is not None:
             j = c2s.T @ j @ c2s
-        vj[n] = 2 * (j + j.T)
+        np.add(j, j.T, out=result)
+        result *= 2.
     return vj
 
 
@@ -229,18 +259,20 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
            regime_override=0, return_stats=False):
     '''Compute direct full-Coulomb J and/or K matrices.
 
-    J uses the McMurchie-Davidson engine. Screening modes and statistics
-    apply to K. The output buffer holds K when requested, otherwise J.
+    J uses the McMurchie-Davidson engine with a screening budget of
+    10 * direct_scf_tol. Screening modes and statistics apply to K.
+    The output buffer holds K when requested, otherwise J.
 
     screening : {'certified', 'statistical'}
-        'certified' (default for direct get_jk/get_k): calibrated root-N
-        statistical scaling (0.55*sqrt(M_cert)) using Frobenius shell-block DM
-        norms, with an automatic sign-coherence safeguard (rho_pos > 0.65) that
-        smoothly falls back toward M_cert on sign-coherent / all-positive
-        density matrices rather than using an unconditional worst-case bound.
-        'statistical' (used by monkey-patched SCF.get_k with 10 * direct_scf_tol):
-        pure root-N statistical scaling (0.45*sqrt(M_cert)) with Frobenius DM
-        norms.
+        Direct get_jk and get_k calls default to 'certified'. For mixed-sign
+        densities this mode uses max(1, 0.10*sqrt(M_cert)). The empirical
+        target for the maximum absolute K error is 10 * direct_scf_tol.
+        As sign coherence rises from 0.65 to 0.95, the effective count
+        increases smoothly to M_cert.
+
+        Patched SCF.get_k calls use 'statistical' with 10 * direct_scf_tol
+        and max(1, 0.45*sqrt(M_cert)) regardless of sign coherence. Both
+        modes use Frobenius norms of shell blocks of the density matrix.
     '''
     if screening not in _SCREENING_MODES:
         raise ValueError(f"Unsupported screening={screening!r}; expected 'certified' or 'statistical'")
@@ -297,14 +329,22 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
         return work.reshape(dm_shape)
 
     stats = JKStats()
-    vj = restore_shape(_get_j(mol, dm_work, tol)) if with_j else None
+    # A standalone J call need not build exchange screening data.
+    if with_k:
+        opt = _resolve_opt(mol, vhfopt, tol)
+    else:
+        opt = getattr(vhfopt, '_direct_k_opt', vhfopt)
+        if not isinstance(opt, DirectJKOpt) or not opt.matches(mol):
+            opt = None
+    # A one-off combined call cannot reuse the optimizer's J cache.
+    j_opt = opt if vhfopt is not None or n_dm > 1 else None
+    vj = restore_shape(_get_j(mol, dm_work, tol, j_opt)) if with_j else None
     if not with_k:
         if out is not None:
             out[...] = vj
             vj = out
         return (vj, None, stats) if return_stats else (vj, None)
 
-    opt = _resolve_opt(mol, vhfopt, tol)
     vk_work = np.empty_like(dm_work)
     nthreads = int(lib.num_threads())
 

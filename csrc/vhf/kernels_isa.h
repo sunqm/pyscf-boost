@@ -8,12 +8,11 @@
 namespace jk_avx2 {
 struct PrimLaneBatch {
     __m256d p, q;
-    __m256d inv_pq;
     __m256d h2p, h2q;
     __m256d pa_x, pa_y, pa_z;
     __m256d qc_x, qc_y, qc_z;
     __m256d pq_x, pq_y, pq_z;
-    __m256d pref;
+    __m256d pref;  // Unscaled product before 1/sqrt(p+q)
 };
 struct PrimLaneBatchQ1 {
     PrimLaneBatch base;
@@ -41,12 +40,11 @@ extern const SpAccumFn kSpAccumKernels[6];
 namespace jk_avx512 {
 struct PrimLaneBatch {
     __m512d p, q;
-    __m512d inv_pq;
     __m512d h2p, h2q;
     __m512d pa_x, pa_y, pa_z;
     __m512d qc_x, qc_y, qc_z;
     __m512d pq_x, pq_y, pq_z;
-    __m512d pref;
+    __m512d pref;  // Unscaled product before 1/sqrt(p+q)
 };
 struct PrimLaneBatchQ1 {
     PrimLaneBatch base;

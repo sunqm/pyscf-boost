@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <memory>
+
+namespace md { struct Geometry; }
 
 namespace jk {
 
@@ -51,8 +54,6 @@ static_assert(sizeof(PrimVec64) == 64, "PrimVec64 must be 1 cache line");
 
 struct MemberWeight {
     uint16_t im;
-    int32_t si;
-    int32_t sj;
     double w;
 };
 
@@ -67,9 +68,7 @@ struct ShellInfo {
 
 // Shared-exponent sp sibling metadata (Stage F §9.1)
 struct SpSibling {
-    int32_t g_partner; // -1 if none
     int32_t g1;        // min(g_s, g_p)
-    int32_t g2;        // max(g_s, g_p)
     uint8_t role;      // 0: none, 1: SKIP_BRA (g1), 2: HEAD (g2)
     uint8_t sp_type;   // 0: partner X has l_X=0 (ss+ps), 1: partner X has l_X=1 (sp+pp)
     int32_t sh_s;
@@ -78,8 +77,6 @@ struct SpSibling {
     uint32_t sp_prim_off;
     uint32_t sp_suf_off;
     uint32_t sp_nprim;
-    double bound_s;
-    double bound_p;
 };
 
 struct QPartner {
@@ -113,7 +110,6 @@ struct DirectJKOpt {
     std::vector<int32_t> ao_perm;       // ao_perm[i_int] = i_pyscf
     std::vector<int32_t> shell_ao_off;  // shell_ao_off[s] = int_ao_off
     std::vector<int32_t> shell_nao;     // shell_nao[s]
-    std::vector<int32_t> tri_row;       // tri_row[s] = s*(s+1)/2
 
     std::vector<GroupHot> groups_hot;
     int32_t cls_off[kNumPairClasses + 1] = {};
@@ -136,9 +132,6 @@ struct DirectJKOpt {
     // Cold screening arrays
     std::vector<double> flat_bound;
     std::vector<double> flat_suf_bounds;
-    std::vector<double> group_suf_b_nm;
-    std::vector<double> group_suf_max_b;
-    std::vector<uint32_t> group_suf_max_nm;
 
     // Static bidirectional CSR QPartner index for certified LinK (Scheme 4) & shell-level Q adjacency
     std::vector<uint32_t> qp_off;       // [nshells + 1]
@@ -164,13 +157,15 @@ struct DirectJKOpt {
 
     // Stage F §9.1 shared-exponent sp fusion arrays
     std::vector<SpSibling> sp_sib;
-    std::vector<int32_t> sp_outer_guard; // max_{g1 < ig} (g2 + 1)
     std::vector<double> sp_p, sp_h2p, sp_px, sp_py, sp_pz;
     std::vector<double> sp_gs, sp_gp;
     std::vector<double> sp_bs, sp_bp;
     std::vector<double> sp_sufs, sp_sufp;
     std::vector<double> sp_coord_sp; // [n_sp_pairs * 3] (or indexed by group)
     std::vector<double> sp_coord_x;
+
+    // Filled lazily by the first J build. Exchange-only callers skip it.
+    std::shared_ptr<const md::Geometry> j_geometry;
 };
 
 struct alignas(64) PaddedLock {
@@ -266,12 +261,12 @@ extern const AbcdToSphFn kAbcdToSphTable[55];
 extern const ContractKSphFn kContractKSphTable[55];
 
 // Entry / exit shared helpers in driver_common.cpp
-void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi,
-                         std::vector<double>& D_int, std::vector<double>& d_frob,
-                         double& W_max, double& rho_pos);
+void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi, int nthreads,
+                         double* D_int, std::vector<double>& d_frob,
+                         double& max_norm, double& rho_pos);
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_frob,
-                                int hermi, double tol, int screening_mode, double rho_pos,
+void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_sym,
+                                double max_d, double tol, int screening_mode, double rho_pos,
                                 int nthreads, double& group_quota_out, double& prim_quota_out);
 
 void finalize_k_regime1(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,

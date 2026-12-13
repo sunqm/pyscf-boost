@@ -511,8 +511,7 @@ static void eval_pair_self_eri_diag(int la, int lb,
 // Evaluate unattenuated T=0 diagonal self-ERI I_0(ab|ab) for Schwarz bounds
 static void eval_self_eri_diag_t0(int la, int lb, double p, const double* P,
                                   const double* A, const double* B, bool cart,
-                                  double* diag_out) {
-    PairDiagScratch sc;
+                                  PairDiagScratch& sc, double* diag_out) {
     const double pref = k2Pi52 / (p * p * std::sqrt(2.0 * p));
     eval_pair_self_eri_diag(la, lb, p, P, p, P, pref, A, B, cart, sc, diag_out);
     const int n_ab = (cart ? ncart(la) : nsph(la)) * (cart ? ncart(lb) : nsph(lb));
@@ -737,7 +736,6 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     opt->shells.resize(opt->nshells);
     opt->shell_ao_off.resize(opt->nshells);
     opt->shell_nao.resize(opt->nshells);
-    opt->tri_row.resize(opt->nshells);
     opt->ao_perm.resize(opt->nao);
 
     int int_ao = 0;
@@ -751,37 +749,26 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         for (int d = 0; d < 3; ++d) opt->shells[s].coord[d] = int_shells[s].coord[d];
         opt->shell_ao_off[s] = int_ao;
         opt->shell_nao[s] = int_shells[s].nao;
-        opt->tri_row[s] = s * (s + 1) / 2;
         for (int a = 0; a < int_shells[s].nao; ++a) {
             opt->ao_perm[int_ao + a] = int_shells[s].orig_ao_off + a;
         }
         int_ao += int_shells[s].nao;
     }
 
-    // 4. Homogeneous-l radial groups over unordered pairs (si >= sj)
-    struct GroupKey {
-        int la, lb;
-        int atom_a, atom_b;
-        int fam_a, fam_b;
-        bool operator<(const GroupKey& o) const {
-            return std::tie(la, lb, atom_a, atom_b, fam_a, fam_b) <
-                   std::tie(o.la, o.lb, o.atom_a, o.atom_b, o.fam_a, o.fam_b);
+    // 4. Morton order keeps each radial family contiguous. Collect ranges
+    // once and visit their products in (la, lb, atom a, atom b, family a, family b) order.
+    struct Family { int begin, end; };
+    std::map<int, std::vector<Family>> blocks[kMaxL + 1];
+    size_t nfamilies = 0;
+    for (int i = 0; i < opt->nshells;) {
+        const auto& sh = int_shells[i];
+        int end = i + 1;
+        while (end < opt->nshells && int_shells[end].family_id == sh.family_id) ++end;
+        if (!sh.exps.empty()) {
+            blocks[sh.l][sh.atom_id].push_back({i, end});
+            ++nfamilies;
         }
-    };
-    std::map<GroupKey, std::vector<std::pair<int, int>>> raw_groups;
-    for (int si = 0; si < opt->nshells; ++si) {
-        if (int_shells[si].exps.empty()) continue;
-        for (int sj = 0; sj <= si; ++sj) {
-            if (int_shells[sj].exps.empty()) continue;
-            int s0 = si, s1 = sj;
-            if (int_shells[s0].l < int_shells[s1].l) std::swap(s0, s1);
-            GroupKey gk{
-                int_shells[s0].l, int_shells[s1].l,
-                int_shells[s0].atom_id, int_shells[s1].atom_id,
-                int_shells[s0].family_id, int_shells[s1].family_id
-            };
-            raw_groups[gk].push_back({s0, s1});
-        }
+        i = end;
     }
 
     struct BuiltPrim {
@@ -798,24 +785,48 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     };
 
     std::vector<BuiltGroup> built_groups;
-    built_groups.reserve(raw_groups.size());
+    built_groups.reserve(nfamilies * (nfamilies + 1) / 2);
+    auto append_groups = [&](int la, int lb, Family a, Family b, int max_nm) {
+        // Preserve the original lower-triangle enumeration within a group.
+        const bool swap = a.begin < b.begin;
+        if (swap && la == lb) return;
+        if (swap) std::swap(a, b);
+        int nm = 0;
+        for (int i = a.begin; i < a.end; ++i) {
+            for (int j = b.begin; j < b.end && j <= i; ++j) {
+                if (nm == 0) {
+                    auto& bg = built_groups.emplace_back();
+                    bg.la = la;
+                    bg.lb = lb;
+                }
+                built_groups.back().members.emplace_back(swap ? j : i, swap ? i : j);
+                if (++nm == max_nm) nm = 0;
+            }
+        }
+    };
+    for (int la = 0; la <= kMaxL; ++la) {
+        for (int lb = 0; lb <= la; ++lb) {
+            const int max_nm = cart ? 1 :
+                (la >= 4 ? std::clamp(800 / (nsph(la) * nsph(lb)), 4, 8)
+                         : std::clamp(800 / (ncart(la) * ncart(lb)), 8, 32));
+            for (const auto& aa : blocks[la])
+                for (const auto& bb : blocks[lb])
+                    for (Family a : aa.second)
+                        for (Family b : bb.second)
+                            append_groups(la, lb, a, b, max_nm);
+        }
+    }
 
-    std::vector<double> diag_buf(kMaxNcart * kMaxNcart);
-    for (auto& kv : raw_groups) {
-        const auto& gk = kv.first;
-        const auto& pairs = kv.second;
-        int max_nm = cart
-                     ? 1
-                     : (std::max(gk.la, gk.lb) >= 4
-                        ? std::min(8, std::max(4, 800 / (nsph(gk.la) * nsph(gk.lb))))
-                        : std::min(32, std::max(8, 800 / (ncart(gk.la) * ncart(gk.lb)))));
-
-        for (size_t off = 0; off < pairs.size(); off += max_nm) {
-            size_t end = std::min(pairs.size(), off + max_nm);
-            BuiltGroup bg;
-            bg.la = gk.la;
-            bg.lb = gk.lb;
-            bg.members.assign(pairs.begin() + off, pairs.begin() + end);
+    // Screen independent primitive groups and refine their contracted bounds.
+    #pragma omp parallel if(built_groups.size() >= 64)
+    {
+        PairDiagScratch psc;
+        std::vector<double> d_j(kMaxNcart * kMaxNcart);
+        std::vector<double> acc_i;
+        std::vector<double> acc_abs;
+        #pragma omp for schedule(dynamic, 4)
+        for (int g = 0; g < (int)built_groups.size(); ++g) {
+            auto& bg = built_groups[g];
             const auto& sh_a0 = int_shells[bg.members[0].first];
             const auto& sh_b0 = int_shells[bg.members[0].second];
             for (int d = 0; d < 3; ++d) {
@@ -830,7 +841,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
             const int npa = (int)sh_a0.exps.size();
             const int npb = (int)sh_b0.exps.size();
             // Fold symmetric on-atom same-family primitive pairs (ia, ib) + (ib, ia) into ia >= ib!
-            const bool sym_ab_prims = (gk.fam_a == gk.fam_b && npa == npb && rab2 == 0.0);
+            const bool sym_ab_prims = (sh_a0.family_id == sh_b0.family_id && npa == npb && rab2 == 0.0);
             const bool all_diag_mem = (nm == 1 && bg.members[0].first == bg.members[0].second);
 
             for (int ia = 0; ia < npa; ++ia) {
@@ -848,7 +859,9 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                     const double kab = sym_ab_prims ? 1.0 : std::exp(-ai * aj * rab2 * inv_p);
 
                     std::vector<MemberWeight> mws;
-                    mws.reserve(nm);
+                    // Segmented weights are folded into g_over_p below.
+                    if (nm > 1) mws.reserve(nm);
+                    double single = 0.;
                     double max_abs_w = 0.0;
                     for (int m = 0; m < nm; ++m) {
                         int si = bg.members[m].first;
@@ -858,23 +871,24 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                                       int_shells[si].coeffs[ib] * int_shells[sj].coeffs[ia])
                                    : (int_shells[si].coeffs[ia] * int_shells[sj].coeffs[ib]);
                         if (w != 0.0) {
-                            mws.push_back({uint16_t(m), si, sj, w});
+                            if (nm == 1) single = w;
+                            else mws.push_back({uint16_t(m), w});
                             max_abs_w = std::max(max_abs_w, std::abs(w));
                         }
                     }
-                    if (mws.empty()) continue;
+                    if (max_abs_w == 0.) continue;
                     // Exact IEEE-754 underflow pruning (§2.4 item 1)
                     if (kab == 0.0 && max_abs_w < 1e100) continue;
 
                     // Target-basis T=0 self-ERI Schwarz bound (§2.4 item 2)
-                    eval_self_eri_diag_t0(bg.la, bg.lb, p, P, bg.coord_a, bg.coord_b, cart, diag_buf.data());
+                    eval_self_eri_diag_t0(bg.la, bg.lb, p, P, bg.coord_a, bg.coord_b, cart, psc, d_j.data());
                     const int na_t = cart ? ncart(bg.la) : nsph(bg.la);
                     const int nb_t = cart ? ncart(bg.lb) : nsph(bg.lb);
                     long double max_sqrt_i0 = 0.0L;
                     for (int mu = 0; mu < na_t; ++mu) {
                         int nu_lim = all_diag_mem ? (mu + 1) : nb_t;
                         for (int nu = 0; nu < nu_lim; ++nu) {
-                            long double s = std::sqrt((long double)diag_buf[mu * nb_t + nu]);
+                            long double s = std::sqrt((long double)d_j[mu * nb_t + nu]);
                             if (s > max_sqrt_i0) max_sqrt_i0 = s;
                         }
                     }
@@ -889,7 +903,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                     bp.py = P[1];
                     bp.pz = P[2];
                     bp.g_over_p = kSqrt2Pi52 * kab * inv_p;
-                    if (nm == 1) bp.g_over_p *= mws[0].w;
+                    if (nm == 1) bp.g_over_p *= single;
                     bp.bound = b_val;
                     bp.mws = std::move(mws);
                     bg.prims.push_back(std::move(bp));
@@ -906,30 +920,15 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                 bg.suf[k - 1] = std::nextafter((bg.suf[k] + bg.prims[k - 1].bound) * (1.0 + 1e-11), INFINITY);
             }
             bg.shell_bound = bg.suf[0];
-            if (nm > 1) opt->has_gen_ctr = true;
-            built_groups.push_back(std::move(bg));
-        }
-    }
 
-    // 4b. Certified exact contracted Cauchy-Schwarz q_bound per group (Scheme 4)
-    //     Uses Minkowski triangle inequality on prefix K_act <= 48 + certified tail bg.suf[K_act].
-    #pragma omp parallel if(built_groups.size() >= 64)
-    {
-        PairDiagScratch psc;
-        std::vector<double> d_j(kMaxNcart * kMaxNcart);
-        std::vector<double> acc_i;
-        std::vector<double> acc_abs;
-        #pragma omp for schedule(dynamic, 4)
-        for (int g = 0; g < (int)built_groups.size(); ++g) {
-            auto& bg = built_groups[g];
-            const int npr = (int)bg.prims.size();
+            // 4b. Certified exact contracted Cauchy-Schwarz q_bound per group (Scheme 4)
+            //     Uses Minkowski triangle inequality on prefix K_act <= 48 + certified tail bg.suf[K_act].
             if (npr <= 1 || bg.suf[0] <= 1e-11) continue;
             int K_act = 1;
             const int K_cap = std::min(npr, 48);
             const double tail_cut = 1e-3 * bg.suf[0];
             while (K_act < K_cap && bg.suf[K_act] > tail_cut) ++K_act;
 
-            const int nm = (int)bg.members.size();
             const int na_t = cart ? ncart(bg.la) : nsph(bg.la);
             const int nb_t = cart ? ncart(bg.lb) : nsph(bg.lb);
             const int n_ab = na_t * nb_t;
@@ -992,47 +991,46 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         }
     }
 
-    // 5. Partition groups by canonical pair class (0..9 for l<=3, 10 for l>=4),
-    //    and within each class sort by shell_bound (or §9.2 L2-aware spatial-bucket order)
-    auto pair_cls_of = [](int la, int lb) -> int {
-        if (la >= 4 || lb >= 4) return 10;
-        return la * (la + 1) / 2 + lb;
+    // 5. Sort compact keys instead of moving groups. Equal-class groups use
+    // descending bounds, with half-octaves and shell tiles for large matrices.
+    struct GroupKey {
+        const BuiltGroup* group;
+        int cls, band, si, sj;
+        double bound;
     };
-    bool use_spatial = enable_spatial_sort && (size_t(opt->nao) * size_t(opt->nao) * 8 > l2_bytes);
-    if (use_spatial) {
-        auto half_octave = [](double b) -> int {
-            if (b <= 0.0) return -100000;
+    const bool spatial = enable_spatial_sort && size_t(opt->nao) * opt->nao * 8 > l2_bytes;
+    std::vector<GroupKey> order;
+    order.reserve(built_groups.size());
+    for (const auto& bg : built_groups) {
+        if (bg.prims.empty()) continue;
+        if (bg.members.size() > 1) opt->has_gen_ctr = true;
+        const int cls = bg.la >= 4 ? 10 : bg.la * (bg.la + 1) / 2 + bg.lb;
+        GroupKey key{&bg, cls, 0, 0, 0, bg.shell_bound};
+        if (spatial) {
             int e = 0;
-            double m = std::frexp(b, &e);
-            return 2 * e + (m >= 0.70710678118654752 ? 1 : 0);
-        };
-        std::sort(built_groups.begin(), built_groups.end(), [&](const BuiltGroup& a, const BuiltGroup& b) {
-            int ca = pair_cls_of(a.la, a.lb), cb = pair_cls_of(b.la, b.lb);
-            if (ca != cb) return ca < cb;
-            int ba = half_octave(a.shell_bound), bb = half_octave(b.shell_bound);
-            if (ba != bb) return ba > bb;
-            int sia = a.members[0].first >> 3, sib = b.members[0].first >> 3;
-            if (sia != sib) return sia < sib;
-            int sja = a.members[0].second >> 3, sjb = b.members[0].second >> 3;
-            if (sja != sjb) return sja < sjb;
-            return a.shell_bound > b.shell_bound;
-        });
-    } else {
-        std::sort(built_groups.begin(), built_groups.end(), [&](const BuiltGroup& a, const BuiltGroup& b) {
-            int ca = pair_cls_of(a.la, a.lb), cb = pair_cls_of(b.la, b.lb);
-            if (ca != cb) return ca < cb;
-            return a.shell_bound > b.shell_bound;
-        });
+            const double m = std::frexp(bg.shell_bound, &e);
+            key.band = bg.shell_bound > 0. ? 2 * e + (m >= 0.70710678118654752) : -100000;
+            key.si = bg.members[0].first >> 3;
+            key.sj = bg.members[0].second >> 3;
+        }
+        order.push_back(key);
     }
+    std::sort(order.begin(), order.end(), [](const GroupKey& a, const GroupKey& b) {
+        if (a.cls != b.cls) return a.cls < b.cls;
+        if (a.band != b.band) return a.band > b.band;
+        if (a.si != b.si) return a.si < b.si;
+        if (a.sj != b.sj) return a.sj < b.sj;
+        return a.bound > b.bound;
+    });
 
-    const int n_groups = (int)built_groups.size();
+    const int n_groups = (int)order.size();
     opt->n_groups = n_groups;
     opt->groups_hot.resize(n_groups);
     opt->group_cls.resize(n_groups);
     opt->cls_suf_max_b.resize(n_groups, 0.0);
     for (int c = 0; c <= kNumPairClasses; ++c) opt->cls_off[c] = 0;
     for (int g = 0; g < n_groups; ++g) {
-        int c = pair_cls_of(built_groups[g].la, built_groups[g].lb);
+        int c = order[g].cls;
         opt->group_cls[g] = uint8_t(c);
         opt->cls_off[c + 1]++;
     }
@@ -1041,7 +1039,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         int beg = opt->cls_off[c], end = opt->cls_off[c + 1];
         double mx = 0.0;
         for (int g = end - 1; g >= beg; --g) {
-            mx = std::max(mx, built_groups[g].shell_bound);
+            mx = std::max(mx, order[g].bound);
             opt->cls_suf_max_b[g] = mx;
         }
     }
@@ -1077,7 +1075,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     }
 
     for (int g = 0; g < n_groups; ++g) {
-        const auto& bg = built_groups[g];
+        const auto& bg = *order[g].group;
         GroupHot gh{};
         gh.shell_bound = bg.shell_bound;
         gh.prim_off = uint32_t(opt->flat_p.size());
@@ -1118,18 +1116,17 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         for (double sv : bg.suf) opt->flat_suf_bounds.push_back(sv);
 
         opt->group_mem_off[g] = uint32_t(opt->group_mem_si.size());
-        std::vector<int32_t> uniq_sh;
-        uniq_sh.reserve(bg.members.size() * 2);
+        auto& ids = opt->group_sh_ids;
+        opt->group_sh_off[g] = uint32_t(ids.size());
         for (const auto& mp : bg.members) {
             opt->group_mem_si.push_back(mp.first);
             opt->group_mem_sj.push_back(mp.second);
-            uniq_sh.push_back(mp.first);
-            uniq_sh.push_back(mp.second);
+            ids.push_back(mp.first);
+            ids.push_back(mp.second);
         }
-        std::sort(uniq_sh.begin(), uniq_sh.end());
-        uniq_sh.erase(std::unique(uniq_sh.begin(), uniq_sh.end()), uniq_sh.end());
-        opt->group_sh_off[g] = uint32_t(opt->group_sh_ids.size());
-        for (int32_t sid : uniq_sh) opt->group_sh_ids.push_back(sid);
+        auto first = ids.begin() + opt->group_sh_off[g];
+        std::sort(first, ids.end());
+        ids.erase(std::unique(first, ids.end()), ids.end());
     }
     opt->group_mem_off[n_groups] = uint32_t(opt->group_mem_si.size());
     opt->group_sh_off[n_groups] = uint32_t(opt->group_sh_ids.size());
@@ -1148,18 +1145,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         opt->flat_suf_bounds.push_back(0.0);
     }
 
-    // 6. Group backward suffix arrays & thread-invariant M_contrib
-    opt->group_suf_b_nm.assign(n_groups + 1, 0.0);
-    opt->group_suf_max_b.assign(n_groups + 1, 0.0);
-    opt->group_suf_max_nm.assign(n_groups + 1, 0);
-    for (int g = n_groups - 1; g >= 0; --g) {
-        opt->group_suf_b_nm[g] = std::nextafter(
-            (opt->group_suf_b_nm[g + 1] + double(opt->groups_hot[g].nm) * opt->groups_hot[g].shell_bound) * (1.0 + 1e-11),
-            INFINITY);
-        opt->group_suf_max_b[g] = std::max(opt->groups_hot[g].shell_bound, opt->group_suf_max_b[g + 1]);
-        opt->group_suf_max_nm[g] = std::max<uint32_t>(opt->groups_hot[g].nm, opt->group_suf_max_nm[g + 1]);
-    }
-
+    // 6. Thread-invariant M_contrib
     double max_suf0 = 0.0;
     for (int g = 0; g < n_groups; ++g) {
         max_suf0 = std::max(max_suf0, opt->flat_suf_bounds[opt->groups_hot[g].suf_off]);
@@ -1207,6 +1193,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                 opt->qp_list[cur[u]++] = {g, cls, qg};
             }
         }
+        #pragma omp parallel for schedule(static) if(opt->nshells >= 64)
         for (int s = 0; s < opt->nshells; ++s) {
             auto beg = opt->qp_list.begin() + opt->qp_off[s];
             auto end = opt->qp_list.begin() + opt->qp_off[s + 1];
@@ -1240,6 +1227,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                 if (v != u) opt->shq_edges[cur[v]++] = {u, 0, qg};
             }
         }
+        #pragma omp parallel for schedule(static) if(opt->nshells >= 64)
         for (int s = 0; s < opt->nshells; ++s) {
             auto beg = opt->shq_edges.begin() + opt->shq_off[s];
             auto end = opt->shq_edges.begin() + opt->shq_off[s + 1];
@@ -1258,11 +1246,6 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
 
     // 7. Stage F §9.1 shared-exponent sp sibling pairing (when enabled and !cart)
     opt->sp_sib.resize(n_groups);
-    for (int g = 0; g < n_groups; ++g) {
-        opt->sp_sib[g] = {-1, -1, -1, 0, 0, -1, -1, -1, 0, 0, 0, 0.0, 0.0};
-    }
-    opt->sp_outer_guard.assign(n_groups + 1, 0);
-
     if (opt->sp_fusion_enabled && n_groups > 1) {
         // Find same-center (sh_s, sh_p) sharing identical effective exponents
         struct ExpKey {
@@ -1294,31 +1277,30 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
             size_t n = std::min(sv.size(), pv.size());
             for (size_t k = 0; k < n; ++k) s_to_p[sv[k]] = pv[k];
         }
-        // Index nm==1 s/p groups by unordered shell pair (min(si,sj), max(si,sj))
-        std::map<std::pair<int, int>, int> pair_to_g;
-        for (int g = 0; g < n_groups; ++g) {
-            const auto& gh = opt->groups_hot[g];
-            int la = (gh.flags >> 12) & 0xF, lb = (gh.flags >> 8) & 0xF;
-            if (gh.nm == 1 && la <= 1 && lb <= 1 && gh.si != gh.sj) {
-                int u = std::min(gh.si, gh.sj), v = std::max(gh.si, gh.sj);
-                pair_to_g[{u, v}] = g;
+        // Index only the two sibling rows from the existing shell-to-group list.
+        std::vector<int> s_row(opt->nshells), p_row(opt->nshells);
+        auto group_row = [&](int sh, std::vector<int>& row) {
+            std::fill(row.begin(), row.end(), -1);
+            for (uint32_t k = opt->qp_off[sh]; k < opt->qp_off[sh + 1]; ++k) {
+                int g = opt->qp_list[k].group_id;
+                const auto& gh = opt->groups_hot[g];
+                if (gh.nm == 1) row[gh.si == sh ? gh.sj : gh.si] = g;
             }
-        }
-        std::vector<uint8_t> used(n_groups, 0);
+        };
         for (int sh_s = 0; sh_s < opt->nshells; ++sh_s) {
             int sh_p = s_to_p[sh_s];
             if (sh_p < 0) continue;
+            group_row(sh_s, s_row);
+            group_row(sh_p, p_row);
             for (int sh_x = 0; sh_x < opt->nshells; ++sh_x) {
                 if (sh_x == sh_s || sh_x == sh_p) continue;
                 int lx = int_shells[sh_x].l;
                 if (lx > 1) continue;
-                auto it_s = pair_to_g.find({std::min(sh_s, sh_x), std::max(sh_s, sh_x)});
-                auto it_p = pair_to_g.find({std::min(sh_p, sh_x), std::max(sh_p, sh_x)});
-                if (it_s == pair_to_g.end() || it_p == pair_to_g.end()) continue;
-                int gs = it_s->second, gp = it_p->second;
-                if (used[gs] || used[gp] || gs == gp) continue;
-                const auto& bgs = built_groups[gs];
-                const auto& bgp = built_groups[gp];
+                int gs = s_row[sh_x], gp = p_row[sh_x];
+                if (gs < 0 || gp < 0) continue;
+                if (opt->sp_sib[gs].role || opt->sp_sib[gp].role || gs == gp) continue;
+                const auto& bgs = *order[gs].group;
+                const auto& bgp = *order[gp].group;
                 if (bgs.prims.size() != bgp.prims.size()) continue;
                 // Match primitives 1-to-1 by (p, P)
                 struct SpPrim { double p, px, py, pz, gs_v, gp_v, bs, bp; };
@@ -1372,11 +1354,8 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                 for (double v : sufp) opt->sp_sufp.push_back(v);
 
                 int g1 = std::min(gs, gp), g2 = std::max(gs, gp);
-                used[gs] = used[gp] = 1;
-                SpSibling info1{g2, g1, g2, 1, uint8_t(lx), sh_s, sh_p, sh_x, poff, soff, uint32_t(npr), sufs[0], sufp[0]};
-                SpSibling info2{g1, g1, g2, 2, uint8_t(lx), sh_s, sh_p, sh_x, poff, soff, uint32_t(npr), sufs[0], sufp[0]};
-                opt->sp_sib[g1] = info1;
-                opt->sp_sib[g2] = info2;
+                opt->sp_sib[g1].role = 1;
+                opt->sp_sib[g2] = {g1, 2, uint8_t(lx), sh_s, sh_p, sh_x, poff, soff, uint32_t(npr)};
             }
         }
         // Pad sp arrays by 8 safe trailing elements
@@ -1392,14 +1371,6 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
             opt->sp_bp.push_back(0.0);
             opt->sp_sufs.push_back(0.0);
             opt->sp_sufp.push_back(0.0);
-        }
-        // Compute sp_outer_guard[ig] = max_{g1 < ig} (g2 + 1)
-        int cur_max_g2 = 0;
-        for (int ig = 0; ig <= n_groups; ++ig) {
-            opt->sp_outer_guard[ig] = cur_max_g2;
-            if (ig < n_groups && opt->sp_sib[ig].role == 1) {
-                cur_max_g2 = std::max(cur_max_g2, opt->sp_sib[ig].g2 + 1);
-            }
         }
     }
 
@@ -1576,40 +1547,37 @@ void contract_k_strip_cart(const double* __restrict__ strip_eri,
     }
 }
 
-void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi,
-                         std::vector<double>& D_int, std::vector<double>& d_frob,
-                         double& W_max, double& rho_pos) {
+void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi, int nthreads,
+                         double* D_int, std::vector<double>& d_frob,
+                         double& max_norm, double& rho_pos) {
     const int nao = opt.nao;
     const int ns = opt.nshells;
     const size_t mat_sz = size_t(nao) * size_t(nao);
-    D_int.resize(size_t(n_dm) * mat_sz);
 
     for (int h = 0; h < n_dm; ++h) {
         const double* src = dm + size_t(h) * mat_sz;
-        double* dst = D_int.data() + size_t(h) * mat_sz;
-        if (hermi == 1) {
-            // Explicit O(N^2) symmetrization on entry (§2.1 item 3)
-            for (int i = 0; i < nao; ++i) {
-                const int pi = opt.ao_perm[i];
-                for (int j = 0; j <= i; ++j) {
-                    const int pj = opt.ao_perm[j];
-                    double v = 0.5 * (src[size_t(pi) * nao + pj] + src[size_t(pj) * nao + pi]);
-                    dst[size_t(i) * nao + j] = v;
-                    dst[size_t(j) * nao + i] = v;
-                }
-            }
-        } else if (hermi == 2) {
-            for (int i = 0; i < nao; ++i) {
-                const int pi = opt.ao_perm[i];
-                dst[size_t(i) * nao + i] = 0.0;
-                for (int j = 0; j < i; ++j) {
-                    const int pj = opt.ao_perm[j];
-                    double v = 0.5 * (src[size_t(pi) * nao + pj] - src[size_t(pj) * nao + pi]);
-                    dst[size_t(i) * nao + j] = v;
-                    dst[size_t(j) * nao + i] = -v;
+        double* dst = D_int + size_t(h) * mat_sz;
+        if (hermi == 1 || hermi == 2) {
+            // Visit both transposed blocks while their rows are in cache.
+            constexpr int block = 32;
+            const double sign = hermi == 1 ? 1.0 : -1.0;
+            #pragma omp parallel for schedule(static,1) num_threads(nthreads) if(nthreads > 1 && nao >= 256)
+            for (int ii = 0; ii < nao; ii += block) {
+                for (int jj = 0; jj <= ii; jj += block) {
+                    for (int i = ii; i < std::min(ii + block, nao); ++i) {
+                        const int pi = opt.ao_perm[i];
+                        if (hermi == 2 && ii == jj) dst[size_t(i) * nao + i] = 0.0;
+                        for (int j = jj; j < std::min(jj + block, i + (hermi == 1)); ++j) {
+                            const int pj = opt.ao_perm[j];
+                            double v = 0.5 * (src[size_t(pi) * nao + pj] + sign * src[size_t(pj) * nao + pi]);
+                            dst[size_t(i) * nao + j] = v;
+                            dst[size_t(j) * nao + i] = sign * v;
+                        }
+                    }
                 }
             }
         } else {
+            #pragma omp parallel for schedule(static,32) num_threads(nthreads) if(nthreads > 1 && nao >= 256)
             for (int i = 0; i < nao; ++i) {
                 const int pi = opt.ao_perm[i];
                 const double* src_row = src + size_t(pi) * nao;
@@ -1624,7 +1592,7 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
     // Off-diagonal sign-coherence ratio rho_pos = max_h |sum_{i!=j} D_ij| / sum_{i!=j} |D_ij|
     double rho_pos_max = 0.0;
     for (int h = 0; h < n_dm; ++h) {
-        const double* Dh = D_int.data() + size_t(h) * mat_sz;
+        const double* Dh = D_int + size_t(h) * mat_sz;
         double sum_signed = 0.0;
         double sum_abs = 0.0;
         for (int i = 0; i < nao; ++i) {
@@ -1647,58 +1615,43 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
     }
     rho_pos = std::min(1.0, rho_pos_max);
 
-    double max_norm = 0.0;
-    if (hermi == 1) {
-        d_frob.assign(size_t(ns) * size_t(ns + 1) / 2, 0.0);
-        for (int u = 0; u < ns; ++u) {
-            int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
-            int row_off = opt.tri_row[u];
-            for (int v = 0; v <= u; ++v) {
-                int ov = opt.shell_ao_off[v], nv = opt.shell_nao[v];
-                double mx = 0.0;
-                for (int h = 0; h < n_dm; ++h) {
-                    const double* Dh = D_int.data() + size_t(h) * mat_sz;
-                    double s2 = 0.0;
-                    for (int a = 0; a < nu; ++a) {
-                        const double* r = Dh + size_t(ou + a) * nao + ov;
-                        for (int b = 0; b < nv; ++b) s2 += r[b] * r[b];
-                    }
-                    const double fn = std::sqrt(s2);
-                    if (fn > mx) mx = fn;
+    // Both quota calibration and the quartet screens use the same
+    // symmetric table. For general densities take the larger norm.
+    d_frob.resize(size_t(ns) * ns);
+    max_norm = 0.0;
+    #pragma omp parallel for schedule(static,16) num_threads(nthreads) reduction(max:max_norm) if(nthreads > 1 && ns >= 128)
+    for (int u = 0; u < ns; ++u) {
+        const int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
+        const int end = hermi == 1 ? u + 1 : ns;
+        for (int v = 0; v < end; ++v) {
+            const int ov = opt.shell_ao_off[v], nv = opt.shell_nao[v];
+            double mx = 0.0;
+            for (int h = 0; h < n_dm; ++h) {
+                const double* Dh = D_int + size_t(h) * mat_sz;
+                double s2 = 0.0;
+                for (int a = 0; a < nu; ++a) {
+                    const double* r = Dh + size_t(ou + a) * nao + ov;
+                    for (int b = 0; b < nv; ++b) s2 += r[b] * r[b];
                 }
-                double nrm = mx * (1.0 + 1e-11);
-                d_frob[row_off + v] = nrm;
-                if (nrm > max_norm) max_norm = nrm;
+                mx = std::max(mx, std::sqrt(s2));
             }
-        }
-    } else {
-        d_frob.assign(size_t(ns) * size_t(ns), 0.0);
-        for (int u = 0; u < ns; ++u) {
-            int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
-            for (int v = 0; v < ns; ++v) {
-                int ov = opt.shell_ao_off[v], nv = opt.shell_nao[v];
-                double mx = 0.0;
-                for (int h = 0; h < n_dm; ++h) {
-                    const double* Dh = D_int.data() + size_t(h) * mat_sz;
-                    double s2 = 0.0;
-                    for (int a = 0; a < nu; ++a) {
-                        const double* r = Dh + size_t(ou + a) * nao + ov;
-                        for (int b = 0; b < nv; ++b) s2 += r[b] * r[b];
-                    }
-                    const double fn = std::sqrt(s2);
-                    if (fn > mx) mx = fn;
-                }
-                double nrm = mx * (1.0 + 1e-11);
-                d_frob[size_t(u) * ns + v] = nrm;
-                if (nrm > max_norm) max_norm = nrm;
-            }
+            const double norm = mx * (1.0 + 1e-11);
+            d_frob[size_t(u) * ns + v] = norm;
+            max_norm = std::max(max_norm, norm);
         }
     }
-    W_max = 2.0 * max_norm * (1.0 + 1e-11);
+    for (int u = 0; u < ns; ++u) {
+        for (int v = 0; v < u; ++v) {
+            double& lower = d_frob[size_t(u) * ns + v];
+            double& upper = d_frob[size_t(v) * ns + u];
+            if (hermi != 1) lower = std::max(lower, upper);
+            upper = lower;
+        }
+    }
 }
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_frob,
-                                int hermi, double tol, int screening_mode, double rho_pos,
+void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_sym,
+                                double max_d, double tol, int screening_mode, double rho_pos,
                                 int nthreads, double& group_quota_out, double& prim_quota_out) {
     if (tol <= 0.0) {
         group_quota_out = 0.0;
@@ -1713,29 +1666,6 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         return;
     }
 
-    // Build dense symmetric shell-block Frobenius norm table d_sym[v * ns + t]
-    std::vector<double> d_sym(size_t(ns) * size_t(ns), 0.0);
-    double max_d = 0.0;
-    if (hermi == 1) {
-        for (int u = 0; u < ns; ++u) {
-            const int roff = opt.tri_row[u];
-            for (int v = 0; v <= u; ++v) {
-                const double val = d_frob[roff + v];
-                d_sym[size_t(u) * ns + v] = val;
-                d_sym[size_t(v) * ns + u] = val;
-                if (val > max_d) max_d = val;
-            }
-        }
-    } else {
-        for (int u = 0; u < ns; ++u) {
-            for (int v = 0; v <= u; ++v) {
-                const double val = std::max(d_frob[size_t(u) * ns + v], d_frob[size_t(v) * ns + u]);
-                d_sym[size_t(u) * ns + v] = val;
-                d_sym[size_t(v) * ns + u] = val;
-                if (val > max_d) max_d = val;
-            }
-        }
-    }
     if (max_d <= 0.0) {
         group_quota_out = tol_safe;
         prim_quota_out = tol_safe;
@@ -1800,9 +1730,10 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
                     h[b] = 0.0;
                     if (pref > gv[b]) gv[b] = pref;
                 }
-                for (int b = max_b + 1; b < kCalBins; ++b) {
-                    if (pref > gv[b]) gv[b] = pref;
-                }
+                // gv is the maximum of nondecreasing prefix sums.
+                // Once it reaches the last sum, the entire suffix is covered.
+                for (int b = max_b + 1; b < kCalBins && pref > gv[b]; ++b)
+                    gv[b] = pref;
             }
         }
     }
@@ -1848,8 +1779,8 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         group_quota_out = tol_safe / M_stat;
         prim_quota_out = (opt.has_gen_ctr ? 0.10 : 0.28) * group_quota_out;
     } else {
-        // Default calibrated root-N mode with smooth sign-coherence fallback for high rho_pos
-        const double M_stat = std::max(1.0, 0.55 * std::sqrt(M_cert));
+        // Recover the conservative count as sign coherence approaches 0.95.
+        const double M_stat = std::max(1.0, 0.10 * std::sqrt(M_cert));
         double M_eff = M_stat;
         double pf = prim_frac;
         if (rho_pos > 0.65 && M_cert > M_stat) {

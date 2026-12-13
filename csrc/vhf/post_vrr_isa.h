@@ -17,8 +17,6 @@ struct PostVrrWork {
     alignas(64) Vec cart_pair[100];      // max 10 * 10
     alignas(64) Vec c2s_tmp[70];         // max 10 * 7
     alignas(64) Vec ket_sph[74 * 49];    // max ne * ns_cd = 3626 Vecs
-    alignas(64) Vec col_in[74];
-    alignas(64) Vec col_sph[49];
     alignas(64) Vec eri_sph[49 * 49];    // max 2401 Vecs
     alignas(64) Vec D_bc[49], D_bd[49], D_ac[49], D_ad[49];
     alignas(64) Vec V_ad[49], V_ac[49], V_bd[49], V_bc[49];
@@ -61,7 +59,7 @@ static inline void c2s_f_vec(const Vec* __restrict__ c, Vec* __restrict__ s,
 }
 
 static inline void pair_c2s_vec(int pair_cls, const Vec* __restrict__ cart_ab,
-                                Vec* __restrict__ sph_ab, Vec* __restrict__ tmp) {
+                                Vec* __restrict__ sph_ab, Vec* __restrict__ tmp, int stride = 1) {
     const int la = kPairLA[pair_cls], lb = kPairLB[pair_cls];
     const int na = kPairNcartA[pair_cls], nb = kPairNcartB[pair_cls];
     const int nsa = kPairNsphA[pair_cls], nsb = kPairNsphB[pair_cls];
@@ -74,11 +72,11 @@ static inline void pair_c2s_vec(int pair_cls, const Vec* __restrict__ cart_ab,
         src = tmp;
     }
     if (la == 2) {
-        for (int mb = 0; mb < nsb; ++mb) c2s_d_vec(src + mb, sph_ab + mb, nsb, nsb);
+        for (int mb = 0; mb < nsb; ++mb) c2s_d_vec(src + mb, sph_ab + mb*stride, nsb, nsb*stride);
     } else if (la == 3) {
-        for (int mb = 0; mb < nsb; ++mb) c2s_f_vec(src + mb, sph_ab + mb, nsb, nsb);
+        for (int mb = 0; mb < nsb; ++mb) c2s_f_vec(src + mb, sph_ab + mb*stride, nsb, nsb*stride);
     } else {
-        for (int k = 0; k < nsa * nsb; ++k) sph_ab[k] = src[k];
+        for (int k = 0; k < nsa * nsb; ++k) sph_ab[k*stride] = src[k];
     }
 }
 
@@ -122,7 +120,7 @@ static inline const Vec* quartet_hrr_c2s_vec(int cls_p, int cls_q,
                                              PostVrrWork& wk) {
     if (cls_p <= 1 && cls_q <= 1) return e0f0;
     const int ne = kPairNe[cls_p], nf = kPairNe[cls_q];
-    const int ns_ab = kPairNsph[cls_p], ns_cd = kPairNsph[cls_q];
+    const int ns_cd = kPairNsph[cls_q];
 
     const Vec* ket_ptr;
     if (cls_q == 0) {
@@ -158,9 +156,15 @@ static inline const Vec* quartet_hrr_c2s_vec(int cls_p, int cls_q,
     }
 
     for (int m = 0; m < ns_cd; ++m) {
-        for (int ie = 0; ie < ne; ++ie) wk.col_in[ie] = ket_ptr[ie * ns_cd + m];
-        pair_hrr_c2s_vec(cls_p, wk.col_in, AB, wk.col_sph, wk);
-        for (int ab = 0; ab < ns_ab; ++ab) wk.eri_sph[ab * ns_cd + m] = wk.col_sph[ab];
+        const Vec* src = ket_ptr + m;
+        switch (cls_p) {
+        case 4: pair_hrr_vec_21(src, AB, wk.cart_pair, ns_cd); break;
+        case 5: pair_hrr_vec_22(src, AB, wk.cart_pair, ns_cd); break;
+        case 7: pair_hrr_vec_31(src, AB, wk.cart_pair, ns_cd); break;
+        case 8: pair_hrr_vec_32(src, AB, wk.cart_pair, ns_cd); break;
+        case 9: pair_hrr_vec_33(src, AB, wk.cart_pair, ns_cd); break;
+        }
+        pair_c2s_vec(cls_p, wk.cart_pair, wk.eri_sph + m, wk.c2s_tmp, ns_cd);
     }
     return wk.eri_sph;
 }
@@ -753,7 +757,53 @@ static inline void contract_k2_cd_dd(int da, int db, int dc,
     for (int i = 0; i < db * DD; ++i) V_bd[i] = v_mul(v2, V_bd[i]);
 }
 
-static inline void contract_k4_vec(int da, int db, int dc, int dd,
+// Shared by single quartets and SIMD batches. The batches already
+// include symmetry factors in the integrals.
+template<int DA, int DB, int DC, typename Load>
+static inline __attribute__((always_inline)) void contract_lane(
+        int ao_a, int ao_b, int c, int d, Load load,
+        const double* __restrict__ dm, double* __restrict__ M, int nao) {
+    const size_t a0 = size_t(ao_a)*nao, b0 = size_t(ao_b)*nao;
+    double bd[DB] = {}, bc[DB][DC] = {};
+    #pragma GCC unroll 7
+    for (int i = 0; i < DA; ++i) {
+        const size_t a = a0 + size_t(i)*nao;
+        double ad = 0., ac[DC] = {};
+        #pragma GCC unroll 3
+        for (int j = 0; j < DB; ++j) {
+            const size_t b = b0 + size_t(j)*nao;
+            #pragma GCC unroll 5
+            for (int k = 0; k < DC; ++k) {
+                const double v = load((i*DB+j)*DC+k);
+                ad += v*dm[b+c+k];
+                ac[k] += v*dm[b+d];
+                bd[j] += v*dm[a+c+k];
+                bc[j][k] += v*dm[a+d];
+            }
+        }
+        M[a+d] += ad;
+        for (int k = 0; k < DC; ++k) M[a+c+k] += ac[k];
+    }
+    for (int j = 0; j < DB; ++j) {
+        const size_t b = b0 + size_t(j)*nao;
+        M[b+d] += bd[j];
+        for (int k = 0; k < DC; ++k) M[b+c+k] += bc[j][k];
+    }
+}
+
+// For small integrals with one s ket, update all four destinations from
+// one lane at a time. The symmetry factors are already in the integrals.
+template<int DA, int DB, int DC>
+static inline void contract_small(int cnt, const int* ao_a, const int* ao_b,
+                                  const int* ao_c, const int* ao_d, const Vec* eri,
+                                  const double* __restrict__ dm, double* __restrict__ M, int nao) {
+    for (int l = 0; l < cnt; ++l) {
+        auto load = [&](int i) { return eri[i][l]; };
+        contract_lane<DA,DB,DC>(ao_a[l], ao_b[l], ao_c[l], ao_d[l], load, dm, M, nao);
+    }
+}
+
+static inline void contract_k4_vec(int cid,
                                    int cnt,
                                    const int ao_a[kSimdW], const int ao_b[kSimdW],
                                    const int ao_c[kSimdW], const int ao_d[kSimdW],
@@ -761,20 +811,31 @@ static inline void contract_k4_vec(int da, int db, int dc, int dd,
                                    const double* __restrict__ dm,
                                    double* __restrict__ M, int nao,
                                    PostVrrWork& wk, bool dm_sym) {
-    if (da == 1 && db == 1 && dc == 1 && dd == 1) {
-        alignas(64) double iv[kSimdW];
-        v_storeu(iv, eri_sph[0]);
-        for (int l = 0; l < cnt; ++l) {
-            const double v = iv[l];
-            const int a = ao_a[l], b = ao_b[l], c = ao_c[l], d = ao_d[l];
-            M[size_t(a) * nao + d] += v * dm[size_t(b) * nao + c];
-            M[size_t(a) * nao + c] += v * dm[size_t(b) * nao + d];
-            M[size_t(b) * nao + d] += v * dm[size_t(a) * nao + c];
-            M[size_t(b) * nao + c] += v * dm[size_t(a) * nao + d];
-        }
-        return;
+    // Use the canonical quartet ID (jk::kClassL) already known by the caller.
+    switch (cid) {
+    case  0: return contract_small<1,1,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  1: return contract_small<3,1,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  2: return contract_small<3,1,3>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  3: return contract_small<3,3,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  4: return contract_small<3,3,3>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  6: return contract_small<5,1,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  7: return contract_small<5,1,3>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case  9: return contract_small<5,1,5>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 10: return contract_small<5,3,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 11: return contract_small<5,3,3>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 15: return contract_small<5,5,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 21: return contract_small<7,1,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 22: return contract_small<7,1,3>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 24: return contract_small<7,1,5>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 27: return contract_small<7,1,7>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 28: return contract_small<7,3,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 36: return contract_small<7,5,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
+    case 45: return contract_small<7,7,1>(cnt, ao_a, ao_b, ao_c, ao_d, eri_sph, dm, M, nao);
     }
 
+    const auto* cls = jk::kClassL[cid];
+    const int da = jk::nsph(cls[0]), db = jk::nsph(cls[1]);
+    const int dc = jk::nsph(cls[2]), dd = jk::nsph(cls[3]);
     int diff_ab = 0, diff_cd = 0;
     for (int l = 0; l < cnt; ++l) {
         diff_ab |= (ao_a[l] ^ ao_b[l]);
@@ -852,50 +913,33 @@ static inline void contract_k4_vec(int da, int db, int dc, int dd,
 
 __attribute__((noinline)) static void scatter_block_tiled(KTileCache& cache, int h, int r0, int c0,
                                                           int dr, int dc, const double* __restrict__ blk) {
-    const int rr = r0 & 63, cc = c0 & 63;
-    if (__builtin_expect(rr + dr <= 64 && cc + dc <= 64, 1)) {
-        double* __restrict__ tile = cache.get_tile(h, r0 >> 6, c0 >> 6) + (rr << 6) + cc;
+    constexpr int tile_size = KTileCache::kTile;
+    const int rr = r0 % tile_size, cc = c0 % tile_size;
+    if (__builtin_expect(rr + dr <= tile_size && cc + dc <= tile_size, 1)) {
+        double* __restrict__ tile = cache.get_tile(h, r0 / tile_size, c0 / tile_size) + (rr * tile_size) + cc;
         for (int r = 0; r < dr; ++r) {
-            double* dst = tile + (r << 6);
+            double* dst = tile + (r * tile_size);
             const double* src = blk + r * dc;
             for (int c = 0; c < dc; ++c) dst[c] += src[c];
         }
         return;
     }
-    const int dr0 = std::min(dr, 64 - rr);
-    const int dc0 = std::min(dc, 64 - cc);
-    const int ti0 = r0 >> 6, tj0 = c0 >> 6;
-    {
-        double* __restrict__ tile = cache.get_tile(h, ti0, tj0) + (rr << 6) + cc;
-        for (int r = 0; r < dr0; ++r) {
-            double* dst = tile + (r << 6);
-            const double* src = blk + r * dc;
-            for (int c = 0; c < dc0; ++c) dst[c] += src[c];
-        }
-    }
-    if (dc0 < dc) {
-        double* __restrict__ tile = cache.get_tile(h, ti0, tj0 + 1) + (rr << 6);
-        for (int r = 0; r < dr0; ++r) {
-            double* dst = tile + (r << 6);
-            const double* src = blk + r * dc + dc0;
-            for (int c = 0; c < dc - dc0; ++c) dst[c] += src[c];
-        }
-    }
-    if (dr0 < dr) {
-        double* __restrict__ tile = cache.get_tile(h, ti0 + 1, tj0) + cc;
-        for (int r = 0; r < dr - dr0; ++r) {
-            double* dst = tile + (r << 6);
-            const double* src = blk + (dr0 + r) * dc;
-            for (int c = 0; c < dc0; ++c) dst[c] += src[c];
-        }
-        if (dc0 < dc) {
-            double* __restrict__ tile = cache.get_tile(h, ti0 + 1, tj0 + 1);
-            for (int r = 0; r < dr - dr0; ++r) {
-                double* dst = tile + (r << 6);
-                const double* src = blk + (dr0 + r) * dc + dc0;
-                for (int c = 0; c < dc - dc0; ++c) dst[c] += src[c];
+    // A high angular momentum block can span three tiles in either axis.
+    for (int i = 0; i < dr;) {
+        const int ri = (r0+i) % tile_size;
+        const int nr = std::min(dr-i, tile_size-ri);
+        for (int j = 0; j < dc;) {
+            const int cj = (c0+j) % tile_size;
+            const int nc = std::min(dc-j, tile_size-cj);
+            double* tile = cache.get_tile(h, (r0+i) / tile_size, (c0+j) / tile_size);
+            for (int r = 0; r < nr; ++r) {
+                double* dst = tile + (ri+r)*tile_size + cj;
+                const double* src = blk + (i+r)*dc + j;
+                for (int c = 0; c < nc; ++c) dst[c] += src[c];
             }
+            j += nc;
         }
+        i += nr;
     }
 }
 

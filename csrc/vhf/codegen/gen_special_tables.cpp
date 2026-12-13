@@ -213,15 +213,14 @@ int main(int argc, char** argv) {
     hdr << "#pragma once\n"
         << "#include <cstddef>\n\n"
         << "namespace jk_tables {\n\n"
-        << "constexpr int kBoysGridPts = 897;\n"
-        << "constexpr int kBoysGridStride = 16;\n"
-        << "constexpr double kBoysGridStep = 0.0625;\n"
-        << "constexpr double kBoysAsymX = 45.0;\n\n"
-        << "alignas(64) extern const double kBoysGrid[897][16];\n"
-        << "alignas(64) extern const double kBoysGridHigh[721][8];\n"
-        << "alignas(64) extern const double kBoysAsymHi[13];\n"
-        << "alignas(64) extern const double kBoysAsymLo[13];\n"
-        << "alignas(64) extern const double kBoysTailCutoff[13];\n\n"
+        << "constexpr int kBoysGridPts = 2209;\n"
+        << "constexpr int kBoysGridStride = 8;\n"
+        << "constexpr double kBoysGridStep = 0.03125;\n\n"
+        << "alignas(64) extern const double kBoysGrid[2209][8];\n"
+        << "alignas(64) extern const double kBoysGridMid[2209][8];\n"
+        << "alignas(64) extern const double kBoysGridHigh[2209][4];\n"
+        << "alignas(64) extern const double kBoysAsym[13];\n"
+        << "inline constexpr int kBoysTailCutoff[13] = {45,45,45,48,51,53,56,58,61,63,65,67,69};\n\n"
         << "constexpr int kRysXmax[14] = {0, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114};\n"
         << "constexpr int kRysVecW[14] = {0, 4, 4, 8, 8, 12, 12, 16, 16, 20, 20, 24, 24, 28};\n\n"
         << "alignas(64) extern const double kRysZeroR[14][16];\n"
@@ -243,14 +242,14 @@ int main(int argc, char** argv) {
         << "#include \"../special_tables.h\"\n\n"
         << "namespace jk_tables {\n\n";
 
-    // 1. Keep F0..F15 in two cache lines. Only orders 9..12 need
-    // F16..F19, and only the low-order MD rows use 45 < t <= 56.
+    // Keep F0..F7 consecutive for the low orders. Only orders 10..12
+    // need F16..F18. The grids run to the last tail cutoff at t = 69.
     auto write_grid = [&](const char* name, int last, int first_m, int end_m) {
         cpp << "alignas(64) const double " << name << "[" << last+1 << "]["
-            << (first_m == 0 ? 16 : 8) << "] = {\n";
+            << (end_m - first_m) << "] = {\n";
         for (int k = 0; k <= last; ++k) {
             __float128 F[20];
-            boys_q128(19, 0.0625q * k, F);
+            boys_q128(19, 0.03125q * k, F);
             cpp << "  {";
             for (int m = first_m; m < end_m; ++m)
                 cpp << fmt_double((double)F[m]) << ",";
@@ -258,24 +257,21 @@ int main(int argc, char** argv) {
         }
         cpp << "};\n\n";
     };
-    write_grid("kBoysGrid", 896, 0, 16);
-    write_grid("kBoysGridHigh", 720, 16, 20);
+    write_grid("kBoysGrid", 2208, 0, 8);
+    write_grid("kBoysGridMid", 2208, 8, 16);
+    write_grid("kBoysGridHigh", 2208, 16, 20);
 
-    // 2. Boys Asymptotic double-double constants: 0.5 * sqrt(pi) * (2m-1)!! / 2^m
-    double asym_hi[13], asym_lo[13];
+    // 2. Boys Asymptotic constants: 0.5 * sqrt(pi) * (2m-1)!! / 16^m
+    double asym[13];
     __float128 c_q = 0.5q * sqrtq(M_PIq);
     for (int m = 0; m <= 12; ++m) {
-        if (m > 0) c_q *= (__float128)(2 * m - 1) * 0.5q;
-        asym_hi[m] = (double)c_q;
-        asym_lo[m] = (double)(c_q - (__float128)asym_hi[m]);
+        if (m > 0) c_q *= (__float128)(2 * m - 1) * 0.0625q;
+        asym[m] = (double)c_q;
     }
-    cpp << "alignas(64) const double kBoysAsymHi[13] = {";
-    for (int m = 0; m <= 12; ++m) cpp << fmt_double(asym_hi[m]) << (m < 12 ? "," : "");
+    cpp << "alignas(64) const double kBoysAsym[13] = {";
+    for (int m = 0; m <= 12; ++m) cpp << fmt_double(asym[m]) << (m < 12 ? "," : "");
     cpp << "};\n";
-    cpp << "alignas(64) const double kBoysAsymLo[13] = {";
-    for (int m = 0; m <= 12; ++m) cpp << fmt_double(asym_lo[m]) << (m < 12 ? "," : "");
-    cpp << "};\n";
-    cpp << "alignas(64) const double kBoysTailCutoff[13] = {45,45,45,48,51,53,56,58,61,63,65,67,69};\n\n";
+    cpp << "\n";
 
     // 3. Rys x=0 tables
     cpp << "alignas(64) const double kRysZeroR[14][16] = {\n  {0},\n";

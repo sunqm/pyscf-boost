@@ -58,6 +58,53 @@ def test_md_j_screening_and_threads():
         misc.ISA = orig_isa
 
 
+def test_md_j_reuse():
+    mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
+    opt = build_vhfopt(mol)
+    dm = np.random.default_rng(319).normal(size=(2, mol.nao, mol.nao))
+    # A PySCF optimizer can already hold the direct optimizer from K.
+    outer = scf.hf.SCF(mol).init_direct_scf()
+    get_k(mol, dm[0], hermi=0, vhfopt=outer)
+    for scale in (1., 1e-7, 0., -1.):
+        d = dm * scale
+        ref = get_jk(mol, d, hermi=0, with_j=True, with_k=False, direct_scf_tol=0)[0]
+        for handle in (opt, outer):
+            j, _ = get_jk(mol, d, hermi=0, vhfopt=handle, with_j=True, with_k=False)
+            assert np.max(np.abs(j - ref)) < 3e-12
+    assert outer._direct_k_opt._j_geometry is not None
+
+    mol.set_geom_('O 0 0 0; H 0 1 1; H 0 -1 2')
+    j, k = get_jk(mol, dm[0], hermi=0, with_j=True, vhfopt=opt)
+    ref_j, ref_k = get_jk(mol, dm[0], hermi=0, with_j=True, direct_scf_tol=0)
+    assert np.max(np.abs(j - ref_j)) < 3e-12
+    assert np.max(np.abs(k - ref_k)) < 3e-12
+
+
+def test_md_j_segmented_shell_order():
+    mol = gto.M(atom='C 0 0 0; O 0 0 1.2; O 0 0 -1.2',
+                basis={'C': 'cc-pvdz', 'O': '6-31g*'})
+    dm = np.random.default_rng(34).normal(size=(mol.nao, mol.nao))
+    ref = get_jk(mol, dm, hermi=0, with_j=True, with_k=False, direct_scf_tol=0.)[0]
+    # Split contractions into consecutive views, then group shells by l.
+    rows = []
+    for shell in mol._bas:
+        for i in range(shell[gto.NCTR_OF]):
+            row = shell.copy()
+            row[gto.NCTR_OF] = 1
+            row[gto.PTR_COEFF] += i * shell[gto.NPRIM_OF]
+            rows.append(row)
+    mol._bas = np.array(rows)
+    loc = mol.ao_loc_nr()
+    order = np.argsort(mol._bas[:, gto.ANG_OF], kind='stable')
+    ao = np.concatenate([np.arange(loc[i], loc[i+1]) for i in order])
+    mol._bas = mol._bas[order]
+    opt = build_vhfopt(mol)
+    for scale in (1., 1e-7):
+        j, _ = get_jk(mol, dm[np.ix_(ao, ao)] * scale, hermi=0, vhfopt=opt,
+                      with_j=True, with_k=False)
+        assert np.max(np.abs(j - ref[np.ix_(ao, ao)] * scale)) < 3e-12
+
+
 def test_get_k_sph_and_cart():
     mol = gto.M(
         atom='''
@@ -110,6 +157,34 @@ def test_high_l_ghi():
         dm = 0.5 * (dm + dm.T)
         vk = get_k(mol, dm, hermi=1, direct_scf_tol=0.0)
         assert np.max(np.abs(vk - _ref_k(mol, dm, hermi=1))) < 1e-12
+
+
+def test_native_k_overlapping_arrays():
+    from pyscf_boost.scf import vhf
+
+    mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
+    opt = build_vhfopt(mol)
+    dm = np.random.default_rng(19).normal(size=(mol.nao, mol.nao))
+    ref = get_k(mol, dm, hermi=0, vhfopt=opt)
+    for offset in (0, 1):
+        buf = np.empty(dm.size + offset)
+        buf[:dm.size] = dm.ravel()
+        out = buf[offset:].reshape(dm.shape)
+        rc = vhf._lib.jk_build_k(opt._ptr, buf.ctypes.data, out.ctypes.data, 1, mol.nao,
+                                 0, 1e-13, 0, 1, 0, misc.active_isa_code(), None)
+        assert rc == 0
+        assert np.max(np.abs(out - ref)) < 1e-12
+
+
+def test_k_tiled_high_l():
+    # The second spherical i shell spans three 8-AO tiles.
+    mol = gto.M(atom='He 0 0 0; He 1.13 1 2', unit='B',
+                basis={'He': [[0, [.7, 1.]], [6, [.7, 1.]]]})
+    dm = np.random.default_rng(6865).normal(size=(mol.nao, mol.nao))
+    dm = (dm + dm.T) * .5
+    ref = get_k(mol, dm, direct_scf_tol=0., regime_override=1)
+    tiled = get_k(mol, dm, direct_scf_tol=0., regime_override=2)
+    assert np.max(np.abs(tiled - ref)) < 1e-12
 
 
 def test_high_l_gen_ctr():
@@ -253,6 +328,20 @@ def test_smp_regimes_and_screening():
                           screening='certified', return_stats=True)
         assert np.max(np.abs(kc_pos - k0_pos)) < tol
         assert st_pos.surviving_quartets >= st_sgn.surviving_quartets
+
+
+def test_k_screening_signed_density():
+    # Spaced centers give many quartets near the screening threshold.
+    mol = gto.M(atom=[('He', (4.7*i, 0, 0)) for i in range(8)], basis='cc-pvdz', unit='B')
+    dm = np.random.default_rng(19).standard_normal((mol.nao, mol.nao))
+    dm = 0.5 * (dm + dm.T)
+    opt = build_vhfopt(mol, direct_scf_tol=1e-13)
+    ref = get_k(mol, dm, vhfopt=opt, direct_scf_tol=0.)
+    k, signed = get_k(mol, dm, vhfopt=opt, return_stats=True)
+    _, stat = get_k(mol, dm, vhfopt=opt, screening='statistical', return_stats=True)
+    _, positive = get_k(mol, np.abs(dm), vhfopt=opt, return_stats=True)
+    assert np.max(np.abs(k - ref)) < 1e-12
+    assert signed.surviving_quartets < stat.surviving_quartets < positive.surviving_quartets
 
 
 def test_mixed_basis_link():
