@@ -169,10 +169,14 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
     '''Compute direct full-Coulomb exchange matrix K (with_j=False, with_k=True).
 
     screening : {'certified', 'statistical'}
-        'certified' (default for direct get_jk/get_k): guarantees worst-case
-        max |K_tol - K_0| <= direct_scf_tol using calibrated unsigned tail sums.
+        'certified' (default for direct get_jk/get_k): calibrated root-N
+        statistical scaling (0.55*sqrt(M_cert)) using Frobenius shell-block DM
+        norms, with an automatic sign-coherence safeguard (rho_pos > 0.65) that
+        smoothly falls back toward M_cert on sign-coherent / all-positive
+        density matrices rather than using an unconditional worst-case bound.
         'statistical' (used by monkey-patched SCF.get_k with 10 * direct_scf_tol):
-        uses 0.35*sqrt(M_cert) signed-boundary accumulation scaling.
+        pure root-N statistical scaling (0.45*sqrt(M_cert)) with Frobenius DM
+        norms.
     '''
     if screening not in _SCREENING_MODES:
         raise ValueError(f"Unsupported screening={screening!r}; expected 'certified' or 'statistical'")

@@ -3,7 +3,7 @@
 //   T=0 self-ERI Schwarz bounds, 32B GroupHot, 40B hot SoA streams, suffix arrays, M_contrib)
 // - Solid harmonics C^(l) (l = 0..6 in long double), cart_to_sph_general, pair_hrr_general
 // - contract_k_general, contract_k_strip_cart
-// - Entry dm gather + shell-block L1 norms, exit Regime 1 & Regime 2 reductions.
+// - Entry dm gather + shell-block Frobenius norms + sign-coherence metric, exit Regime 1 & Regime 2 reductions.
 
 #include "jk_data.h"
 #include "special_tables.h"
@@ -1574,7 +1574,8 @@ void contract_k_strip_cart(const double* __restrict__ strip_eri,
 }
 
 void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi,
-                         std::vector<double>& D_int, std::vector<double>& d_l1, double& W_max) {
+                         std::vector<double>& D_int, std::vector<double>& d_frob,
+                         double& W_max, double& rho_pos) {
     const int nao = opt.nao;
     const int ns = opt.nshells;
     const size_t mat_sz = size_t(nao) * size_t(nao);
@@ -1617,9 +1618,35 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
         }
     }
 
+    // Off-diagonal sign-coherence ratio rho_pos = max_h |sum_{i!=j} D_ij| / sum_{i!=j} |D_ij|
+    double rho_pos_max = 0.0;
+    for (int h = 0; h < n_dm; ++h) {
+        const double* Dh = D_int.data() + size_t(h) * mat_sz;
+        double sum_signed = 0.0;
+        double sum_abs = 0.0;
+        for (int i = 0; i < nao; ++i) {
+            const double* row = Dh + size_t(i) * nao;
+            for (int j = 0; j < i; ++j) {
+                const double v = row[j];
+                sum_signed += v;
+                sum_abs += std::abs(v);
+            }
+            for (int j = i + 1; j < nao; ++j) {
+                const double v = row[j];
+                sum_signed += v;
+                sum_abs += std::abs(v);
+            }
+        }
+        if (sum_abs > 0.0) {
+            const double r = std::abs(sum_signed) / sum_abs;
+            if (r > rho_pos_max) rho_pos_max = r;
+        }
+    }
+    rho_pos = std::min(1.0, rho_pos_max);
+
     double max_norm = 0.0;
     if (hermi == 1) {
-        d_l1.assign(size_t(ns) * size_t(ns + 1) / 2, 0.0);
+        d_frob.assign(size_t(ns) * size_t(ns + 1) / 2, 0.0);
         for (int u = 0; u < ns; ++u) {
             int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
             int row_off = opt.tri_row[u];
@@ -1628,20 +1655,21 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
                 double mx = 0.0;
                 for (int h = 0; h < n_dm; ++h) {
                     const double* Dh = D_int.data() + size_t(h) * mat_sz;
-                    double s = 0.0;
+                    double s2 = 0.0;
                     for (int a = 0; a < nu; ++a) {
                         const double* r = Dh + size_t(ou + a) * nao + ov;
-                        for (int b = 0; b < nv; ++b) s += std::abs(r[b]);
+                        for (int b = 0; b < nv; ++b) s2 += r[b] * r[b];
                     }
-                    if (s > mx) mx = s;
+                    const double fn = std::sqrt(s2);
+                    if (fn > mx) mx = fn;
                 }
                 double nrm = mx * (1.0 + 1e-11);
-                d_l1[row_off + v] = nrm;
+                d_frob[row_off + v] = nrm;
                 if (nrm > max_norm) max_norm = nrm;
             }
         }
     } else {
-        d_l1.assign(size_t(ns) * size_t(ns), 0.0);
+        d_frob.assign(size_t(ns) * size_t(ns), 0.0);
         for (int u = 0; u < ns; ++u) {
             int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
             for (int v = 0; v < ns; ++v) {
@@ -1649,15 +1677,16 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
                 double mx = 0.0;
                 for (int h = 0; h < n_dm; ++h) {
                     const double* Dh = D_int.data() + size_t(h) * mat_sz;
-                    double s = 0.0;
+                    double s2 = 0.0;
                     for (int a = 0; a < nu; ++a) {
                         const double* r = Dh + size_t(ou + a) * nao + ov;
-                        for (int b = 0; b < nv; ++b) s += std::abs(r[b]);
+                        for (int b = 0; b < nv; ++b) s2 += r[b] * r[b];
                     }
-                    if (s > mx) mx = s;
+                    const double fn = std::sqrt(s2);
+                    if (fn > mx) mx = fn;
                 }
                 double nrm = mx * (1.0 + 1e-11);
-                d_l1[size_t(u) * ns + v] = nrm;
+                d_frob[size_t(u) * ns + v] = nrm;
                 if (nrm > max_norm) max_norm = nrm;
             }
         }
@@ -1665,9 +1694,9 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
     W_max = 2.0 * max_norm * (1.0 + 1e-11);
 }
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_l1,
-                                int hermi, double tol, int screening_mode, int nthreads,
-                                double& group_quota_out, double& prim_quota_out) {
+void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_frob,
+                                int hermi, double tol, int screening_mode, double rho_pos,
+                                int nthreads, double& group_quota_out, double& prim_quota_out) {
     if (tol <= 0.0) {
         group_quota_out = 0.0;
         prim_quota_out = 0.0;
@@ -1681,14 +1710,14 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         return;
     }
 
-    // Build dense symmetric shell-block norm table d_sym[v * ns + t]
+    // Build dense symmetric shell-block Frobenius norm table d_sym[v * ns + t]
     std::vector<double> d_sym(size_t(ns) * size_t(ns), 0.0);
     double max_d = 0.0;
     if (hermi == 1) {
         for (int u = 0; u < ns; ++u) {
             const int roff = opt.tri_row[u];
             for (int v = 0; v <= u; ++v) {
-                const double val = d_l1[roff + v];
+                const double val = d_frob[roff + v];
                 d_sym[size_t(u) * ns + v] = val;
                 d_sym[size_t(v) * ns + u] = val;
                 if (val > max_d) max_d = val;
@@ -1697,7 +1726,7 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
     } else {
         for (int u = 0; u < ns; ++u) {
             for (int v = 0; v <= u; ++v) {
-                const double val = std::max(d_l1[size_t(u) * ns + v], d_l1[size_t(v) * ns + u]);
+                const double val = std::max(d_frob[size_t(u) * ns + v], d_frob[size_t(v) * ns + u]);
                 d_sym[size_t(u) * ns + v] = val;
                 d_sym[size_t(v) * ns + u] = val;
                 if (val > max_d) max_d = val;
@@ -1710,11 +1739,9 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         return;
     }
 
-    // Budget split: 0.03 * tol_safe for ultra-tiny Q/D edges, 0.82 * tol_safe for quartet skipping,
-    // 0.15 * tol_safe for surviving-quartet primitive trimming.
+    // Budget split: 0.03 * tol_safe for ultra-tiny Q/D edges, 0.82 * tol_safe for quartet skipping.
     const double tol_tiny = 0.03 * tol_safe;
     const double tol_q = 0.82 * tol_safe;
-    const double tol_p = 0.15 * tol_safe;
     const double ns2 = double(ns) * double(ns);
     const double tiny_q_cut = (0.5 * tol_tiny) / std::max(1e-300, 2.0 * ns2 * max_d * opt.q_global_max);
 
@@ -1809,32 +1836,26 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         }
     }
     const double tau_q_cert = lo;
+    const double M_cert = std::max(1.0, tol_safe / std::max(tau_q_cert, 1e-300));
+    const double prim_frac = opt.has_gen_ctr ? 0.08 : 0.22;
 
     if (screening_mode == 1) {
-        // Estimator 2 (Scheme 1 + 2): Statistical sqrt(M_cert) random-sign boundary accumulation.
-        // Prefactor 0.35 removes double-counted conservatism from M_cert's octave/symmetry upper
-        // bound and shell-block d_l1 norms so max|dK| lands at ~0.25..0.5 * tol (< tol).
-        const double M_cert = std::max(1.0, tol_safe / std::max(tau_q_cert, 1e-300));
-        const double M_stat = std::max(1.0, 0.35 * std::sqrt(M_cert));
+        // Pure statistical mode
+        const double M_stat = std::max(1.0, 0.45 * std::sqrt(M_cert));
         group_quota_out = tol_safe / M_stat;
-        prim_quota_out = 0.15 * group_quota_out;
+        prim_quota_out = (opt.has_gen_ctr ? 0.10 : 0.28) * group_quota_out;
     } else {
-        // Estimator 1: Strictly certified active-neighbor + exact-tail bound
-        group_quota_out = tau_q_cert;
-        const double surv_scale = 2.000002 * max_d * opt.q_global_max;
-        int max_deg_surv = 1;
-        for (int u = 0; u < ns; ++u) {
-            int deg_u = 0;
-            const uint32_t e0 = opt.shq_off[u], e_end = opt.shq_off[u + 1];
-            for (uint32_t ei = e0; ei < e_end; ++ei) {
-                if (opt.shq_edges[ei].Q * surv_scale <= tau_q_cert) break;
-                ++deg_u;
-            }
-            if (deg_u > max_deg_surv) max_deg_surv = deg_u;
+        // Default calibrated root-N mode with smooth sign-coherence fallback for high rho_pos
+        const double M_stat = std::max(1.0, 0.55 * std::sqrt(M_cert));
+        double M_eff = M_stat;
+        double pf = prim_frac;
+        if (rho_pos > 0.65 && M_cert > M_stat) {
+            const double t = std::min(1.0, (rho_pos - 0.65) / 0.30);
+            M_eff = M_stat * std::pow(M_cert / M_stat, t);
+            pf = prim_frac * (1.0 - t) + 0.05 * t;
         }
-        const double M_prim = std::max(2.0, std::min(opt.M_contrib,
-                                       2.0 * double(max_deg_surv) * double(max_deg_surv)));
-        prim_quota_out = tol_p / M_prim;
+        group_quota_out = tol_safe / M_eff;
+        prim_quota_out = pf * group_quota_out;
     }
 }
 

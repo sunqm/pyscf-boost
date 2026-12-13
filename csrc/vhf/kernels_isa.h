@@ -30,7 +30,7 @@ struct ClassKernels {
     Q1Fn q1_fn;
     AccumFn acc_fn;
     EvalFn ev_fn;
-    bool q1_is_rys; // true => outputs (a,b,c,d), false => outputs [e,0|f,0]
+    bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]
 };
 extern const ClassKernels kKernels[55];
 extern const SpAccumFn kSpAccumKernels[6];
@@ -61,7 +61,7 @@ struct ClassKernels {
     Q1Fn q1_fn;
     AccumFn acc_fn;
     EvalFn ev_fn;
-    bool q1_is_rys;
+    bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]
 };
 extern const ClassKernels kKernels[55];
 extern const SpAccumFn kSpAccumKernels[6];

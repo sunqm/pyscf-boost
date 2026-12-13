@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "pyscf-boost"
 dynamic = ["version"]
-description = "SIMD-accelerated extensions for PySCF"
+description = "High-performance acceleration plugin for PySCF"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ requires-python = ">=3.9"
 authors = [
     { name = "Qiming Sun" },
 ]
-keywords = ["pyscf", "quantum-chemistry", "hartree-fock", "simd", "avx2", "avx512"]
+keywords = ["pyscf", "quantum-chemistry", "simd", "avx2", "avx512"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",

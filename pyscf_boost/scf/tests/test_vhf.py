@@ -198,3 +198,14 @@ def test_smp_regimes_and_screening():
         assert np.max(np.abs(ks - k0)) <= tol
         assert st_s1.surviving_quartets == st_s4.surviving_quartets
         assert st_s4.surviving_quartets <= st_c1.surviving_quartets
+
+    # Verify rho_pos sign-coherence safeguard on adversarial all-positive |DM|
+    dm_pos = np.abs(dm)
+    k0_pos = get_k(mol, dm_pos, hermi=1, vhfopt=opt, direct_scf_tol=0.0)
+    for tol in (1e-9, 1e-11):
+        kc_pos, st_pos = get_k(mol, dm_pos, hermi=1, vhfopt=opt, direct_scf_tol=tol,
+                               screening='certified', return_stats=True)
+        _, st_sgn = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
+                          screening='certified', return_stats=True)
+        assert np.max(np.abs(kc_pos - k0_pos)) < tol
+        assert st_pos.surviving_quartets >= st_sgn.surviving_quartets

@@ -7,8 +7,8 @@ set(VHF_BASELINE_SRCS
 
 set(VHF_SHARED_AVX2_SRCS
   generated/special_tables.cpp
-  generated/hrr_sph.cpp
-  generated/k_contract_sph.cpp
+  hrr_sph.cpp
+  k_contract_sph.cpp
   driver_common.cpp
 )
 

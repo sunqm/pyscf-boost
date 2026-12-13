@@ -557,9 +557,10 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         return 0;
     }
 
-    std::vector<double> D_int, d_l1;
+    std::vector<double> D_int, d_frob;
     double W_max = 0.0;
-    jk::gather_dm_and_norms(opt, dm, n_dm, hermi, D_int, d_l1, W_max);
+    double rho_pos = 0.0;
+    jk::gather_dm_and_norms(opt, dm, n_dm, hermi, D_int, d_frob, W_max, rho_pos);
 
     int nthreads = (nthreads_req > 0) ? nthreads_req : omp_get_max_threads();
     if (n_groups < 24) {
@@ -568,10 +569,11 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         nthreads = std::min(nthreads, std::max(1, n_groups / 8));
     }
 
-    // Calibrate thread-count-invariant quartet & primitive quotas (mode 0 = certified, mode 1 = statistical)
+    // Calibrate thread-count-invariant quartet & primitive quotas
+    // (mode 0 = calibrated root-N with sign-coherence fallback, mode 1 = pure statistical)
     double group_quota = 0.0;
     double prim_quota = 0.0;
-    jk::calibrate_screening_quotas(opt, d_l1, hermi, tol, screening_mode, nthreads,
+    jk::calibrate_screening_quotas(opt, d_frob, hermi, tol, screening_mode, rho_pos, nthreads,
                                    group_quota, prim_quota);
     const size_t mat_elems = size_t(n_dm) * size_t(nao) * size_t(nao);
     const size_t replicated_bytes = size_t(nthreads) * mat_elems * sizeof(double);
@@ -592,39 +594,39 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         K_tls_ptrs[0] = K_main_ptr;
     }
 
-    // Precompute dense symmetric d_l1_sym[u * ns + v] for branchless L1-hot pair_d_factor,
+    // Precompute dense symmetric d_frob_sym[u * ns + v] for branchless L1-hot pair_d_factor,
     // and bra-local class-specific density bounds dm_max_by_l[u * 8 + l]
-    std::vector<double> d_l1_sym(size_t(ns) * size_t(ns));
+    std::vector<double> d_frob_sym(size_t(ns) * size_t(ns));
     if (hermi == 1) {
         for (int u = 0; u < ns; ++u) {
-            const double* tri_u = d_l1.data() + opt.tri_row[u];
-            double* row_u = d_l1_sym.data() + size_t(u) * ns;
+            const double* tri_u = d_frob.data() + opt.tri_row[u];
+            double* row_u = d_frob_sym.data() + size_t(u) * ns;
             for (int v = 0; v <= u; ++v) {
                 const double dv = tri_u[v];
                 row_u[v] = dv;
-                d_l1_sym[size_t(v) * ns + u] = dv;
+                d_frob_sym[size_t(v) * ns + u] = dv;
             }
         }
     } else {
         for (int u = 0; u < ns; ++u) {
-            double* row_u = d_l1_sym.data() + size_t(u) * ns;
+            double* row_u = d_frob_sym.data() + size_t(u) * ns;
             for (int v = 0; v <= u; ++v) {
-                const double dv = std::max(d_l1[size_t(u) * ns + v], d_l1[size_t(v) * ns + u]);
+                const double dv = std::max(d_frob[size_t(u) * ns + v], d_frob[size_t(v) * ns + u]);
                 row_u[v] = dv;
-                d_l1_sym[size_t(v) * ns + u] = dv;
+                d_frob_sym[size_t(v) * ns + u] = dv;
             }
         }
     }
-    const double* __restrict__ d_l1_sym_ptr = d_l1_sym.data();
+    const double* __restrict__ d_frob_sym_ptr = d_frob_sym.data();
 
     std::vector<double> dm_max_by_l(size_t(ns) * 8, 0.0);
-    auto get_d_l1 = [&](int u, int v) -> double {
-        return d_l1_sym_ptr[size_t(u) * ns + v];
+    auto get_d_frob = [&](int u, int v) -> double {
+        return d_frob_sym_ptr[size_t(u) * ns + v];
     };
     const double d_scale_fac = 2.0 * (1.0 + 1e-11);
     for (int u = 0; u < ns; ++u) {
         double* row = dm_max_by_l.data() + size_t(u) * 8;
-        const double* drow = d_l1_sym_ptr + size_t(u) * ns;
+        const double* drow = d_frob_sym_ptr + size_t(u) * ns;
         double mx_all = 0.0;
         for (int v = 0; v < ns; ++v) {
             const double ds = d_scale_fac * drow[v];
@@ -681,8 +683,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 for (int v = 0; v < ns; ++v) {
                     const double q_v = opt.q_shell_max[v];
                     if (q_v <= 0.0) continue;
-                    double dv = get_d_l1(u, v);
-                    if (hermi != 1) dv = std::max(dv, get_d_l1(v, u));
+                    double dv = get_d_frob(u, v);
+                    if (hermi != 1) dv = std::max(dv, get_d_frob(v, u));
                     const double ds = d_scale_fac * dv;
                     const double dqv = ds * q_v;
                     if (q_u * dqv > group_quota) {
@@ -733,8 +735,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
     const int n_tiles = (int)tiles.size();
 
     auto pair_d_factor = [&](int si, int sj, int sk, int sl, bool diag_abcd) -> double {
-        const double* ri = d_l1_sym_ptr + size_t(si) * ns;
-        const double* rj = d_l1_sym_ptr + size_t(sj) * ns;
+        const double* ri = d_frob_sym_ptr + size_t(si) * ns;
+        const double* rj = d_frob_sym_ptr + size_t(sj) * ns;
         const double mx = std::max(std::max(rj[sl], ri[sl]), std::max(rj[sk], ri[sk]));
         const bool any_diag = (si == sk || sj == sk || si == sl || sj == sl);
         return (any_diag && !diag_abcd ? 2.0 : 1.0) * mx * (1.0 + 1e-11);
@@ -756,8 +758,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 for (uint32_t b = t0; b < t1; ++b) {
                     const int v = opt.group_sh_ids[b];
                     if (u == v) overlap = true;
-                    mx = std::max(mx, get_d_l1(u, v));
-                    if (hermi != 1) mx = std::max(mx, get_d_l1(v, u));
+                    mx = std::max(mx, get_d_frob(u, v));
+                    if (hermi != 1) mx = std::max(mx, get_d_frob(v, u));
                 }
             }
             return (overlap ? 2.0 : 1.0) * mx * (1.0 + 1e-11);
@@ -1102,7 +1104,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 inq.cd_x = v_loadu(cdx); inq.cd_y = v_loadu(cdy); inq.cd_z = v_loadu(cdz);
 
                 const auto& kern = kKernels[cid];
-                const int elem_len = kern.q1_is_rys ? jk::kClassNabcd[cid] : jk::kClassNeNf[cid];
+                const int elem_len = kern.q1_out_abcd ? jk::kClassNabcd[cid] : jk::kClassNeNf[cid];
                 const int lstr = skewed_stride(elem_len);
                 kern.q1_fn(inq, sc.lane_arena.data(), lstr);
 
@@ -1110,7 +1112,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     const auto& gb = opt.groups_hot[sb.g_bra[l]];
                     const auto& gk = opt.groups_hot[sb.g_ket[l]];
                     const double* lane = sc.lane_arena.data() + size_t(l) * lstr;
-                    if (kern.q1_is_rys) {
+                    if (kern.q1_out_abcd) {
                         const bool diag_ab = (gb.si == gb.sj), diag_cd = (gk.si == gk.sj);
                         if (!opt.cart) {
                             const int nsa = jk::nsph(la), nsb = jk::nsph(lb), nsc = jk::nsph(lc), nsd = jk::nsph(ld);
@@ -2352,12 +2354,12 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             if (tol > 0.0 && B_max_row * opt.cls_suf_max_b[q_beg] * d_bra_row <= group_quota) return;
 
             const int si_ig = ghi.si, sj_ig = ghi.sj;
-            const double* d_row_i = (nm == 1) ? (d_l1_sym_ptr + size_t(si_ig) * ns) : nullptr;
-            const double* d_row_j = (nm == 1) ? (d_l1_sym_ptr + size_t(sj_ig) * ns) : nullptr;
+            const double* d_row_i = (nm == 1) ? (d_frob_sym_ptr + size_t(si_ig) * ns) : nullptr;
+            const double* d_row_j = (nm == 1) ? (d_frob_sym_ptr + size_t(sj_ig) * ns) : nullptr;
             const int si_gs = is_sp_head ? opt.groups_hot[gs_sib].si : 0;
             const int sj_gs = is_sp_head ? opt.groups_hot[gs_sib].sj : 0;
-            const double* d_row_s0 = is_sp_head ? (d_l1_sym_ptr + size_t(si_gs) * ns) : nullptr;
-            const double* d_row_s1 = is_sp_head ? (d_l1_sym_ptr + size_t(sj_gs) * ns) : nullptr;
+            const double* d_row_s0 = is_sp_head ? (d_frob_sym_ptr + size_t(si_gs) * ns) : nullptr;
+            const double* d_row_s1 = is_sp_head ? (d_frob_sym_ptr + size_t(sj_gs) * ns) : nullptr;
             const double B_gs = is_sp_head ? opt.groups_hot[gs_sib].shell_bound : 0.0;
 
             for (int jg = q_beg; jg < q_end; ++jg) {

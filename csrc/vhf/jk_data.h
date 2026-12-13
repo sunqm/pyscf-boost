@@ -267,11 +267,12 @@ extern const ContractKSphFn kContractKSphTable[55];
 
 // Entry / exit shared helpers in driver_common.cpp
 void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi,
-                         std::vector<double>& D_int, std::vector<double>& d_l1, double& W_max);
+                         std::vector<double>& D_int, std::vector<double>& d_frob,
+                         double& W_max, double& rho_pos);
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_l1,
-                                int hermi, double tol, int screening_mode, int nthreads,
-                                double& group_quota_out, double& prim_quota_out);
+void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_frob,
+                                int hermi, double tol, int screening_mode, double rho_pos,
+                                int nthreads, double& group_quota_out, double& prim_quota_out);
 
 void finalize_k_regime1(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,
                         std::vector<double*>& K_tls_ptrs, double* vk_out);

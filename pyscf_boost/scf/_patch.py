@@ -68,7 +68,7 @@ def _patched_scf_get_k(self, mol=None, dm=None, hermi=1, omega=None):
 
     cpu0 = (logger.process_clock(), logger.perf_counter())
     # Apply a 10x cushion to PySCF's per-quartet direct_scf_tol (default 1e-13 -> 1e-12)
-    # paired with the statistical 3*sqrt(M_unsigned) accumulation estimator.
+    # paired with statistical root-N accumulation scaling (0.45*sqrt(M_cert)) and Frobenius DM norms.
     tol = (10.0 * float(self.direct_scf_tol)) if self.direct_scf else 0.0
     opt = _get_or_cache_scf_opt(self, mol_eff, tol)
 
