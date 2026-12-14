@@ -76,3 +76,73 @@ A summary of the algorithmic, data-layout, SIMD, and parallelization techniques 
   - For symmetric density matrices when $d_r > d_c$, load $d_c$ contiguous rows of length $d_r$ from $D^T$ and transpose in registers instead of issuing $d_r$ strided `vgatherdpd` instructions (reducing $f$/$d$/$p$ gathers from 56/40/24 cache lines to 8).
   - Hoist lane coalescing and row pointers outside the inner scatter loop and accumulate with AVX-512 masked load/add/store.
 - **Select the reduction by memory use.** By default, use one private exchange matrix per thread for a single thread or when $N_{\mathrm{threads}} N_{\mathrm{DM}} N_{\mathrm{AO}}^2 \cdot 8$ fits in 512 MiB. Larger multi-thread jobs use a shared output. Each worker caches 2048 tiles of $8\times8$ doubles (1 MiB of values). Eviction and the final flush add each tile to the shared matrix under one of 4096 locks. A shell block can span several tiles in either dimension. Smaller tiles reduce the cost of writing sparsely touched regions, especially for localized density updates.
+
+---
+
+## 6. Rejected approaches and conditions for retrying them
+
+The timings below compare each experiment with the best implementation at that stage. They measure elapsed time on the stated workloads. A small speedup on one instruction set or density type often reversed elsewhere. See also the [J experiments](get_j.md#6-rejected-approaches-and-conditions-for-retrying-them) for shared Boys lookup and interpolation choices.
+
+Before repeating a trial, identify what changed in the algorithm, compiler, input distribution or accuracy requirement.
+
+### Correctness failures to guard against
+
+| Prototype | Failure and required check |
+|---|---|
+| Assume a shell block intersects at most two tiles per axis | The first $8\times8$ tile implementation saved 12.43% on 47 waters but failed a forced tiled test with an error of **0.0995**. A misaligned $13\times13$ spherical $i$-shell block can touch three tiles per axis. Keep the smaller tiles and visit every intersection. Force tiled execution on high-order shells even when automatic selection would use private matrices. |
+| Always reuse the output for the permuted density | Python tests passed, including `out=dm`. A native call with two densities and identical input and output pointers corrupted unread elements during permutation, giving an error of **9.14**. Keep separate storage for overlapping buffers and exercise the native entry point. |
+| Use a more aggressive mixed-sign screening coefficient | At `direct_scf_tol = 1e-13`, $c=0.025$ in $c\sqrt{M_{cert}}$ gave a maximum error of `9.00e-13` on 15 cases but `1.31e-12` on additional densities. The faster $0.04$ setting was superseded by $0.10$ for margin. Compare full, small-update and sign-coherent densities at the same API tolerance. |
+| Use the old J upward recurrence for all shared Boys orders | Eight matrix tests passed, but $F_{12}$ at $t=57.3916015625$ missed a high-precision reference by 15.59 ULP, exceeding the four-ULP target. Check individual function values at grid and tail transitions as well as complete matrices. |
+
+### Integral generation, contraction and scatter
+
+| Approach tried | What happened and when to reconsider |
+|---|---|
+| Use HGP for all AVX-512 classes of total order six | The generated library grew by 84 KiB without a repeatable gain on the core or extended cases. Select HGP or Rys per class, entry point and ISA. Include code size when comparing generated variants. |
+| Fuse the entire low-order path through exchange scatter | Fusing HGP, transfer and contraction for $(ps,ss)$ and $(pp,ss)$ cost 1.44%. The $(ss,ss)$, $(ps,ps)$ and $(ds,ss)$ trials showed no clear win. Moving the $pp$ transfer into scalar contraction cost 1.46%. Keep vector HRR even where the final K update is small. |
+| Extend direct updates beyond the selected small classes | Extending to 75 integrals for $(dp,ds)$, $(dd,ps)$ and $(fp,ps)$ added 36 KiB and cost 0.77%. Swapping bra and ket to reuse the direct kernel for $(ds,pp)$ and $(fs,pp)$ cost 1.93%. Test both orientations before expanding the current 49-integral coverage. |
+| Avoid partial SIMD flushes when fused $s/p$ families alternate | Scalar post-VRR for angular class `1110` and a second pending vector batch both lost on the extended eight-thread suite. Check complete calls when reducing flush counts. The extra state or scalar work can outweigh better lane occupancy. |
+| Batch all ket rows shorter than half a vector across bras | Time rose 2.02% and both thread counts regressed. General contractions must reapply bra weights. The useful special case bypasses the ket loop for a single survivor. |
+| Transpose ket weights for nine-component general contractions | Two weight vectors raised register demand and required extra horizontal sums. K took 0.86% longer. Hoisting broadcasts across all contraction branches also gave inconsistent results. |
+| Gather precomputed half inverse exponents during packing | Replacing reciprocal refinement gave no clear AVX-512 gain and cost 0.94% on AVX2. Broadcasting shared bras on AVX2 also failed to reproduce the AVX-512 benefit. |
+
+### Setup, screening and scheduling
+
+- **Transpose access.** Computing the norms of a density block and its transpose together helped zero-density tests but slowed tiled AVX2 exchange on antisymmetric inputs by 8.86% and 8.16% in reversed runs. Share the symmetric norm table while keeping row-wise traversal.
+- **Extra screening tests.** Trying the largest diagonal multiplier before computing the flags cost 1.21% on full densities and 0.98% on updates. Precomputing the pointwise maximum of two density rows traded a small AVX-512 gain for an AVX2 loss. Check the cost per candidate as well as surviving quartet counts.
+- **Finer calibration and smaller tasks.** Adding a fraction bit to the exponent histogram, assigning calibration rows exclusively to workers and reducing the largest dense tasks from 16 to eight shell groups all failed to show a consistent overall gain. These shell-group tasks are independent of the $8\times8$ output tiles.
+- **Compiler tuning.** Early AVX2-specific tuning improved AVX2 K but showed a small AVX-512 regression in the same library. A later comparison isolated a 3.28% AVX2 K gain from tuning alone, with a 0.85% AVX2 J penalty. This remains workload dependent. Compare both operators and ISAs with identical sources, reverse the run order and report ANO-RCC separately because it strongly affected the aggregate.
+
+### Other setup, screening and packing trials
+
+| Change tested | Evidence and decision |
+|---|---|
+| Defer the extended-precision square root or reserve all member and shell indices up front | Taking one root after the diagonal maximum cost 1.49% on Gly30 setup and saved 0.46% on 47 waters. Full reservation slowed every single-thread case, 1.13% overall. Time setup separately from warm calls. |
+| Compute diagonal flags independently or cache pointwise maxima of density rows | Independent comparisons cost 0.47% in a partly noisy run. Row maxima saved about 0.28% on AVX-512 and cost as much on AVX2, with extra thread-local storage. |
+| Scan the entire bra suffix for a single ket, bypass trimming with the smallest fused $s/p$ bound or compare a product before division | The suffix scan gained nothing on the extended suite and cost 0.32% on AVX2. The fused bypass was within noise. The extra product test cost 0.31% overall and 0.48% on AVX2. |
+| Hoist the cross-bra batching decision or use a two-survivor threshold alone | Hoisting traded a 1.25% loss on one thread for a 1.32% gain on eight in the pentamer. The threshold alone saved 0.53% initially but only 0.14–0.24% on reversal and regressed on AVX2. The retained singleton shortcut also eliminates the inner loop. |
+| Broadcast the packed bra before choosing a general-contraction branch | One thread saved 0.30% but eight lost 0.30%. Reversing the comparison confirmed the multithread loss. Keep the loads local to each branch. |
+
+### Kernel selection and numerical variants
+
+| Change tested | Evidence and decision |
+|---|---|
+| Replace batched AVX2 Rys class 1000 with HGP | Initially cost 0.46%. After scaled Boys evaluation and the degree-six grid landed, the same selection saved 0.81% and was retained. Revisit class choices when the underlying evaluator changes. |
+| Drop consecutive-lane detection, interleave $x,y$ scatter or update $(ps,ps)$ directly from nine components | The first two changes cost 0.33% and 0.28%. Direct component updates saved 0.30% initially but the interval crossed zero and the nine-case repeat cost 0.28%. Include mixed full and partial SIMD batches. |
+| Import J's single-line lookup, cutoff or denominator clamp wholesale | The low-order K lookup gave no reliable gain. A common cutoff saved 0.91% on K but cost 0.60% on J. The first clamp saved 1.80% on $s/p$ K but cost 0.74% on AVX2 J. The revised clamp preserved J diagonal weighting before interpolation. |
+| Round scaled powers before multiplying by one asymptotic coefficient or refine the scaled reciprocal directly | The first scheme passed 655,360 samples at 3.108 ULP but reached **4.346 ULP** on a larger sweep. The second showed no reliable aggregate benefit and cost 0.29% on AVX2 K. Include extreme arguments and mixed lanes. |
+| Estimate AVX2 grid indices early, use unsigned indices everywhere or estimate a Taylor coefficient from $F_6,F_7$ | The guarded reciprocal cost 0.57% on AVX2 K. Unsigned indices helped AVX2 but cost 0.36% on AVX-512 K. The coefficient estimate saved 0.14% on K but cost 0.54% on J. |
+| Split even and odd polynomial chains on both ISAs or only through order three | The first scheme helped AVX-512 but cost 1.03% on AVX2 J. Restricting the split to low orders cost 0.91% on J and 0.14% on K. Retain the full AVX-512 split. |
+| Tune all AVX2 objects including shared code, then only the K driver and kernels | AVX2 K saved 0.96% and 1.45% respectively. In the same builds AVX-512 K took 0.26% and 0.23% longer. Retest on the intended compiler and workload mix before choosing a default. |
+
+### What the removal tests established
+
+These tests measured the effect of temporarily removing existing optimizations. Each feature was restored after measurement.
+
+| Change tested | Evidence and decision |
+|---|---|
+| Common bra broadcast and HGP selections for low orders, order five and AVX2 class 1000 | Removing the HGP selections cost 0.85%, 0.69% and 0.84% respectively at eight threads on the affected ISA. The broadcast effect was smaller. |
+| Dense row binary search, high orders first, 16-group tasks, single-thread exception and calibration early exit | The first three helped ordinary multithread runs. The single-thread exception and early exit lacked reliable gains. Include small cc-pVQZ cases when changing task division. |
+| Quartet dispatch, direct updates for 35–49 integrals, strided bra transforms and direct lane loads | Removing the direct updates cost 2.16% on eight-thread AVX2. Removing strided transforms cost 1.10–1.66% across the two eight-thread ISA tests. Preserve the supported classes when testing extensions. |
+| Shared off-diagonal and diagonal $s/p$ updates, cached shell indices and combined removal of both updates | Shell-index caching had little timing effect. Removing both update shortcuts cost only 0.19–0.29% on ordinary cases but 2.60% on Gly30/STO-3G. |
+| Shared Boys arithmetic, loads, cutoffs, AVX2 indices, grid, cache lines and polynomial | K alone gave mixed evidence for the finer grid and trailing loads. Check J too. Removing the AVX-512 polynomial split cost 0.32% at eight threads and 1.01% at one. |
