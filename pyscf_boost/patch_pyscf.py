@@ -5,9 +5,11 @@ optimizations in the current process. Call ``disable()`` to revert them.
 """
 
 from .scf import _patch as _scf_patch
+from .dft import _patch as _dft_patch
 
 _PATCHES = (
     _scf_patch,
+    _dft_patch,
 )
 
 

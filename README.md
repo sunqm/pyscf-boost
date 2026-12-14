@@ -46,3 +46,12 @@ from pyscf_boost.scf.vhf import get_k
 
 vk = get_k(mol, dm, hermi=1)
 ```
+
+### Molecular DFT
+
+The automatic patch accelerates original Becke partitioning, orders the default
+grid along a Hilbert curve, and integrates real Hermitian ground-state RKS and
+UKS densities for GGA and kinetic-energy-density meta-GGA functionals. It uses
+PySCF's functional evaluator. Grid order changes, so compare grid values by
+coordinate. Use single-threaded BLAS with OpenMP for the compact contractions.
+See the [XC plan and measurements](docs/dft/xc_optimization_plan.md).

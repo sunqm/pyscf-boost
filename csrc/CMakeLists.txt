@@ -19,3 +19,4 @@ else()
 endif()
 
 add_subdirectory(vhf)
+add_subdirectory(dft)
