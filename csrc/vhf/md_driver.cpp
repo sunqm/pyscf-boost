@@ -414,45 +414,50 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 }
                 int l1 = pairs[stop-1].l;
                 size_t stride = next - offset;
-                std::fill_n(ket_j, stride*nthreads, v_zero());
                 int blocks = (nactive-begin-1)/block_size + 1;
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic)
-                for (int block = 0; block < blocks; ++block) {
-                        int start = begin + (nthreads > 1 ? blocks-1-block : block) * block_size;
+#pragma omp parallel num_threads(nthreads)
+                {
                         int tid = omp_get_thread_num();
-                        int end = std::min(start + block_size, nactive);
-                        for (int l = l0; l <= std::min(l1, int(pairs[end-1].l)); ++l) {
-                                PairGroup *g = groups + l;
-                                int base = std::max(begin - g->start, 0);
-                                int limit = stop - g->start;
-                                Vec *ket = g->data + base/kSimdW*(g->nf+4);
-                                Vec *out = ket_j + tid*stride + (g->offset + base/kSimdW*g->nf - offset);
-                                const int *targets = ends + 2*l*width;
-                                for (int i = std::max(start, g->start); i < end; ++i) {
-                                        MDPair *p = pairs + i;
-                                        int last = i - g->start;
-                                        int to_ket = p->dbin < first ? 0 : targets[width + p->dbin-first];
-                                        int to_bra = targets[p->bin-first];
-                                        int lo = std::min(std::min(last+1, limit), std::max(to_ket, to_bra));
-                                        if (lo > base)
-                                                MD_j_row(p, l, lo-base, last-base, to_bra-base, to_ket-base,
-                                                         ket, out, rho, jvec,
-                                                         buf+tid*scratch, groups[p->l].index[l]);
+                        // Only actual team members initialize a slice.
+                        const int team = omp_get_num_threads();
+                        std::fill_n(ket_j + tid*stride, stride, v_zero());
+#pragma omp for schedule(dynamic)
+                        for (int block = 0; block < blocks; ++block) {
+                                int start = begin + (team > 1 ? blocks-1-block : block) * block_size;
+                                int end = std::min(start + block_size, nactive);
+                                for (int l = l0; l <= std::min(l1, int(pairs[end-1].l)); ++l) {
+                                        PairGroup *g = groups + l;
+                                        int base = std::max(begin - g->start, 0);
+                                        int limit = stop - g->start;
+                                        Vec *ket = g->data + base/kSimdW*(g->nf+4);
+                                        Vec *out = ket_j + tid*stride + (g->offset + base/kSimdW*g->nf - offset);
+                                        const int *targets = ends + 2*l*width;
+                                        for (int i = std::max(start, g->start); i < end; ++i) {
+                                                MDPair *p = pairs + i;
+                                                int last = i - g->start;
+                                                int to_ket = p->dbin < first ? 0 : targets[width + p->dbin-first];
+                                                int to_bra = targets[p->bin-first];
+                                                int lo = std::min(std::min(last+1, limit), std::max(to_ket, to_bra));
+                                                if (lo > base)
+                                                        MD_j_row(p, l, lo-base, last-base, to_bra-base, to_ket-base,
+                                                                 ket, out, rho, jvec,
+                                                                 buf+tid*scratch, groups[p->l].index[l]);
+                                        }
                                 }
                         }
-                }
 
-                // Triangular order guarantees no later tile updates these rows.
-#pragma omp parallel for num_threads(nthreads) schedule(static)
-                for (int i = begin; i < stop; ++i) {
-                        MDPair *p = pairs + i;
-                        PairGroup *g = groups + p->l;
-                        int j = i - g->start;
-                        Vec *src = ket_j + (g->offset + j/kSimdW*g->nf - offset);
-                        for (int k = 0; k < g->nf; ++k) {
-                                double sum = 0.;
-                                for (int t = 0; t < nthreads; ++t) sum += src[k+t*stride][j%kSimdW];
-                                jvec[p->loc+k] = (jvec[p->loc+k] + g->sign[k]*sum) * p->scale;
+                        // Triangular order guarantees no later tile updates these rows.
+#pragma omp for schedule(static)
+                        for (int i = begin; i < stop; ++i) {
+                                MDPair *p = pairs + i;
+                                PairGroup *g = groups + p->l;
+                                int j = i - g->start;
+                                Vec *src = ket_j + (g->offset + j/kSimdW*g->nf - offset);
+                                for (int k = 0; k < g->nf; ++k) {
+                                        double sum = 0.;
+                                        for (int t = 0; t < team; ++t) sum += src[k+t*stride][j%kSimdW];
+                                        jvec[p->loc+k] = (jvec[p->loc+k] + g->sign[k]*sum) * p->scale;
+                                }
                         }
                 }
                 begin = stop;
