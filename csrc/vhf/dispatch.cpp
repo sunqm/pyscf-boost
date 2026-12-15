@@ -11,20 +11,23 @@
 
 extern "C" {
 
-JK_EXPORT int jk_has_supported_isa() {
-    return pyscf_boost::detect_host_isa() > 0 ? 1 : 0;
-}
+using BuildJ = int(double*, double*, int*, double*, double, int*, int, double*, int,
+                   jk::DirectJKOpt*);
+BuildJ md_build_j_avx2, md_build_j_avx512;
 
-JK_EXPORT int jk_active_isa() {
-    return pyscf_boost::detect_host_isa();
+JK_EXPORT int jk_build_j(double* vj, double* dm, int* ao_loc, double* c2s_norm,
+                         double tol, int* bas, int nbas, double* env, int nthreads,
+                         jk::DirectJKOpt* opt) {
+    const int isa = boost_get_isa();
+    auto build = isa == 2 ? md_build_j_avx512 : md_build_j_avx2;
+    return build(vj, dm, ao_loc, c2s_norm, tol, bas, nbas, env, nthreads, opt);
 }
 
 JK_EXPORT void* jk_create_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                                  int nenv, const double* env, int cart,
                                  size_t l2_bytes_override, int enable_sp_fusion,
-                                 int enable_spatial_sort, int requested_isa) {
-    int isa = pyscf_boost::resolve_isa(requested_isa);
-    if (isa <= 0) return nullptr;
+                                 int enable_spatial_sort) {
+    const int isa = boost_get_isa();
     size_t l2_bytes = l2_bytes_override;
     if (l2_bytes == 0) {
         l2_bytes = (isa == 2) ? (1024u * 1024u) : (256u * 1024u);
@@ -53,19 +56,17 @@ JK_EXPORT void jk_inspect_vhfopt(void* opt_ptr, int* out_nshells, int* out_ngrou
 
 JK_EXPORT int jk_build_k(void* opt_ptr, const double* dm, double* vk,
                          int n_dm, int nao, int hermi, double tol, int screening_mode,
-                         int nthreads, int regime_override, int requested_isa,
+                         int nthreads, int regime_override,
                          jk::JKStats* stats) {
     auto* opt = static_cast<jk::DirectJKOpt*>(opt_ptr);
     if (!opt) return -1;
-    int isa = pyscf_boost::resolve_isa(requested_isa);
+    const int isa = boost_get_isa();
     if (isa == 2) {
         return jk::run_build_k_avx512(*opt, dm, vk, n_dm, nao, hermi, tol, screening_mode,
                                       nthreads, regime_override, stats);
-    } else if (isa == 1) {
-        return jk::run_build_k_avx2(*opt, dm, vk, n_dm, nao, hermi, tol, screening_mode,
-                                    nthreads, regime_override, stats);
     }
-    return -2;
+    return jk::run_build_k_avx2(*opt, dm, vk, n_dm, nao, hermi, tol, screening_mode,
+                                nthreads, regime_override, stats);
 }
 
 } // extern "C"

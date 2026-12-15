@@ -14,12 +14,6 @@ constexpr int CGTO = 56; // libcgto grid and primitive strides
 constexpr int M = 32; // one libcgto call
 static_assert(B % M == 0 && M <= CGTO);
 
-// ABI of PySCF's grid_ao_drv.h and grid_ao_drv.c.
-using Eval = void (*)(double*,double*,double*,double*,double*,double*,double*,
-                      int,int,int,size_t,size_t,size_t);
-using Exp = int (*)(double*,double*,double*,double*,int,int,int,size_t,double);
-using Spherical = double *(*)(double*,double*,int,int,int);
-
 // A shell that fails even against the strongest partner contributes to
 // neither density nor matrix. Keep only a threshold and width per panel.
 extern "C" void DFT_KERNEL(widths)(int nb, int nbas, int bins, const int *loc,
@@ -37,12 +31,13 @@ extern "C" void DFT_KERNEL(widths)(int nb, int nbas, int bins, const int *loc,
     }
 }
 
+extern "C" int DFT_KERNEL(gaussian)(double*,double*,double*,double*,int,int,int,size_t,double);
 extern "C" void DFT_KERNEL(spherical)(double*,int,int,int,const double*,const double*,
                                       const double*,int,int,double,double*);
 
 // Process active shells in atom order. Write AOs in descending bin order,
 // so all eligible partners form a prefix of each row.
-static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval, Exp exp,
+static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
                        int nbas, int *atm, int *bas, double *env, int *loc,
                        double *coords, uint8_t *mask, int *lowest, int *index,
                        uint8_t *label, double *ao, vector<double> &cart, bool meta) {
@@ -103,7 +98,7 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval, Exp exp,
             alignas(64) double slice[3*CGTO];
             for (int d=0; d<3; ++d)
                 std::copy_n(xyz+d*B+t*M,M,slice+d*CGTO);
-            exp(prim,slice,alpha,coeff,l,np,nc,M,factor(l));
+            DFT_KERNEL(gaussian)(prim,slice,alpha,coeff,l,np,nc,M,factor(l));
             eval(target+t*M,r,prim,slice,alpha,coeff,env,l,np,nc,convert || meta ? nc*m : n,B,M);
         }
         if (convert) {
@@ -188,11 +183,6 @@ extern "C" void DFT_KERNEL(finish_v)(int nbas, int copies, const int *loc, const
         }
     }
 }
-
-using LDA = void (*)(const void*,size_t,const double*,double*,double*);
-using GGA = void (*)(const void*,size_t,const double*,const double*,double*,double*,double*);
-using MGGA = void (*)(const void*,size_t,const double*,const double*,const double*,
-                       const double*,double*,double*,double*,double*,double*);
 
 extern "C" int DFT_KERNEL(pbe)(int, double, const double *, const double *, double *, int);
 
@@ -383,7 +373,7 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                          const int *widths, int local_id,
                          int ns, int dbins, int vbins, double scale, int max_width, double *dms,
                          double *rho, double *vs, Spherical c2s, Factor factor,
-                         Eval eval, Exp exp, int nbas, int *atm, int *bas, double *env,
+                         Eval eval, int nbas, int *atm, int *bas, double *env,
                          int *loc, double *coords, uint8_t *mask, int *lowest,
                          LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
                          const int *nvar, const double *fac,
@@ -395,7 +385,7 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
     // Leave 10 bins of margin when trimming small D coefficients. Discounting
     // these terms too early distorts density derivatives in diffuse tails.
     constexpr int trim_margin=10;
-    // A zero scale disables coefficient trimming on PySCF's 56-point blocks.
+    // A zero scale disables coefficient trimming for strongly imbalanced densities.
     if (scale>0.)
         for (int t=std::max(dbins,0); t<=510; ++t)
             threshold[t]=std::exp((dbins-trim_margin-1-t)/scale);
@@ -414,7 +404,7 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
         double *ao=reinterpret_cast<double *>((uintptr_t(panel.data())+63) & ~uintptr_t(63));
 #pragma omp for schedule(dynamic,4)
         for (int b=0; b<nb; ++b) {
-            eval_panel(b,c2s,factor,eval,exp,nbas,atm,bas,env,loc,coords,mask,
+            eval_panel(b,c2s,factor,eval,nbas,atm,bas,env,loc,coords,mask,
                        lowest,index.data(),label.data(),ao,cart,nc==5);
             alignas(64) double den[10*B]={}, wv[10*B]={};
             int prefix=0, ldb=0;

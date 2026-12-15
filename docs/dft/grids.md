@@ -2,11 +2,24 @@
 
 The native molecular grid builder orders points by spatial proximity **before** evaluating the Becke partition. Each 64-point panel can then share a small set of nearby atoms. Most distant atom products terminate early. The builder packs the surviving points directly into the layout used by `nr_rks` and `nr_uks` and computes their shell screening labels once per geometry.
 
-The [Python driver](../../pyscf_boost/dft/_patch.py) prepares quadrature rules and selects the supported path. The [C++ kernels](../../csrc/dft/grids.cpp) implement ordering, partitioning, compaction and shell screening with OpenMP and AVX2 or AVX-512. Unsupported partition schemes, overridden partition functions and unsorted grid builds use the PySCF build path.
+The [Python driver](../../pyscf_boost/dft/gen_grid.py) prepares quadrature rules and selects the supported path. The [C++ kernels](../../csrc/dft/grids.cpp) implement ordering, partitioning, compaction and shell screening with OpenMP and AVX2 or AVX-512. Unsupported partition schemes, overridden partition functions and unsorted grid builds use the PySCF build path.
 
 ## End-to-end grid setup
 
-The baseline evaluates every atom pair, sorts the resulting grid by 16-bit-per-axis Hilbert keys and prepares shell masks and packed panels separately. The optimized path uses 10 bits per axis, screened partitioning and direct panel construction. Both timings include the geometry preparation needed for the first integration call.
+### Production defaults compared with unpatched PySCF
+
+| System | Threads | PySCF (ms) | Native (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| Penicillin V / def2-SVP | 1 | 5,536.2 | 305.7 | 18.11× |
+| Penicillin V / def2-SVP | 4 | 4,189.9 | 81.8 | 51.25× |
+| Water pentamer / cc-pVTZ | 1 | 1,366.1 | 53.1 | 25.74× |
+| Water pentamer / cc-pVTZ | 4 | 1,251.7 | 16.0 | 78.47× |
+
+These are median wall times for three fresh builds per implementation, alternating execution order. Both used `with_non0tab=True`, `(99, 590)`, NWChem pruning, Treutler radius adjustment and single-threaded BLAS. The AVX-512 native builder used the production denominator tolerances of `1e-15 / 1e-12`. PySCF prepares its conventional mask and padded point list. The native builder prepares only the active panels, shell labels and overlap data consumed by patched NumInt. These ratios apply to grid setup alone.
+
+### Comparison with the previous plugin
+
+The previous pyscf-boost implementation (`76c7a39`) evaluates every atom pair, sorts the resulting grid by 16-bit-per-axis Hilbert keys and prepares shell masks and packed panels separately. The optimized path uses 10 bits per axis, screened partitioning and direct panel construction. Both timings include the geometry preparation needed for the first integration call.
 
 | System | Threads | Dense partition, sort afterward (ms) | Sort first, screen and pack (ms) | Speedup |
 |---|---:|---:|---:|---:|
@@ -17,9 +30,9 @@ The baseline evaluates every atom pair, sorts the resulting grid by 16-bit-per-a
 | Water pentamer / cc-pVTZ | 1 | 307.514 | 52.554 | 5.85× |
 | Water pentamer / cc-pVTZ | 8 | 177.969 | 9.867 | 18.04× |
 
-Across penicillin V and Water47 at one and eight threads, the geometric mean speedup was **11.92×**. The pentamer exercises the small dense kernel. This comparison used absolute and relative screening tolerances of `1e-13 / 1e-10`. The [tolerance comparison](#choosing-the-screening-tolerances) gives the accuracy and setup cost of the production defaults, `1e-15 / 1e-12`.
+Across penicillin V and Water47 at one and eight threads, the geometric mean speedup was **11.92×**. The pentamer exercises the small dense kernel. These plugin benchmarks used looser screening than the [production measurements](#accuracy-at-production-tolerances).
 
-The table reports medians of six paired AVX-512 runs on an Intel Core i9-7940X with `(99, 590)` grids, NWChem pruning and Treutler radius adjustment. One thread used core 13 and eight threads used cores 6–13. BLAS used one thread. Individual optimizations below were measured against their own baselines. Their percentage changes do not add up to the combined speedup.
+The table reports medians of six paired AVX-512 runs with `(99, 590)` grids, NWChem pruning and Treutler radius adjustment. BLAS used one thread. Individual optimizations below were measured against their own baselines. Their percentage changes do not add up to the combined speedup.
 
 ---
 
@@ -51,7 +64,9 @@ For up to 16 atoms, `becke_panel_small_simd` evaluates every unordered pair. Com
 4. **Complete surviving products.** Evaluate mutual pairs in the active list. For lists longer than 16, test for further exclusions during this step. Finish surviving products against initially discarded atoms, checking the allowance after batches of eight interactions. Dropping $P_j$ from the denominator still leaves $s_{ij}$ in every surviving $P_i$.
 5. **Normalize once.** Add the completed surviving products to $\sigma$ and divide the volume-weighted owner product by this retained denominator.
 
-On Water47, the first six products need 825 of the 9,870 possible atom pairs. At `1e-13 / 1e-10`, all stages together averaged 1,167 pair evaluations per point. Penicillin V averaged 300 of 861. In single-thread Water47 profiles, the partition stage fell from 34.60 s to 2.43 s with ordering, screening and SIMD improvements combined. The work saved depends on geometry and the tolerances. The worst case still visits every pair.
+On Water47, the first six products need 825 of the 9,870 possible atom pairs. The work saved depends on geometry and the tolerances. The worst case still visits every pair.
+
+In the plugin comparison with looser screening, all stages together averaged 1,167 pair evaluations per point on Water47 and 300 of 861 on penicillin V. In single-thread Water47 profiles, ordering, screening and SIMD improvements together reduced partition time from 34.60 s to 2.43 s.
 
 ### Cumulative error bound and sign
 
@@ -71,20 +86,18 @@ $$
 
 The relative limit controls when $U\le10^{-3}$. Omitting a positive contribution increases the weight magnitude for either sign of volume. For positive volumes the errors therefore accumulate. These bounds cover denominator omission alone. Floating-point differences in distances, switches and product order also contribute to comparisons with PySCF. The resulting change in integrated density is $\sum_g\rho_g\,\Delta w_g$ for fixed densities and coordinates.
 
-### Choosing the screening tolerances
+### Accuracy at production tolerances
 
-A comparison of 20 tolerance pairs held the six nearby atoms, 10-bit ordering and AVX-512 distance calculation fixed. The table gives median setup times from four alternating single-thread runs per setting. RMS error uses coordinate-matched physical weights against unpatched PySCF. Signed error sums the pointwise differences from full denominator evaluation using the same distance kernel, before the integration filter.
+With an absolute tolerance of `1e-15` and a relative tolerance of `1e-12`, the accumulated weight bias was positive on both systems. The signed sum isolates denominator screening by comparing weights before filtering against full denominator evaluation with the same distance kernel. The RMS error compares physical weights with unpatched PySCF at matching coordinates. Setup times are medians of four single-thread AVX-512 runs.
 
-| System | Absolute / relative | RMS vs PySCF | Signed sum vs full denominator | Setup (ms) |
-|---|---|---:|---:|---:|
-| Penicillin V | `1e-13 / 1e-10` | 7.130e-15 | +2.032e-9 | 292.8 |
-| Penicillin V | `1e-14 / 1e-11` | 1.709e-15 | +2.066e-10 | 297.9 |
-| Penicillin V | **`1e-15 / 1e-12`** | **1.561e-15** | **+2.098e-11** | **302.6** |
-| Water47 | `1e-13 / 1e-10` | 6.080e-15 | +5.781e-9 | 2,785.1 |
-| Water47 | `1e-14 / 1e-11` | 8.853e-16 | +6.086e-10 | 2,871.6 |
-| Water47 | **`1e-15 / 1e-12`** | **6.374e-16** | **+6.328e-11** | **2,970.8** |
+| System | RMS vs PySCF | Signed sum vs full denominator | Setup (ms) |
+|---|---:|---:|---:|
+| Penicillin V | 1.561e-15 | +2.098e-11 | 302.6 |
+| Water47 | 6.374e-16 | +6.328e-11 | 2,970.8 |
 
-Tightening the tolerances from `1e-13 / 1e-10` to `1e-15 / 1e-12` reduced the accumulated bias by roughly two orders of magnitude. Setup time increased **3.4% on penicillin V and 6.7% on Water47**. Both RMS errors were within 1% of the lowest values observed in the search. One-thread checks on AVX2 and AVX-512 covered all physical weights and the packed active grids.
+One and four threads produced byte-identical packed coordinates, weights and shell labels on both systems within each ISA. The four-thread standalone partition matched every physical coordinate from PySCF exactly on AVX2 and AVX-512. Every weight difference was below `1e-12 + 1e-13 * abs(w_ref)`.
+
+This comparison covers the default radial rule. The nondefault `radi.becke` rule is outside the supported scope. It can give very large volumes far from the nuclei. On water with `(12, 50)`, ten weights exceeded that comparison tolerance, including a difference of `3.94e-12` at a radius of about 38 bohr. This three-atom case evaluates all atom pairs, so denominator screening does not explain the difference.
 
 ---
 
@@ -92,7 +105,7 @@ Tightening the tolerances from `1e-13 / 1e-10` to `1e-15 / 1e-12` reduced the ac
 
 - **Reuse atom-pair coefficients.** Compute the Treutler or Becke radius adjustment table once. Fold the inverse interatomic distance, radius adjustment and polynomial scaling into three coefficients per ordered pair. Evaluate the adjusted distance as a quadratic in the difference of the two point-to-atom distances. Precomputing this quadratic reduced setup time by 1.60%.
 - **Shorten the switch calculation.** With the adjusted distance scaled by $1/\sqrt{2}$, apply $u\leftarrow u(1.5-u^2)$ three times. Use fused multiply-add instructions for the quadratic and cubic steps and a fused negative multiply-add for $P_j\leftarrow P_j-P_j s_{ij}$.
-- **Keep nearby atoms in registers.** Process two SIMD vectors together, covering 16 points on AVX-512 or eight on AVX2. The six initial atoms fit two passes of three on AVX-512 and three passes of two on AVX2. Interleave independent distance and switch calculations. AVX-512 refines a masked reciprocal-square-root estimate with a cubic residual polynomial. AVX2 uses hardware square root. Switching AVX-512 to hardware square root increased setup time by 10.8% at `1e-13 / 1e-10`.
+- **Keep nearby atoms in registers.** Process two SIMD vectors together, covering 16 points on AVX-512 or eight on AVX2. The six initial atoms fit two passes of three on AVX-512 and three passes of two on AVX2. Interleave independent distance and switch calculations. AVX-512 refines a masked reciprocal-square-root estimate with a cubic residual polynomial. AVX2 uses hardware square root. In a separate benchmark with looser screening, switching AVX-512 to hardware square root increased setup time by 10.8%.
 - **Adapt to SIMD occupancy.** Vectorize the allowance and normalization when the whole group belongs to the first selected atom. During the final interactions, stop updating a vector when every lane fits its allowance and none needs the owner product.
 - **Schedule by panel.** Assign chunks of 16 panels dynamically to balance unequal numbers of surviving products. Each OpenMP worker reuses private distance and product arrays, atom lists and coordinate buffers. This keeps intermediate products local to a panel and avoids a molecule-wide array of distances for every grid point. Shell screening uses a static schedule over the compacted panels.
 
@@ -103,7 +116,13 @@ Tightening the tolerances from `1e-13 / 1e-10` to `1e-15 / 1e-12` reduced the ac
 - **Preserve the integration cutoff.** Keep points with $|w|>\min(10^{-20},\mathrm{grids.cutoff}/N_{\rm physical})$. Once a retained point is known in a chunk, an upper bound on the owner weight can retire small points early. If every point falls below the cutoff, retain the entire grid. This filter is separate from the denominator allowance.
 - **Pack directly into 64-point panels.** Write survivors into separate coordinate rows in `(n_panels, 3, 64)` storage, compact the ranges in place and repeat the last coordinate in unused lanes. Parallel moves cover only the space already freed. The active weight count excludes padding.
 - **Compute shell labels once.** Group consecutive shells by atomic center. Precompute shell bounds from exponents, contraction coefficients, normalization and angular momentum. Compute minimum squared distances to 16 centers at a time, reject distant centers and shells, and share a logarithm across surviving shells at a center. Generate the 64-point labels directly, eliminating the intermediate 56-point PySCF mask. The combined changes to mask preparation reduced single-thread Water47 time from 5.25 s to 0.21 s. Batching 16 centers alone reduced single-thread Water47 shell screening from 226 to 194 ms in a separate comparison.
-- **Reuse geometry across density updates.** Cache the packed grid, shell labels, overlap conditions and geometry-dependent pair masks. Native coordinates are read-only. Replacing coordinates invalidates the cache. A change in the numerical integration cutoff can reuse the raw overlap conditions to rebuild the pair mask.
+- **Reuse geometry across density updates.** Cache the packed grid, shell labels, overlap conditions and geometry-dependent pair masks. Native coordinates are read-only. Rebuilding or pruning the grid invalidates the cache. A change in the numerical integration cutoff can reuse the raw overlap conditions to rebuild the pair mask.
+
+### Native grid contract
+
+The native builder stores read-only coordinates in `_panels` with shape `(n_panels, 3, 64)`. Native NumInt and density pruning use these panels directly. On first access, the `coords` property transposes and flattens the panels into a read-only `(size, 3)` array in weight order, excluding padding. It caches this array until coordinates change. Reading `coords` can therefore allocate a second copy. Assigning to `coords` raises `AttributeError` on native grids. Use `reset()` or `build()` to replace the grid.
+
+Native grids use 64-point shell labels even when built with `with_non0tab=True`. Calling `make_mask` on packed grids raises `NotImplementedError`. The fields `non0tab`, `screen_index`, `atm_idx` and `quadrature_weights` remain unset. The point list alone cannot supply the generating atom or its original quadrature volume for grid-response calculations.
 
 ### How panel layout affects integration
 
@@ -113,7 +132,7 @@ Compact panels let the integrator skip zero shells, group active AOs by screenin
 
 `get_partition` returns every physical point in atom order without the integration cutoff. For larger systems, borrow the output $x$ column for the permutation, scatter weights back to atom order and stream the three coordinate columns afterward. The small dense path needs no spatial sort.
 
-For Water47 at `1e-13 / 1e-10`, the standalone call was 12.10× faster at one thread and 13.41× faster at eight threads than the dense implementation with Python array assembly. These timings exclude atomic table generation. The native grid builder performs partitioning internally, so the standalone time is a separate measurement.
+In a Water47 benchmark with looser screening, the standalone call was 12.10× faster at one thread and 13.41× faster at eight threads than the dense implementation with Python array assembly. These timings exclude atomic table generation. The native grid builder performs partitioning internally, so the standalone time is a separate measurement.
 
 ---
 
@@ -156,15 +175,15 @@ Repeated comparisons of the same build differed by 0.49–0.79% overall. Treat s
 | Vectorize both budgets unconditionally | The general version slowed both Water47 cases. Restricting the fast path to groups with a common first owner allows contiguous numerator loads and avoids per-lane owner bookkeeping. |
 | Rearrange the cubic, replace two divisions with one or interleave distances and products | No repeatable full-build gain. One polynomial rearrangement moved 1,033 Water47 points across the filter. Check endpoint behavior and active membership even when all weights pass tolerance. |
 | Add another square root refinement | A squared-residual correction increased the fraction of correctly rounded distances but cost 0.96% overall. Both versions stayed within one ulp on the sampled inputs. Check weight-cutoff crossings as well as distance accuracy. |
-| Replace the AVX-512 square root approximation or evaluate all denominator terms | At `1e-13 / 1e-10`, full denominator evaluation took 3.48× as long as screened setup. Combining full evaluation with hardware square root took 3.58× as long. Keep the full calculation as a numerical reference. |
+| Replace the AVX-512 square root approximation or evaluate all denominator terms | In a benchmark with looser screening, full denominator evaluation took 3.48× as long as screened setup. Combining full evaluation with hardware square root took 3.58× as long. Keep the full calculation as a numerical reference. |
 
 ### Corrections for accumulated bias
 
-These comparisons used `1e-13 / 1e-10` to amplify the screening error. The signed sums below use full denominator evaluation as the reference. Randomized results for a single seed can be misleading, so the sampling tests also measured the distribution over 128 seeds.
+These tests deliberately relaxed the screening tolerances to amplify the error. The signed sums below use full denominator evaluation as the reference. Randomized results for a single seed can be misleading, so the sampling tests also measured the distribution over 128 seeds.
 
 | Change tested | Evidence and decision |
 |---|---|
 | Add half the sum of discarded upper bounds to the denominator | Setup time barely changed, but the bias reversed to −1.787e-9 on penicillin and −1.907e-8 on Water47. The latter exceeds the original bias magnitude by 3.3×. A partial product can greatly exceed its final value. |
 | Refine the midpoint with more switching factors | Four additional factors reduced the penicillin bias to −1.338e-10 but left −7.452e-9 on Water47 and added 23% and 35% to setup. Even eight factors left −5.968e-9 on Water47. A useful estimator must work across molecular sizes. |
 | Randomly recompute the full weight and scale the correction by the inverse sampling probability | Sampling one point in 16 gave mean signed sums of −5.01e-13 and −2.69e-12 across 128 seeds. Individual sampled errors can grow 15×. For the timed seed, 204 penicillin and 485 Water47 points exceeded the PySCF comparison tolerance. Independent sampling triggered full work in about 64% of SIMD blocks. |
-| Sample whole 16-point blocks | Sampling one block in 16 added 11% and 44% to setup and still amplified individual errors. Sampling half the blocks preserved pointwise error magnitudes before filtering but added 83% and 339%. Prefer deterministic tighter tolerances when pointwise accuracy and reproducibility matter. |
+| Sample whole 16-point blocks | Sampling one block in 16 added 11% and 44% to setup and still amplified individual errors. Sampling half the blocks preserved pointwise error magnitudes before filtering but added 83% and 339%. Production screening stays deterministic to preserve pointwise accuracy and reproducibility. |

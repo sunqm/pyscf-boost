@@ -86,8 +86,10 @@ static void make_index(uint16_t *idx, int a, int b)
 
 #ifdef __AVX512F__
 #define md_build_j md_build_j_avx512
+#else
+#define md_build_j md_build_j_avx2
 #endif
-extern "C" __attribute__((visibility("default")))
+extern "C"
 int md_build_j(double *vj, double *dm, int *ao_loc,
                double *c2s_norm, double tol, int *bas, int nbas, double *env, int nthreads, jk::DirectJKOpt *opt) try
 {

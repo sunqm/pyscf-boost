@@ -6,7 +6,7 @@ A performance plugin for [PySCF](https://pyscf.org/) that accelerates computatio
 
 - Python >= 3.9
 - `numpy`, `pyscf`
-- x86-64 CPU with `AVX2`, `FMA3`, and `BMI2`, `AVX-512`(used automatically when available)
+- x86-64 CPU with `AVX2` and `FMA3`. AVX-512 is selected automatically when available.
 - Building from source requires a C++17 compiler with OpenMP support and CMake >= 3.15
 
 ## Installation
@@ -37,7 +37,26 @@ mf.max_memory = 0  # direct SCF
 mf.kernel()
 ```
 
-Importing `pyscf_boost` by itself has no side effects. You can revert patches at any time via `pyscf_boost.patch_pyscf.disable()`.
+You can revert patches at any time via `pyscf_boost.patch_pyscf.disable()`.
+
+### CPU instruction set
+
+Importing `pyscf_boost` selects the best supported ISA in `libcommon_boost`.
+J/K and DFT share this setting. Import raises `RuntimeError` on an unsupported CPU.
+PySCF patching remains opt-in. Use the process-wide setter
+between calculations, before starting worker threads.
+
+```python
+from pyscf_boost import get_isa, set_isa
+
+print(get_isa())       # 'avx512' or 'avx2'
+set_isa('avx2')        # Force AVX2 on a supported CPU
+set_isa('auto')        # Immediately restore the best supported ISA
+```
+
+`set_isa('avx512')` requires AVX-512F, DQ, VL and BW. An unavailable or invalid
+selection raises `ValueError` and leaves the current ISA unchanged.
+`pyscf_boost.misc.host_isa()` reports the host capability regardless of overrides.
 
 ### Direct API
 

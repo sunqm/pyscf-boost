@@ -7,6 +7,7 @@
 #include <memory>
 #include <omp.h>
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 #include <immintrin.h>
 
@@ -36,12 +37,6 @@ __attribute__((always_inline)) static inline BVec bsqrt_fast(BVec d) {
 }
 static inline double bhmax(BVec v) { return _mm512_reduce_max_pd(v); }
 static inline double bhmin(BVec v) { return _mm512_reduce_min_pd(v); }
-static inline bool bany_gt(const double *a, const double *b) {
-    __mmask8 m = 0;
-    for (int k = 0; k < B; k += 8)
-        m |= _mm512_cmp_pd_mask(_mm512_loadu_pd(a + k), _mm512_loadu_pd(b + k), _CMP_GT_OQ);
-    return m != 0;
-}
 static inline bool bvec_any_gt(BVec a, BVec b) {
     return _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ) != 0;
 }
@@ -52,14 +47,12 @@ static inline bool bvec2_any_gt(BVec a0, BVec a1, BVec t0, BVec t1) {
 using IVec = __m512i;
 constexpr int HILB_W = 16;
 static inline IVec iv_set1_32(int x) { return _mm512_set1_epi32(x); }
-static inline IVec iv_set1_64(uint64_t x) { return _mm512_set1_epi64(int64_t(x)); }
 static inline IVec iv_and(IVec a, IVec b) { return _mm512_and_si512(a, b); }
 static inline IVec iv_or(IVec a, IVec b) { return _mm512_or_si512(a, b); }
 static inline IVec iv_xor(IVec a, IVec b) { return _mm512_xor_si512(a, b); }
 static inline IVec iv_sub32(IVec a, IVec b) { return _mm512_sub_epi32(a, b); }
 template <int Shift> static inline IVec iv_srli32(IVec a) { return _mm512_srli_epi32(a, Shift); }
 template <int Shift> static inline IVec iv_slli32(IVec a) { return _mm512_slli_epi32(a, Shift); }
-template <int Shift> static inline IVec iv_slli64(IVec a) { return _mm512_slli_epi64(a, Shift); }
 static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs) {
     const BVec vzero = bset1(0.0), vmax10 = bset1(1023.0);
     BVec d0 = bmin(vmax10, bmax(vzero, ((bload(u) + va) - vo) * vs));
@@ -69,21 +62,6 @@ static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs)
     return _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
 }
 static inline void iv_storeu32(uint32_t *p, IVec v) {
-    _mm512_storeu_si512(reinterpret_cast<void *>(p), v);
-}
-static inline IVec pack_hilb_coord(const double *u, BVec va, BVec vo, BVec vs) {
-    const BVec vzero = bset1(0.0), vmax16 = bset1(65535.0);
-    BVec d0 = bmin(vmax16, bmax(vzero, ((bload(u) + va) - vo) * vs));
-    BVec d1 = bmin(vmax16, bmax(vzero, ((bload(u + 8) + va) - vo) * vs));
-    __m256i i0 = _mm512_cvttpd_epi32(d0);
-    __m256i i1 = _mm512_cvttpd_epi32(d1);
-    return _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
-}
-static inline void expand_u32_to_u64(IVec x, IVec &lo64, IVec &hi64) {
-    lo64 = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(x));
-    hi64 = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(x, 1));
-}
-static inline void iv_storeu64(uint64_t *p, IVec v) {
     _mm512_storeu_si512(reinterpret_cast<void *>(p), v);
 }
 #else
@@ -112,12 +90,6 @@ static inline double bhmin(BVec v) {
     __m128d m2 = _mm_min_pd(m1, _mm_permute_pd(m1, 1));
     return _mm_cvtsd_f64(m2);
 }
-static inline bool bany_gt(const double *a, const double *b) {
-    int m = 0;
-    for (int k = 0; k < B; k += 4)
-        m |= _mm256_movemask_pd(_mm256_cmp_pd(_mm256_loadu_pd(a + k), _mm256_loadu_pd(b + k), _CMP_GT_OQ));
-    return m != 0;
-}
 static inline bool bvec_any_gt(BVec a, BVec b) {
     return _mm256_movemask_pd(_mm256_cmp_pd(a, b, _CMP_GT_OQ)) != 0;
 }
@@ -128,14 +100,12 @@ static inline bool bvec2_any_gt(BVec a0, BVec a1, BVec t0, BVec t1) {
 using IVec = __m256i;
 constexpr int HILB_W = 8;
 static inline IVec iv_set1_32(int x) { return _mm256_set1_epi32(x); }
-static inline IVec iv_set1_64(uint64_t x) { return _mm256_set1_epi64x(int64_t(x)); }
 static inline IVec iv_and(IVec a, IVec b) { return _mm256_and_si256(a, b); }
 static inline IVec iv_or(IVec a, IVec b) { return _mm256_or_si256(a, b); }
 static inline IVec iv_xor(IVec a, IVec b) { return _mm256_xor_si256(a, b); }
 static inline IVec iv_sub32(IVec a, IVec b) { return _mm256_sub_epi32(a, b); }
 template <int Shift> static inline IVec iv_srli32(IVec a) { return _mm256_srli_epi32(a, Shift); }
 template <int Shift> static inline IVec iv_slli32(IVec a) { return _mm256_slli_epi32(a, Shift); }
-template <int Shift> static inline IVec iv_slli64(IVec a) { return _mm256_slli_epi64(a, Shift); }
 static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs) {
     const BVec vzero = bset1(0.0), vmax10 = bset1(1023.0);
     BVec d0 = bmin(vmax10, bmax(vzero, ((bload(u) + va) - vo) * vs));
@@ -145,21 +115,6 @@ static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs)
     return _mm256_inserti128_si256(_mm256_castsi128_si256(i0), i1, 1);
 }
 static inline void iv_storeu32(uint32_t *p, IVec v) {
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(p), v);
-}
-static inline IVec pack_hilb_coord(const double *u, BVec va, BVec vo, BVec vs) {
-    const BVec vzero = bset1(0.0), vmax16 = bset1(65535.0);
-    BVec d0 = bmin(vmax16, bmax(vzero, ((bload(u) + va) - vo) * vs));
-    BVec d1 = bmin(vmax16, bmax(vzero, ((bload(u + 4) + va) - vo) * vs));
-    __m128i i0 = _mm256_cvttpd_epi32(d0);
-    __m128i i1 = _mm256_cvttpd_epi32(d1);
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(i0), i1, 1);
-}
-static inline void expand_u32_to_u64(IVec x, IVec &lo64, IVec &hi64) {
-    lo64 = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(x));
-    hi64 = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(x, 1));
-}
-static inline void iv_storeu64(uint64_t *p, IVec v) {
     _mm256_storeu_si256(reinterpret_cast<__m256i *>(p), v);
 }
 #endif
@@ -191,7 +146,7 @@ __attribute__((always_inline)) static inline BVec becke_step_vec_rev(
                              bset1(p.constant)));
 }
 
-static constexpr std::array<uint64_t, 256> make_spread3() {
+inline constexpr std::array<uint64_t, 256> make_spread3() {
     std::array<uint64_t, 256> tab{};
     for (int i = 0; i < 256; ++i) {
         uint64_t v = 0;
@@ -201,20 +156,22 @@ static constexpr std::array<uint64_t, 256> make_spread3() {
     }
     return tab;
 }
-static constexpr auto kSpread3 = make_spread3();
+inline constexpr auto kSpread3 = make_spread3();
 static inline uint64_t spread16(int v) {
     return (kSpread3[(v >> 8) & 0xFF] << 24) | kSpread3[v & 0xFF];
 }
 
+template <int Bits>
 static inline uint64_t hilbert_key_coords(double cx, double cy, double cz,
                                           const double *origin, double scale) {
+    constexpr int limit = (1 << Bits) - 1;
     double d0 = (cx - origin[0]) * scale;
     double d1 = (cy - origin[1]) * scale;
     double d2 = (cz - origin[2]) * scale;
-    int x0 = d0 <= 0.0 ? 0 : (d0 >= 65535.0 ? 65535 : int(d0));
-    int x1 = d1 <= 0.0 ? 0 : (d1 >= 65535.0 ? 65535 : int(d1));
-    int x2 = d2 <= 0.0 ? 0 : (d2 >= 65535.0 ? 65535 : int(d2));
-    for (int b = 15; b >= 1; --b) {
+    int x0 = d0 <= 0.0 ? 0 : (d0 >= limit ? limit : int(d0));
+    int x1 = d1 <= 0.0 ? 0 : (d1 >= limit ? limit : int(d1));
+    int x2 = d2 <= 0.0 ? 0 : (d2 >= limit ? limit : int(d2));
+    for (int b = Bits - 1; b >= 1; --b) {
         const int q = 1 << b;
         const int qm1 = q - 1;
         int t0 = x0 & q;
@@ -260,81 +217,6 @@ __attribute__((always_inline)) static inline void skilling_bit_step(IVec &x0, IV
     }
 }
 
-__attribute__((always_inline)) static inline IVec spread16_vec64(IVec v) {
-    v = iv_and(iv_or(v, iv_slli64<16>(v)), iv_set1_64(0x00000000FF0000FFULL));
-    v = iv_and(iv_or(v, iv_slli64<8>(v)),  iv_set1_64(0x000000F00F00F00FULL));
-    v = iv_and(iv_or(v, iv_slli64<4>(v)),  iv_set1_64(0x00000C30C30C30C3ULL));
-    v = iv_and(iv_or(v, iv_slli64<2>(v)),  iv_set1_64(0x0000249249249249ULL));
-    return v;
-}
-
-__attribute__((always_inline)) static inline void hilbert_keys_simd(
-        const double *ux, const double *uy, const double *uz,
-        BVec vax, BVec vay, BVec vaz,
-        BVec vox, BVec voy, BVec voz, BVec vscale,
-        uint64_t *keys_out) {
-    IVec x0 = pack_hilb_coord(ux, vax, vox, vscale);
-    IVec x1 = pack_hilb_coord(uy, vay, voy, vscale);
-    IVec x2 = pack_hilb_coord(uz, vaz, voz, vscale);
-    skilling_bit_step<15>(x0, x1, x2);
-    x1 = iv_xor(x1, x0);
-    x2 = iv_xor(x2, x1);
-    IVec u = iv_srli32<1>(x2);
-    u = iv_xor(u, iv_srli32<1>(u));
-    u = iv_xor(u, iv_srli32<2>(u));
-    u = iv_xor(u, iv_srli32<4>(u));
-    u = iv_xor(u, iv_srli32<8>(u));
-    x0 = iv_xor(x0, u);
-    x1 = iv_xor(x1, u);
-    x2 = iv_xor(x2, u);
-    IVec x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi;
-    expand_u32_to_u64(x0, x0_lo, x0_hi);
-    expand_u32_to_u64(x1, x1_lo, x1_hi);
-    expand_u32_to_u64(x2, x2_lo, x2_hi);
-    IVec k_lo = iv_or(iv_or(iv_slli64<2>(spread16_vec64(x0_lo)),
-                            iv_slli64<1>(spread16_vec64(x1_lo))),
-                      spread16_vec64(x2_lo));
-    IVec k_hi = iv_or(iv_or(iv_slli64<2>(spread16_vec64(x0_hi)),
-                            iv_slli64<1>(spread16_vec64(x1_hi))),
-                      spread16_vec64(x2_hi));
-    iv_storeu64(keys_out, k_lo);
-    iv_storeu64(keys_out + (HILB_W / 2), k_hi);
-}
-
-static inline uint32_t hilbert_key_coords30(double cx, double cy, double cz,
-                                            const double *origin, double scale) {
-    double d0 = (cx - origin[0]) * scale;
-    double d1 = (cy - origin[1]) * scale;
-    double d2 = (cz - origin[2]) * scale;
-    int x0 = d0 <= 0.0 ? 0 : (d0 >= 1023.0 ? 1023 : int(d0));
-    int x1 = d1 <= 0.0 ? 0 : (d1 >= 1023.0 ? 1023 : int(d1));
-    int x2 = d2 <= 0.0 ? 0 : (d2 >= 1023.0 ? 1023 : int(d2));
-    for (int b = 9; b >= 1; --b) {
-        const int q = 1 << b;
-        const int qm1 = q - 1;
-        int t0 = x0 & q;
-        x0 ^= t0 - (t0 >> b);
-        int t1 = x1 & q, m1 = t1 - (t1 >> b);
-        int sw1 = (x0 ^ x1) & (qm1 ^ m1);
-        x0 ^= m1 ^ sw1;
-        x1 ^= sw1;
-        int t2 = x2 & q, m2 = t2 - (t2 >> b);
-        int sw2 = (x0 ^ x2) & (qm1 ^ m2);
-        x0 ^= m2 ^ sw2;
-        x2 ^= sw2;
-    }
-    x1 ^= x0;
-    x2 ^= x1;
-    int u = x2 >> 1;
-    u ^= u >> 1;
-    u ^= u >> 2;
-    u ^= u >> 4;
-    u ^= u >> 8;
-    return (uint32_t(spread16(x0 ^ u)) << 2) |
-           (uint32_t(spread16(x1 ^ u)) << 1) |
-           uint32_t(spread16(x2 ^ u));
-}
-
 __attribute__((always_inline)) static inline IVec spread10_vec32(IVec v) {
     v = iv_and(iv_or(v, iv_slli32<16>(v)), iv_set1_32(0x030000FF));
     v = iv_and(iv_or(v, iv_slli32<8>(v)),  iv_set1_32(0x0300F00F));
@@ -369,7 +251,7 @@ __attribute__((always_inline)) static inline void hilbert_keys30_simd(
 }
 
 static inline uint64_t hilbert_key_point(const double *c, const double *origin, double scale) {
-    return hilbert_key_coords(c[0], c[1], c[2], origin, scale);
+    return hilbert_key_coords<16>(c[0], c[1], c[2], origin, scale);
 }
 
 struct KeyIdx { uint64_t key; int32_t idx; };
@@ -885,8 +767,9 @@ static void becke_vec2_simd(int n, int ms,
                 lane_dead[k] = 0;
                 any_alive = true;
                 need_owner[ok] |= uint8_t(1u << (k / BLANES));
-                double w_ub = avp / sigma[k];
-                thr[k] = abs_tol * sigma[k] / std::max(floor, w_ub);
+                // No positive lower bound yet. Keep every nonzero candidate.
+                thr[k] = sigma[k] > 0.0
+                    ? abs_tol * sigma[k] / std::max(floor, avp / sigma[k]) : 0.0;
             }
         }
         for (int k = ms; k < B2; ++k) { lane_dead[k] = 1; thr[k] = double(n); }
@@ -1183,7 +1066,7 @@ extern "C" void DFT_KERNEL(screen_panels)(Factor factor, int cart, int nbas, con
     }
 }
 
-// Zero-copy native grid construction:
+// Native grid construction:
 // 1. Element-table bounding box and stable 30-bit Hilbert radix sort.
 // 2. Streamed L1-stack explicit-SIMD pruned Becke partition writing survivors directly into panels_out/weights_out.
 // 3. Overwrite-free in-place panel compaction + 64-point native shell screening.
@@ -1200,9 +1083,8 @@ extern "C" int DFT_KERNEL(build_native_grid)(
         const int *atom_u_off, const int *atom_grid_off,
         const double *atoms, const double *adjust,
         double *panels_out, double *weights_out, uint8_t *screen_out,
-        int capture_physical, double *phys_coords_out,
-        double *prof_times) {
-    const double t0 = prof_times ? omp_get_wtime() : 0.0;
+        double *coords_out) {
+    const bool atom_order = panels_out == nullptr;
     if (ng <= 0) return 0;
 
     // 1. Exact bounding box + SoA unique atomic grids (expanded directly from radial x Lebedev tables when n_uelem > 0).
@@ -1389,7 +1271,6 @@ extern "C" int DFT_KERNEL(build_native_grid)(
             atom_box_id[o] = bid;
         }
     }
-    const double t_u = prof_times ? omp_get_wtime() : 0.0;
     double origin[3] = {1e300, 1e300, 1e300};
     double max_c[3] = {-1e300, -1e300, -1e300};
     for (int o = 0; o < n; ++o) {
@@ -1410,6 +1291,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
     const int n_lut = (ng >> 8) + 2;
     vector<int32_t> owner_lut(n_lut, 0);
     for (int o = 0; o < n; ++o) {
+        if (atom_grid_off[o] == atom_grid_off[o + 1]) continue;
         int b0 = atom_grid_off[o] >> 8;
         int b1 = (atom_grid_off[o + 1] - 1) >> 8;
         for (int b = b0; b <= b1; ++b) {
@@ -1419,15 +1301,16 @@ extern "C" int DFT_KERNEL(build_native_grid)(
 
     // Standalone get_partition scatters weights back to atom order.
     // Borrow its x column for the permutation until the scatter finishes.
-    double *order = capture_physical == 2 ? phys_coords_out : weights_out;
+    double *order = atom_order ? coords_out : weights_out;
     // 2. Distribute the high 12 bits first, then two local 9-bit passes.
-    if (capture_physical == 2 && n <= 16) {
+    if (atom_order && n <= 16) {
         // Dense partitioning needs no spatial neighbors.
         for (int g = 0; g < ng; ++g)
             std::memcpy(order + g, &g, sizeof(g));
     } else {
-        auto *keys = reinterpret_cast<unsigned char *>(capture_physical ? phys_coords_out + ng : panels_out);
+        auto *keys = reinterpret_cast<unsigned char *>(atom_order ? coords_out + ng : panels_out);
         struct Record { int index; uint32_t key; };
+        static_assert(sizeof(Record) == sizeof(double) && offsetof(Record, index) == 0);
         constexpr int NBK = 4096;
         const int nth = omp_get_max_threads();
         vector<int> th_hist(size_t(nth) * NBK, 0);
@@ -1465,7 +1348,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                     }
                     for (; g < g_end; ++g) {
                         int u = u_base + g;
-                        uint32_t key = hilbert_key_coords30(ux_all[u] + ax, uy_all[u] + ay, uz_all[u] + az, origin, scale10);
+                        uint32_t key = hilbert_key_coords<10>(ux_all[u] + ax, uy_all[u] + ay, uz_all[u] + az, origin, scale10);
                         std::memcpy(keys + size_t(g) * sizeof(key), &key, sizeof(key));
                         h[int(key >> 18)]++;
                     }
@@ -1531,12 +1414,13 @@ extern "C" int DFT_KERNEL(build_native_grid)(
         }
     }
 
-    const double t1 = prof_times ? omp_get_wtime() : 0.0;
 
     // 3. Streamed L1-stack Becke partition writing surviving points directly into panels_out / weights_out.
     const int n_panels_raw = (ng + B - 1) / B;
     vector<int> panel_cnt(n_panels_raw + 1, 0);
-    const double wcut = std::min(1e-20, grid_cutoff / double(ng));
+    // Native integration may zero negligible weights before compaction.
+    // Standalone get_partition keeps even tiny weights in atom order.
+    const double wcut = atom_order ? 0.0 : std::min(1e-20, grid_cutoff / double(ng));
 
     vector<PairParam> pairs;
     if (n > 1) {
@@ -1633,7 +1517,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 }
             }
 
-            if (capture_physical == 2) {
+            if (atom_order) {
                 for (int k = 0; k < m; ++k) {
                     int dst;
                     std::memcpy(&dst, order + g + k, sizeof(dst));
@@ -1641,16 +1525,6 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 }
                 continue;
             }
-            if (capture_physical) {
-                for (int k = 0; k < m; ++k) {
-                    phys_coords_out[3 * size_t(g + k)]     = bx[k];
-                    phys_coords_out[3 * size_t(g + k) + 1] = by[k];
-                    phys_coords_out[3 * size_t(g + k) + 2] = bz[k];
-                    weights_out[g + k] = w_panel[k];
-                }
-                continue;
-            }
-
             double *opan = panels_out + size_t(pb) * 3 * B;
             double *ow = weights_out + size_t(pb) * B;
             int c = 0;
@@ -1674,24 +1548,23 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 std::copy_n(w_panel, m, ow);
             }
         }
-        if (capture_physical == 2) {
+        if (atom_order) {
             // The permutation is no longer needed. Stream each atom's
             // coordinates directly into the three contiguous output columns.
 #pragma omp for schedule(static)
             for (int a = 0; a < n; ++a) {
                 int g = atom_grid_off[a], u = atom_u_off[a];
                 for (; g < atom_grid_off[a + 1]; ++g, ++u) {
-                    phys_coords_out[g] = ux_all[u] + atoms_x[a];
-                    phys_coords_out[size_t(ng) + g] = uy_all[u] + atoms_y[a];
-                    phys_coords_out[2 * size_t(ng) + g] = uz_all[u] + atoms_z[a];
+                    coords_out[g] = ux_all[u] + atoms_x[a];
+                    coords_out[size_t(ng) + g] = uy_all[u] + atoms_y[a];
+                    coords_out[2 * size_t(ng) + g] = uz_all[u] + atoms_z[a];
                 }
             }
         }
     }
 
 
-    const double t2 = prof_times ? omp_get_wtime() : 0.0;
-    if (capture_physical) return ng;
+    if (atom_order) return ng;
 
     // 4. Overwrite-free in-place panel compaction across panels_out / weights_out.
     int ng_act = 0;
@@ -1750,19 +1623,11 @@ extern "C" int DFT_KERNEL(build_native_grid)(
         }
     }
 
-    const double t3 = prof_times ? omp_get_wtime() : 0.0;
 
     const int n_panels_act = (ng_act + B - 1) / B;
     DFT_KERNEL(screen_panels)(factor, cart, nbas, atm, bas, env,
                               n_panels_act, panels_out, bins, grid_cutoff, screen_out);
 
-    if (prof_times) {
-        prof_times[0] = t1 - t_u;
-        prof_times[1] = t2 - t1;
-        prof_times[2] = t3 - t2;
-        prof_times[3] = omp_get_wtime() - t3;
-        prof_times[4] = t_u - t0;
-    }
     return ng_act;
 }
 
@@ -1782,86 +1647,4 @@ extern "C" int DFT_KERNEL(gather_weights)(int n, double cutoff, const double *xy
         out[j]=weights[i];
     }
     return changed;
-}
-
-// Share the minimum distance to each atom across its shells. Use the
-// radial maximum for l > 0 and include the same s/p factors as panels().
-extern "C" void DFT_KERNEL(screen)(Factor factor, int cart, int nbas, const int *atm,
-                                    const int *bas, const double *env, int ng,
-                                    const double *xyz, int bins, double cutoff,
-                                    uint8_t *mask) {
-    struct Shell { double alpha, half_l, peak, log_c, tail; };
-    vector<Shell> bounds(nbas);
-    double scale=-bins/std::log(std::min(cutoff,.1));
-    for (int i=0; i<nbas; ++i) {
-        const int *sh=bas+8*i;
-        const double *alpha=env+sh[5], *coeff=env+sh[6];
-        int l=sh[1], np=sh[2], nc=sh[3];
-        double a=*std::min_element(alpha,alpha+np), c=0.;
-        for (int j=0; j<np*nc; ++j) c=std::max(c,std::abs(coeff[j]));
-        // At r^2 >= 2/a the tight primitives decay at least this much
-        // faster than the most diffuse one. Bound every contraction by
-        // the sum of the absolute primitive contributions in this tail.
-        double tail=0.;
-        for (int p=0; p<np; ++p) {
-            double cp=0.;
-            for (int j=0; j<nc; ++j)
-                cp=std::max(cp,std::abs(coeff[j*np+p]));
-            tail+=cp*std::exp(-2*(alpha[p]-a)/a);
-        }
-        // The addition theorem bounds every normalized real spherical harmonic.
-        double fac=(!cart && l>=2) ? std::sqrt((2*l+1)/(4*M_PI)) : factor(l);
-        bounds[i]={a,.5*l,.5*l/a,std::log(c*fac),std::log(std::min(c,tail)*fac)};
-    }
-#pragma omp parallel for schedule(static)
-    for (int b=0; b<(ng+B-1)/B; ++b) {
-        int atom=-1, stop=std::min((b+1)*B,ng);
-        double rr=0.;
-        for (int i=0; i<nbas; ++i) {
-            if (atom!=bas[i*8]) {
-                atom=bas[i*8];
-                const double *r=env+atm[atom*6+1];
-                rr=1e9;
-#pragma omp simd reduction(min:rr)
-                for (int g=b*B; g<stop; ++g) {
-                    double x=xyz[g]-r[0], y=xyz[ng+g]-r[1], z=xyz[2*ng+g]-r[2];
-                    rr=std::min(rr,x*x+y*y+z*z);
-                }
-            }
-            const auto &sh=bounds[i];
-            double r2=std::max(rr,sh.peak);
-            double log_ao=(sh.alpha*rr>=2. ? sh.tail : sh.log_c)-sh.alpha*r2;
-            if (sh.half_l) log_ao+=sh.half_l*std::log(r2);
-            double val=bins+log_ao*scale;
-            mask[size_t(b)*nbas+i]=val<=0 ? 0 : val>254 ? 255 : uint8_t(val+1);
-        }
-    }
-}
-
-// Skilling's Hilbert transform on a 16-bit grid.
-extern "C" void DFT_KERNEL(hilbert)(int n, double *coords, double *origin, double scale, int64_t *keys) {
-#pragma omp parallel for
-    for (int i=0; i<n; ++i) {
-        int x[3];
-        for (int j=0; j<3; ++j) x[j] = int((coords[3*i+j]-origin[j])*scale);
-        for (int q=32768; q>1; q>>=1) {
-            for (int &v : x) {
-                if (v&q) x[0] ^= q-1;
-                else {
-                    int swap = (x[0]^v)&(q-1);
-                    x[0] ^= swap;
-                    v ^= swap;
-                }
-            }
-        }
-        x[1] ^= x[0];
-        x[2] ^= x[1];
-        int flip = 0;
-        for (int q=32768; q>1; q>>=1)
-            if (x[2]&q) flip ^= q-1;
-        int64_t key = 0;
-        for (int bit=15; bit>=0; --bit)
-            for (int v : x) key = (key<<1) | (((v^flip)>>bit)&1);
-        keys[i] = key;
-    }
 }

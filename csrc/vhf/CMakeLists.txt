@@ -75,20 +75,10 @@ set_source_files_properties(driver_common.cpp driver_avx2.cpp driver_avx512.cpp
   PROPERTIES COMPILE_FLAGS "-fopenmp"
 )
 
-target_link_libraries(vhf_boost PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(vhf_boost PRIVATE common_boost OpenMP::OpenMP_CXX)
 
 if(APPLE)
   target_link_options(vhf_boost PRIVATE -Wl,-dead_strip -Wl,-x)
 else()
   target_link_options(vhf_boost PRIVATE -Wl,--gc-sections -Wl,-s)
 endif()
-
-if(NOT SKBUILD)
-  set_target_properties(vhf_boost PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../pyscf_boost/_lib"
-  )
-endif()
-
-install(TARGETS vhf_boost
-  LIBRARY DESTINATION pyscf_boost/_lib
-)

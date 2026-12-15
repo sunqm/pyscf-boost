@@ -4,7 +4,7 @@ from scipy.sparse import csr_matrix
 from pyscf import lib
 from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, NPRIM_OF, PTR_COEFF, PTR_COORD, PTR_EXP, cart2sph
 
-from pyscf_boost.misc import active_isa, active_isa_code, has_supported_isa, load_library
+from pyscf_boost.misc import load_library
 
 __all__ = [
     'get_jk',
@@ -32,7 +32,7 @@ _lib.jk_create_vhfopt.argtypes = [
     ctypes.c_int, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_void_p,
-    ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
 ]
 _lib.jk_create_vhfopt.restype = ctypes.c_void_p
 
@@ -51,7 +51,7 @@ _lib.jk_inspect_vhfopt.restype = None
 _lib.jk_build_k.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(JKStats),
+    ctypes.c_int, ctypes.c_int, ctypes.POINTER(JKStats),
 ]
 _lib.jk_build_k.restype = ctypes.c_int
 
@@ -75,8 +75,6 @@ class DirectJKOpt:
                  l2_bytes_override=0,
                  enable_sp_fusion=None,
                  enable_spatial_sort=None):
-        if not has_supported_isa():
-            raise RuntimeError('CPU does not support AVX2+FMA3+BMI2')
         if mol.nbas > 0 and np.any(mol._bas[:, ANG_OF] > 6):
             raise NotImplementedError('DirectJKOpt only supports 0 <= l <= 6')
 
@@ -99,7 +97,6 @@ class DirectJKOpt:
             int(l2_bytes_override),
             1 if enable_sp_fusion else 0,
             1 if enable_spatial_sort else 0,
-            int(active_isa_code()),
         )
         if not self._ptr:
             raise RuntimeError('Failed to create DirectJKOpt')
@@ -165,12 +162,12 @@ _SCREENING_MODES = {
 }
 
 
-_lib.md_build_j.argtypes = [
+_lib.jk_build_j.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_double, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
     ctypes.c_void_p,
 ]
-_lib.md_build_j_avx512.argtypes = _lib.md_build_j.argtypes
+_lib.jk_build_j.restype = ctypes.c_int
 
 
 def _prepare_j(mol):
@@ -223,7 +220,6 @@ def _prepare_j(mol):
 
 
 def _get_j(mol, dms, tol, opt):
-    build_j = _lib.md_build_j_avx512 if active_isa_code() == 2 else _lib.md_build_j
     geometry = opt._j_geometry if opt is not None else None
     if geometry is None:
         geometry = _prepare_j(mol)
@@ -237,7 +233,7 @@ def _get_j(mol, dms, tol, opt):
         result *= .5
         dm = result if c2s is None else c2s @ result @ c2s.T
         j = np.zeros_like(dm)
-        rc = build_j(
+        rc = _lib.jk_build_j(
             j.ctypes.data, dm.ctypes.data,
             cart_loc.ctypes.data, c2s_norm.ctypes.data, tol,
             bas.ctypes.data, len(bas), env.ctypes.data, lib.num_threads(),
@@ -283,8 +279,6 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
         raise NotImplementedError('pyscf_boost.get_jk only supports full-Coulomb (omega=None or 0)')
     if mol.nbas > 0 and np.any(mol._bas[:, ANG_OF] > 6):
         raise NotImplementedError('pyscf_boost.get_jk only supports 0 <= l <= 6')
-    if not has_supported_isa():
-        raise NotImplementedError('CPU lacks AVX2+FMA3+BMI2 support')
 
     dms = np.asarray(dm, order='C')
     dm_shape = dms.shape
@@ -353,7 +347,7 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=False, with_k=True, omega=None,
         dm_work.ctypes.data,
         vk_work.ctypes.data,
         n_dm, nao, hermi_eff, tol, screening_mode,
-        nthreads, int(regime_override), int(active_isa_code()),
+        nthreads, int(regime_override),
         ctypes.byref(stats),
     )
     if rc != 0:

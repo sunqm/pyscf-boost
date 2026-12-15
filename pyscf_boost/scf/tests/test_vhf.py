@@ -42,12 +42,12 @@ def test_md_j_screening_and_threads():
     ref = scf.hf.get_jk(mol, dm, hermi=0, with_k=False)[0]
     # J is translation invariant even far from the coordinate origin.
     mol.set_geom_(mol.atom_coords() + 5000., unit='B')
-    orig_isa = misc.ISA
+    orig_isa = misc.get_isa()
     try:
         for isa in ('avx2', 'avx512'):
             if isa == 'avx512' and misc.host_isa() != 'avx512':
                 continue
-            misc.ISA = isa
+            misc.set_isa(isa)
             for threads in (1, 4):
                 with lib.with_omp_threads(threads):
                     for tol in (0., 1e-13, 1e-11):
@@ -55,7 +55,7 @@ def test_md_j_screening_and_threads():
                                       direct_scf_tol=tol)
                         assert np.max(np.abs(j-ref)) < max(1e-12, 30*tol)
     finally:
-        misc.ISA = orig_isa
+        misc.set_isa(orig_isa)
 
 
 def test_md_j_reuse():
@@ -171,7 +171,7 @@ def test_native_k_overlapping_arrays():
         buf[:dm.size] = dm.ravel()
         out = buf[offset:].reshape(dm.shape)
         rc = vhf._lib.jk_build_k(opt._ptr, buf.ctypes.data, out.ctypes.data, 1, mol.nao,
-                                 0, 1e-13, 0, 1, 0, misc.active_isa_code(), None)
+                                 0, 1e-13, 0, 1, 0, None)
         assert rc == 0
         assert np.max(np.abs(out - ref)) < 1e-12
 
@@ -281,16 +281,18 @@ def test_smp_regimes_and_screening():
     dm = rng.standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
 
-    orig_isa = misc.ISA
+    orig_isa = misc.get_isa()
     try:
-        misc.ISA = 'avx2'
-        k_avx2 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+        misc.set_isa('avx2')
+        k_avx2, stats = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11, return_stats=True)
+        assert stats.isa_used == misc.active_isa_code()
         if misc.host_isa() == 'avx512':
-            misc.ISA = 'avx512'
-            k_avx512 = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11)
+            misc.set_isa('avx512')
+            k_avx512, stats = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11, return_stats=True)
+            assert stats.isa_used == misc.active_isa_code()
             assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
     finally:
-        misc.ISA = orig_isa
+        misc.set_isa(orig_isa)
 
     opt = build_vhfopt(mol, direct_scf_tol=1e-11)
     lib.num_threads(1)

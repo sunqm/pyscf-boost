@@ -3,7 +3,7 @@ from pyscf import scf
 from pyscf.gto import ANG_OF
 from pyscf.lib import logger
 
-from .vhf import DirectJKOpt, _resolve_opt, build_vhfopt, get_jk, has_supported_isa
+from .vhf import DirectJKOpt, _resolve_opt, build_vhfopt, get_jk
 
 _orig_scf_get_k = None
 
@@ -12,8 +12,6 @@ def _can_use_direct_k(mf, mol, omega):
     if (mol.omega if omega is None else omega) != 0:
         return False
     if 'get_jk' in mf.__dict__:
-        return False
-    if not has_supported_isa():
         return False
     if mol.nbas == 0 or mol.nao == 0:
         return False

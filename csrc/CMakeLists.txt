@@ -18,5 +18,12 @@ else()
   set(CMAKE_INSTALL_RPATH "\$ORIGIN")
 endif()
 
+if(NOT SKBUILD)
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../pyscf_boost/_lib")
+endif()
+
+add_library(common_boost SHARED common/cpu_isa.cpp)
 add_subdirectory(vhf)
 add_subdirectory(dft)
+
+install(TARGETS common_boost vhf_boost dft_boost LIBRARY DESTINATION pyscf_boost/_lib)
