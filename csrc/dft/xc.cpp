@@ -7,132 +7,18 @@
 #include <immintrin.h>
 
 using std::vector;
-constexpr int B = 64;
+constexpr int B = DFT_PANEL_SIZE;
 // Stagger the L1 cache sets for consecutive AO columns.
 constexpr int meta_pitch=4*B+8;
 constexpr int CGTO = 56; // libcgto grid and primitive strides
 constexpr int M = 32; // one libcgto call
 static_assert(B % M == 0 && M <= CGTO);
 
-// Original Becke partition. Keep the atom products local to one spatial block.
-extern "C" void DFT_KERNEL(partition)(int n, int ng, const double *xyz, const double *atoms,
-                          const double *inv, const double *adjust, const int *owner,
-                          const double *vol, double *out) {
-#pragma omp parallel
-    {
-        vector<double> buf(2*n*B);
-        double *r = buf.data(), *p = r+n*B;
-#pragma omp for schedule(static)
-        for (int g=0; g<ng; g+=B) {
-            int m = std::min(B, ng-g);
-            for (int i=0; i<n; ++i) {
-#pragma omp simd
-                for (int k=0; k<m; ++k) {
-                    double x = xyz[g+k]-atoms[3*i];
-                    double y = xyz[ng+g+k]-atoms[3*i+1];
-                    double z = xyz[2*ng+g+k]-atoms[3*i+2];
-                    r[i*B+k] = std::sqrt(x*x+y*y+z*z);
-                    p[i*B+k] = 1;
-                }
-                for (int j=0; j<i; ++j) {
-                    double a = adjust[i*n+j], d = inv[i*n+j];
-#pragma omp simd
-                    for (int k=0; k<m; ++k) {
-                        double s = (r[i*B+k]-r[j*B+k])*d;
-                        s += a*(1-s*s);
-                        for (int t=0; t<3; ++t) s = (3-s*s)*s*.5;
-                        p[i*B+k] *= .5-.5*s;
-                        p[j*B+k] *= .5+.5*s;
-                    }
-                }
-            }
-            double sum[B] = {};
-            for (int i=0; i<n; ++i)
-                for (int k=0; k<m; ++k) sum[k] += p[i*B+k];
-            for (int k=0; k<m; ++k)
-                out[g+k] = vol[g+k]*p[owner[g+k]*B+k]/sum[k];
-        }
-    }
-}
-
-// Validate the compact panels while gathering the latest weights. Coordinates
-// and weights on a PySCF grid can both change without replacing the array.
-extern "C" int DFT_KERNEL(gather_weights)(int n, double cutoff, const double *xyz,
-                       const double *weights, const int *index, const double *panels,
-                       double *out) {
-    int changed=0;
-#pragma omp parallel for schedule(static) reduction(|:changed)
-    for (int i=0; i<n; ++i) {
-        int j=index[i];
-        changed |= (j>=0)!=(std::abs(weights[i])>cutoff);
-        if (j<0) continue;
-        const double *p=panels+3*(j/B)*B+j%B;
-        changed |= (xyz[3*i]!=p[0]) | (xyz[3*i+1]!=p[B]) | (xyz[3*i+2]!=p[2*B]);
-        out[j]=weights[i];
-    }
-    return changed;
-}
-
 // ABI of PySCF's grid_ao_drv.h and grid_ao_drv.c.
 using Eval = void (*)(double*,double*,double*,double*,double*,double*,double*,
                       int,int,int,size_t,size_t,size_t);
 using Exp = int (*)(double*,double*,double*,double*,int,int,int,size_t,double);
 using Spherical = double *(*)(double*,double*,int,int,int);
-using Factor = double (*)(int);
-
-// Share the minimum distance to each atom across its shells. Use the
-// radial maximum for l > 0 and include the same s/p factors as panels().
-extern "C" void DFT_KERNEL(screen)(Factor factor, int cart, int nbas, const int *atm,
-                                    const int *bas, const double *env, int ng,
-                                    const double *xyz, int bins, double cutoff,
-                                    uint8_t *mask) {
-    struct Shell { double alpha, half_l, peak, log_c, tail; };
-    vector<Shell> bounds(nbas);
-    double scale=-bins/std::log(std::min(cutoff,.1));
-    for (int i=0; i<nbas; ++i) {
-        const int *sh=bas+8*i;
-        const double *alpha=env+sh[5], *coeff=env+sh[6];
-        int l=sh[1], np=sh[2], nc=sh[3];
-        double a=*std::min_element(alpha,alpha+np), c=0.;
-        for (int j=0; j<np*nc; ++j) c=std::max(c,std::abs(coeff[j]));
-        // At r^2 >= 2/a the tight primitives decay at least this much
-        // faster than the most diffuse one. Bound every contraction by
-        // the sum of the absolute primitive contributions in this tail.
-        double tail=0.;
-        for (int p=0; p<np; ++p) {
-            double cp=0.;
-            for (int j=0; j<nc; ++j)
-                cp=std::max(cp,std::abs(coeff[j*np+p]));
-            tail+=cp*std::exp(-2*(alpha[p]-a)/a);
-        }
-        // The addition theorem bounds every normalized real spherical harmonic.
-        double fac=(!cart && l>=2) ? std::sqrt((2*l+1)/(4*M_PI)) : factor(l);
-        bounds[i]={a,.5*l,.5*l/a,std::log(c*fac),std::log(std::min(c,tail)*fac)};
-    }
-#pragma omp parallel for schedule(static)
-    for (int b=0; b<(ng+B-1)/B; ++b) {
-        int atom=-1, stop=std::min((b+1)*B,ng);
-        double rr=0.;
-        for (int i=0; i<nbas; ++i) {
-            if (atom!=bas[i*8]) {
-                atom=bas[i*8];
-                const double *r=env+atm[atom*6+1];
-                rr=1e9;
-#pragma omp simd reduction(min:rr)
-                for (int g=b*B; g<stop; ++g) {
-                    double x=xyz[g]-r[0], y=xyz[ng+g]-r[1], z=xyz[2*ng+g]-r[2];
-                    rr=std::min(rr,x*x+y*y+z*z);
-                }
-            }
-            const auto &sh=bounds[i];
-            double r2=std::max(rr,sh.peak);
-            double log_ao=(sh.alpha*rr>=2. ? sh.tail : sh.log_c)-sh.alpha*r2;
-            if (sh.half_l) log_ao+=sh.half_l*std::log(r2);
-            double val=bins+log_ao*scale;
-            mask[size_t(b)*nbas+i]=val<=0 ? 0 : val>254 ? 255 : uint8_t(val+1);
-        }
-    }
-}
 
 // A shell that fails even against the strongest partner contributes to
 // neither density nor matrix. Keep only a threshold and width per panel.
@@ -230,34 +116,6 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval, Exp exp,
                 for (int d=0; d<4; ++d)
                     std::copy_n(shell+(d*nc*dim+j)*B,B,dst+j*pitch+d*B);
         }
-    }
-}
-
-// Skilling's Hilbert transform on a 16-bit grid.
-extern "C" void DFT_KERNEL(hilbert)(int n, double *coords, double *origin, double scale, int64_t *keys) {
-#pragma omp parallel for
-    for (int i=0; i<n; ++i) {
-        int x[3];
-        for (int j=0; j<3; ++j) x[j] = int((coords[3*i+j]-origin[j])*scale);
-        for (int q=32768; q>1; q>>=1) {
-            for (int &v : x) {
-                if (v&q) x[0] ^= q-1;
-                else {
-                    int swap = (x[0]^v)&(q-1);
-                    x[0] ^= swap;
-                    v ^= swap;
-                }
-            }
-        }
-        x[1] ^= x[0];
-        x[2] ^= x[1];
-        int flip = 0;
-        for (int q=32768; q>1; q>>=1)
-            if (x[2]&q) flip ^= q-1;
-        int64_t key = 0;
-        for (int bit=15; bit>=0; --bit)
-            for (int v : x) key = (key<<1) | (((v^flip)>>bit)&1);
-        keys[i] = key;
     }
 }
 
