@@ -357,6 +357,33 @@ def test_weight_screen(mol):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
 
 
+def test_incremental_xc_matrix(mol, isa, monkeypatch):
+    g = grids(mol)
+    ni = dft.numint.NumInt()
+    dm = scf.hf.init_guess_by_minao(mol)
+    integrate = numint.dll.dft_integrate
+    updates = []
+
+    def record(*args):
+        updates.append(args[-2] is not None)
+        return integrate(*args)
+
+    monkeypatch.setattr(numint.dll, 'dft_integrate', record)
+    for xc in ('PBE', 'R2SCAN'):
+        for fn, ref, d in [(numint.nr_rks, numint._rks, dm),
+                           (numint.nr_uks, numint._uks, np.array([dm*.6, dm*.4]))]:
+            updates.clear()
+            for scale in (1., .9, .999999, .999999):
+                result = fn(ni, mol, g, xc, d*scale)
+                expected = ref(ni, mol, g, xc, d*scale)
+                for a, b in zip(result, expected):
+                    np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
+                result[2].fill(0.)  # A caller can overwrite the returned matrix.
+            fn(ni, mol, g, xc, d, max_memory=0)
+            assert updates == [False, True, True, True, False]
+            assert not hasattr(g, '_boost_xc')
+
+
 @pytest.mark.parametrize('cart', [False, True])
 def test_numint(mol, cart, isa, monkeypatch):
 

@@ -59,7 +59,7 @@ $$\rho_g=\sum_\mu\Phi_{\mu g}T_{\mu g},\qquad
 - **Pack a band of consecutive rows in local magnitude order.** Each row has its own surviving partner count. The band shares the largest count, and shorter rows are zero-filled at the boundary. A band is a group of AO rows, independent of the number of points in a panel.
 - **Exploit symmetry in GGA.** Pack one off-diagonal block of $D$ and use it for both the direct and reflected products. This supplies both halves of $T$ while gathering each block once. Contract $T$ with the AO values and gradients in a single reduction.
 - **Combine all four fields for meta-GGA.** Contract the values and three gradients with the same packed density. Count off-diagonal bands twice and diagonal bands once. Reduce the products directly into $\rho$, $\nabla\rho$ and $\tau$. Pack both UKS spin channels together to reuse the AO loads.
-- **Keep six output columns in registers.** The [native contractions](../../csrc/dft/xc.cpp) use $8\times6$ double-precision tiles on AVX2 and $32\times6$ on AVX-512. GGA uses 12 AO rows per band to amortize the reflected product. Meta-GGA fills one tile with six RKS rows or three rows from each UKS spin channel. Both instruction sets use native contractions throughout.
+- **Keep six output columns in registers.** The [native contractions](../../csrc/dft/nr_numint.cpp) use $8\times6$ double-precision tiles on AVX2 and $32\times6$ on AVX-512. GGA uses 12 AO rows per band to amortize the reflected product. Meta-GGA fills one tile with six RKS rows or three rows from each UKS spin channel. Both instruction sets use native contractions throughout.
 
 ---
 
@@ -78,6 +78,18 @@ The last term vanishes for GGA. The two gradient terms explain why screening on 
 - **Screen again after computing the weights.** Estimate the size of the weighted value, gradient and kinetic terms over the panel. Skip a zero contribution and tighten the pair threshold for small contributions. Partition the sorted AOs into a dense leading block and a tail that interacts only with prefixes of that block.
 - **Combine symmetric contributions before scattering.** GGA combines weighted AO values and gradients into a two-field product. Meta-GGA packs four fields to include the kinetic contribution $\tfrac12 t_g\nabla\phi_i\cdot\nabla\phi_j$. Transpose the leading AOs once per required prefix. Process 48-row bands with up to $8\times6$ matrix tiles on AVX2 or $24\times8$ on AVX-512. Recheck the cutoff at each column tile and scatter only eligible entries of the local lower triangle.
 - **Choose the reduction by memory and work.** Dynamically schedule groups of four panels. Use private matrices when they fit within half the requested memory budget and panel work justifies the reduction. Otherwise protect shared output rows with locks. The local AO ordering differs between panels, so a global pair can receive contributions on either side of the diagonal. Sum thread copies, combine both orientations once, apply the shell mask and write a symmetric matrix.
+
+### Incremental XC matrix
+
+Each call recomputes the density, gradients, kinetic energy density when needed, and XC energy from the current density matrix. Let $W$ denote the quadrature-weighted derivatives above. For a fixed AO basis and grid, the matrix contraction $M$ is linear in $W$. The first call builds $V=M(W)$. Subsequent calls use
+
+$$V_n=V_{n-1}+M(W_n-W_{n-1}).$$
+
+The panel screening estimate uses the difference, so small changes can eliminate more AO pairs. The grid holds one private matrix and one set of weighted derivatives. Replacing the grid screening mask or changing the functional, range parameter, spin layout or ISA starts a fresh build. If two generations of history exceed `max_memory`, the driver skips caching and builds the full matrix. A negative density or kinetic energy density triggers a retry of that panel's density contraction when either pair screening or coefficient trimming was active.
+
+On the last pair of density matrices from a penicillin V/def2-SVP PBE trajectory, four-thread AVX-512 RKS integration took **413 vs 573 ms** for PBE and **654 vs 911 ms** for r²SCAN (incremental vs fresh). These are medians of four alternating pairs on the same prebuilt native (99, 590) grid with 1,258,867 points and single-threaded BLAS. The maximum matrix differences from fresh builds were $1.18\times10^{-11}$ or less.
+
+A separate single-thread check replayed 36 densities on 28,672 sampled points with PBE and r²SCAN, using RKS and a 60/40 UKS split. Matrix differences from fresh native builds stayed below $1.02\times10^{-12}$. The early r²SCAN RKS step 3 differed from unpatched PySCF by $4.33\times10^{-10}$ even with a fresh matrix. Incremental updates changed that result by less than $3.5\times10^{-13}$.
 
 ---
 
@@ -122,7 +134,7 @@ Each timing compares a variant with the implementation used as its baseline. Per
 | Cache panel widths, label cutoffs and full contraction layouts | Width caching saved only 0.21% on full eight-thread grids. A later layout with adjustable cutoffs used about 151 MB for 47 waters and saved 1.3% across four calls. Include rebuilds as the density changes and measure memory over a complete trajectory. |
 | Store one threshold byte per shell pair and spin | Shell maxima retained 0.77% more density arithmetic than individual coefficients. Reusing the existing mask storage changed time by less than 0.3%. Checking interior pairs during packing cost 5.95% on SCF updates. Revisit with kernels that can skip internal gaps. |
 | Group rows by contraction length or full partner masks | After reducing meta-GGA band sizes, sorting saved 1.1% on AVX-512 and cost 0.2% on AVX2. Full mask clustering saved about 10% of density products but cost 3–5% overall. Include sorting and indirect loads when testing larger systems. |
-| Carry density and XC matrix differences across SCF steps | Combined updates saved 20–30% on selected final RKS steps, but an early r²SCAN update reached $3.55\times10^{-9}$ matrix error on a sample. A retry needs an owner for SCF history, invalidation rules, a full-rebuild criterion and tests over oscillating and open-shell trajectories. |
+| Accumulate density differences across SCF steps | An early sampled r²SCAN step showed a maximum matrix discrepancy of $3.54\times10^{-9}$ against PySCF when carrying density forward, versus $1.75\times10^{-10}$ when only the matrix was updated. Recompute the full density before evaluating the nonlinear functional. |
 
 ### AO evaluation and compiler behavior
 

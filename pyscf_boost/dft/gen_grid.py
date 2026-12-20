@@ -274,6 +274,7 @@ class _NativeGrids(gg.Grids):
         # only after releasing the native panels and their cached data.
         self._panels = self._coords = None
         vars(self).pop('_boost_screen', None)
+        vars(self).pop('_boost_xc', None)
         self.__class__ = gg.Grids
         return gg.Grids.reset(self, mol)
 
@@ -286,6 +287,7 @@ class _NativeGrids(gg.Grids):
     def _set_panels(self, panels):
         self._coords = None
         vars(self).pop('_boost_screen', None)
+        vars(self).pop('_boost_xc', None)
         panels.flags.writeable = False
         self._panels = panels
 
@@ -387,6 +389,7 @@ def _set_grid_attr(self, key, value):
     _grid_setattr(self, key, value)
     if key in ('coords', 'non0tab', 'mol', 'cutoff'):
         vars(self).pop('_boost_screen', None)
+        vars(self).pop('_boost_xc', None)
 
 
 def _weight_cutoff(grids):

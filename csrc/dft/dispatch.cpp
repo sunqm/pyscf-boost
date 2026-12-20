@@ -60,11 +60,11 @@ DFT_DISPATCH(void, finish_v,
 
 DFT_DISPATCH(void, integrate,
     (int nc, int nb, int nao, int copies, const int *widths, int local_id, int ns, int dbins,
-     int vbins, double scale, int max_width, double *dms, double *rho, double *vs,
+     int vbins, double scale, int max_width, double *dms, double *vs,
      Spherical c2s, Factor factor, Eval eval, int nbas, int *atm, int *bas, double *env,
      int *loc, double *coords, uint8_t *mask, int *lowest, LDA lda, GGA gga, MGGA mgga,
      int nfn, void *const *xc, const int *nvar, const double *fac, double *weights, int size,
-     double *totals),
-    (nc, nb, nao, copies, widths, local_id, ns, dbins, vbins, scale, max_width, dms, rho, vs,
+     double *totals, const double *prev_wv, double *next_wv),
+    (nc, nb, nao, copies, widths, local_id, ns, dbins, vbins, scale, max_width, dms, vs,
      c2s, factor, eval, nbas, atm, bas, env, loc, coords, mask, lowest, lda, gga, mgga, nfn,
-     xc, nvar, fac, weights, size, totals))
+     xc, nvar, fac, weights, size, totals, prev_wv, next_wv))

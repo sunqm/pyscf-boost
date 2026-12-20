@@ -45,7 +45,7 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
     alignas(64) double xyz[4*B], prim[80*B];
     int n=0;
     int next[256] = {};
-    uint8_t *s=mask+b*nbas;
+    uint8_t *s=mask+size_t(b)*nbas;
     for (int i=0; i<nbas; ++i)
         if (s[i]>=lowest[b]) next[s[i]] += loc[i+1]-loc[i];
     for (int k=255; k>0; --k) {
@@ -75,7 +75,7 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
             atom=sh[0];
 #pragma omp simd
             for (int k=0; k<B; ++k) {
-                const double *p=coords+b*3*B+k;
+                const double *p=coords+size_t(b)*3*B+k;
                 double x=p[0]-r[0], y=p[B]-r[1], z=p[2*B]-r[2];
                 xyz[k]=x;
                 xyz[B+k]=y;
@@ -136,7 +136,7 @@ extern "C" void DFT_KERNEL(mask_dm)(int nbas, const int *loc, const uint8_t *pai
     int nao=loc[nbas];
 #pragma omp parallel for schedule(static)
     for (int i=0; i<nbas; ++i) {
-        const uint8_t *keep=pairs+i*nbas;
+        const uint8_t *keep=pairs+size_t(i)*nbas;
         // Adjacent shells commonly have the same overlap decision.
         // Copy or clear a whole contiguous run for every AO on the bra.
         for (int k=0; k<nbas; ) {
@@ -172,7 +172,7 @@ extern "C" void DFT_KERNEL(finish_v)(int nbas, int copies, const int *loc, const
 #pragma omp parallel for schedule(dynamic,8)
     for (int i=0; i<nbas; ++i) {
         for (int j=0; j<=i; ++j) {
-            bool keep=pairs[i*nbas+j];
+            bool keep=pairs[size_t(i)*nbas+j];
             for (int a=loc[i]; a<loc[i+1]; ++a) {
                 for (int b=loc[j]; b<std::min(a,loc[j+1]); ++b) {
                     double x=keep ? v[a*nao+b]+v[b*nao+a] : 0.;
@@ -372,12 +372,13 @@ __attribute__((noinline)) static void density_product(int n, int k, const double
 extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                          const int *widths, int local_id,
                          int ns, int dbins, int vbins, double scale, int max_width, double *dms,
-                         double *rho, double *vs, Spherical c2s, Factor factor,
+                         double *vs, Spherical c2s, Factor factor,
                          Eval eval, int nbas, int *atm, int *bas, double *env,
                          int *loc, double *coords, uint8_t *mask, int *lowest,
                          LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
                          const int *nvar, const double *fac,
-                         double *weights, int size, double *totals) {
+                         double *weights, int size, double *totals,
+                         const double *prev_wv, double *next_wv) {
     constexpr int ng=B, fields=4*B;
     // Bounds indexed by the sum of two AO labels. Keep at least the
     // panel interval implied by any one density element in a band.
@@ -425,13 +426,13 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                             if (nc==5) low=std::min(low,d[4*B+k]);
                         }
                     }
-                    if (low>=0. || scale==0.) continue;
+                    // Zero scale disables coefficient trimming, but positive
+                    // dbins can still exclude AO pairs.
+                    if (low>=0. || (scale==0. && dbins<=0)) continue;
                     std::fill_n(den,ns*nc*B,0.);
                     base_bins=0;
                 }
                 if (matrix) {
-                    // Only callers inspecting the integrated density request a copy.
-                    if (rho) std::copy_n(den,ns*nc*B,rho+size_t(b)*ns*nc*B);
                     alignas(64) double exc[B];
                     int len=std::min(B,size-b*B);
                     eval_weights(local_id,lda,gga,mgga,nfn,xc,nvar,fac,ns,nc,len,
@@ -447,6 +448,17 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                         }
                         totals[u]+=number;
                         totals[2]+=energy;
+                    }
+                    // Only the matrix contraction is linear in the weighted
+                    // derivatives. Save their full values before differencing.
+                    if (next_wv) {
+                        const int count=ns*nc*B;
+                        const size_t off=size_t(b)*count;
+                        std::copy_n(wv,count,next_wv+off);
+                        if (prev_wv) {
+#pragma omp simd
+                            for (int i=0; i<count; ++i) wv[i]-=prev_wv[off+i];
+                        }
                     }
                 }
                 const int group=!matrix && nc==5 ? ns : 1;

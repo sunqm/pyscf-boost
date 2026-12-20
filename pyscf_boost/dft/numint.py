@@ -6,10 +6,11 @@ from functools import wraps
 import numpy as np
 from pyscf import lib
 from pyscf.dft import gen_grid as gg, numint as ni
+from pyscf.gto import NCTR_OF
 from pyscf.gto.moleintor import libcgto as _cgto
 
-from pyscf_boost.misc import load_library
-from .gen_grid import _NativeGrids, _prepare_grid_cache
+from pyscf_boost.misc import get_isa, load_library
+from .gen_grid import PANEL_SIZE, _NativeGrids, _prepare_grid_cache
 
 dll = load_library('libdft_boost')
 dll.dft_widths.restype = None
@@ -84,6 +85,18 @@ def _integrate(obj, mol, grids, xc, dm, kind, memory):
     if copies > 1 and (copies*dm.nbytes > memory*5e5 or
                        np.sum(np.square(widths, dtype=np.int64)) < 16*copies*nao**2):
         copies = 1
+    # A new geometry, grid layout or cutoff replaces the shell-pair mask.
+    # Keep separate input and output buffers so a failed call cannot publish
+    # partially updated derivatives. Reserve space for both generations.
+    history = vars(grids).pop('_boost_xc', None)
+    prev_wv = prev_v = next_wv = None
+    shape = (len(screen), ns, nc, PANEL_SIZE)
+    if np.prod(shape) * dm.itemsize + dm.nbytes <= memory * 5e5:
+        key = (xc, obj.omega, ns, nc, get_isa())
+        if history is not None and history[0] is vpairs and history[1] == key:
+            prev_wv, prev_v = history[2:]
+        next_wv = np.empty(shape)
+    del history
     v = np.zeros((ns, copies, nao, nao))
     # All panels are already contiguous. Each worker needs scratch for only
     # one panel, so keep the same team and scratch across the entire grid.
@@ -91,11 +104,18 @@ def _integrate(obj, mol, grids, xc, dm, kind, memory):
              mol.nbas, atm.ctypes, bas.ctypes, env.ctypes, loc.ctypes,
              panels.ctypes, screen.ctypes, lowest.ctypes)
     dll.dft_integrate(nc, len(screen), nao, copies, widths.ctypes, local_id,
-                      ns, dbins, vbins, scale, max_width, screened.ctypes, None, v.ctypes, *panel,
-                      *xc_args, point_weights.ctypes, ng, totals.ctypes)
+                      ns, dbins, vbins, scale, max_width, screened.ctypes, v.ctypes, *panel,
+                      *xc_args, point_weights.ctypes, ng, totals.ctypes,
+                      None if prev_wv is None else prev_wv.ctypes,
+                      None if next_wv is None else next_wv.ctypes)
     for mat in v:
         dll.dft_finish_v(mol.nbas, copies, loc.ctypes, vpairs.ctypes, mat.ctypes)
     v = v[:, 0] if copies == 1 else v[:, 0].copy()
+    if prev_v is not None:
+        v += prev_v
+    if next_wv is not None:
+        # PySCF may modify the returned matrix in place when adding J/K.
+        grids._boost_xc = (vpairs, key, next_wv, v.copy())
     return (totals[0], totals[2], v[0]) if ns == 1 else (totals[:ns], totals[2], v)
 
 
@@ -103,6 +123,9 @@ def _wrap(original, unrestricted):
     @wraps(original)
     def integrate(self, mol, grids, xc_code, dms, relativity=0, hermi=1,
                   max_memory=2000, verbose=None):
+        # Both the native AO kernel and libcgto reserve 40 contractions per shell.
+        if np.any(mol._bas[:, NCTR_OF] > 40):
+            raise NotImplementedError('NumInt supports at most 40 contractions per shell')
         if (type(self) is ni.NumInt and
                 type(grids) in (gg.Grids, _NativeGrids) and
                 hermi == 1 and not relativity and grids.mol is mol and
