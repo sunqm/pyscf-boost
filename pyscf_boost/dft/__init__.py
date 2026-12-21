@@ -1,1 +1,1 @@
-"""Compact molecular quadrature for real GGA and meta-GGA densities."""
+"""Compact molecular quadrature for real LDA, GGA and meta-GGA densities."""

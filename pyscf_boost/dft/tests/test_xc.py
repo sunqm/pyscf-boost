@@ -1,3 +1,5 @@
+import ctypes
+
 import numpy as np
 import pytest
 from pyscf import dft, gto, scf
@@ -16,6 +18,12 @@ def grids(mol):
     return g.build(with_non0tab=True)
 
 
+def native_grids(mol):
+    g = gen_grid.Grids(mol)
+    g.level = 0
+    return g.build()
+
+
 @pytest.fixture(params=['avx2', 'avx512'])
 def isa(request):
     if request.param == 'avx512' and misc.host_isa() != 'avx512':
@@ -28,50 +36,46 @@ def isa(request):
         misc.set_isa(previous)
 
 
+def single_point_grid(mol, point):
+    g = native_grids(mol)
+    # Repeat the point across the panel so padding does not change shell screening.
+    g._panels = np.empty((1, 3, gen_grid.PANEL_SIZE))
+    g._panels[0] = np.asarray(point)[:, None]
+    g._panels.flags.writeable = False
+    g.weights = np.ones(1)
+    g._screen = np.empty((1, mol.nbas), dtype=np.uint8)
+    screen = gen_grid.libdft.dft_screen_panels
+    screen.restype = None
+    screen(int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
+           1, g._panels.ctypes, dft.numint.NBINS, ctypes.c_double(g.cutoff), g._screen.ctypes)
+    return g
+
+
 def test_grid(mol, isa):
     g = grids(mol)
     dm = scf.hf.init_guess_by_minao(mol)
     ni = dft.numint.NumInt()
-    ref_rks = numint._rks(ni, mol, g, 'PBE', dm)
-    ref_uks = numint._uks(ni, mol, g, 'R2SCAN', (dm * .6, dm * .4))
+    ref_rks = dft.numint.nr_rks(ni, mol, g, 'PBE', dm)
+    dm_uks = np.array([dm * .6, dm * .4])
+    ref_uks = dft.numint.nr_uks(ni, mol, g, 'R2SCAN', dm_uks)
     phys = np.abs(g.weights) > min(1e-20, g.cutoff / np.count_nonzero(g.atm_idx >= 0))
     g_c, g_w = g.coords[phys], g.weights[phys]
     g_ord = np.lexsort((g_c[:, 2], g_c[:, 1], g_c[:, 0]))
     try:
         _patch.enable()
+        patched = dft.numint.NumInt()
         h = grids(mol)
         assert h.non0tab is None
         c_phys, w_phys = h.coords, h.weights
         h_ord = np.lexsort((c_phys[:, 2], c_phys[:, 1], c_phys[:, 0]))
         np.testing.assert_allclose(c_phys[h_ord], g_c[g_ord], atol=1e-12, rtol=1e-13)
         np.testing.assert_allclose(w_phys[h_ord], g_w[g_ord], atol=1e-12, rtol=1e-13)
-        for a, b in zip(ref_rks, ni.nr_rks(mol, h, 'PBE', dm)):
+        for a, b in zip(ref_rks, patched.nr_rks(mol, h, 'PBE', dm)):
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0)
-        for a, b in zip(ref_uks, ni.nr_uks(mol, h, 'R2SCAN', (dm * .6, dm * .4))):
+        for a, b in zip(ref_uks, patched.nr_uks(mol, h, 'R2SCAN', dm_uks)):
             np.testing.assert_allclose(a, b, atol=1e-10, rtol=0)
     finally:
         _patch.disable()
-
-
-@pytest.mark.parametrize('n', [1, 16, 17])
-def test_partition_atom_order(n, isa):
-    # Include mixed owners in a partial panel, and tiny weights that
-    # should survive a direct partition call in their input positions.
-    mol = gto.M(atom=[('He', (0, 0, 2*i)) for i in range(n)], basis='sto3g', verbose=0)
-    tab = {'He': (np.array([[0., 0., 0.], [0., 0., 3.], [1., 2., 0.]]),
-                  np.array([-1e-24, .25, 1.]))}
-    xyz, weights = gen_grid.get_partition(mol, tab)
-    ref, w = gen_grid._partition(mol, tab)
-    np.testing.assert_array_equal(xyz, ref)
-    np.testing.assert_allclose(weights, w, atol=1e-12, rtol=1e-13)
-    np.testing.assert_allclose(weights[::3], -1e-24, atol=0, rtol=1e-13)
-
-
-def test_hilbert_order(mol, isa):
-    empty = gen_grid.hilbert_order(mol, np.empty((0, 3)))
-    assert empty.shape == (0,) and empty.dtype == np.int32
-    xyz = np.array([[1., 0., 0.], [0., 0., 0.], [1., 0., 0.], [0., 0., 1.]])
-    np.testing.assert_array_equal(gen_grid.hilbert_order(mol, xyz), [1, 3, 0, 2])
 
 
 @pytest.mark.parametrize('adjust', [dft.radi.becke_atomic_radii_adjust,
@@ -86,23 +90,30 @@ def test_screened_partition(isa, adjust):
     # ring center. For the remote nucleus the six initial products vanish.
     tab = {mol.atom_symbol(i): (np.array([np.zeros(3), -r]), np.array([1., .25]))
            for i, r in enumerate(mol.atom_coords())}
-    xyz, w = gen_grid.get_partition(mol, tab, adjust)
-    ref, expected = gen_grid._partition(mol, tab, adjust)
-    np.testing.assert_array_equal(xyz, ref)
-    np.testing.assert_allclose(w, expected, atol=1e-12, rtol=1e-13)
+    g = gen_grid.Grids(mol)
+    g.radii_adjust = adjust
+    g.gen_atomic_grids = lambda *args: tab
+    g.build()
+    ref, expected = dft.gen_grid.get_partition(mol, tab, adjust)
+    keep = np.abs(expected) > min(1e-20, g.cutoff / len(expected))
+    # Sort ties by weight because multiple owners contribute at the center.
+    order = np.lexsort((g.weights, *g.coords.T))
+    target = np.lexsort((expected[keep], *ref[keep].T))
+    np.testing.assert_array_equal(g.coords[order], ref[keep][target])
+    np.testing.assert_allclose(g.weights[order], expected[keep][target], atol=1e-12, rtol=1e-13)
 
 
 def test_large_grid(isa):
     mol = gto.M(atom=[('He' if i % 2 else 'Be', (0., 0., 2*i)) for i in range(18)],
                 basis='sto3g', verbose=0)
     ref = grids(mol)
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.level = 0
-    gen_grid.grids_build(g)
+    g.build()
     assert g._panels.ndim == 3 and g._coords is None
     ni = dft.numint.NumInt()
     dm = np.eye(mol.nao)
-    for fn, original, d in [(numint.nr_rks, numint._rks, dm), (numint.nr_uks, numint._uks, (.6*dm, .4*dm))]:
+    for fn, original, d in [(numint.nr_rks, dft.numint.nr_rks, dm), (numint.nr_uks, dft.numint.nr_uks, np.array([.6*dm, .4*dm]))]:
         expected = original(ni, mol, ref, 'PBE', d)
         actual = fn(ni, mol, g, 'PBE', d)
         for x, y in zip(expected, actual):
@@ -113,12 +124,12 @@ def test_large_grid(isa):
 def test_panel_compaction(isa):
     # More than 32 panels of holes before the final wave of parallel moves.
     mol = gto.M(atom='He 0 0 0', basis='sto3g', verbose=0)
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     xyz = np.random.default_rng(42).random((160*gen_grid.PANEL_SIZE + 7, 3))
     weights = np.arange(len(xyz), dtype=float)
     weights[::2] = 0.
     g.gen_atomic_grids = lambda *args: {'He': (xyz, weights)}
-    gen_grid.grids_build(g)
+    g.build()
     order = g.weights.argsort()
     np.testing.assert_array_equal(g.weights[order], weights[1::2])
     np.testing.assert_array_equal(g.coords[order], xyz[1::2])
@@ -129,10 +140,10 @@ def test_panel_compaction(isa):
 def test_radial_rules(rule):
     # Isolate radial quadrature from rounding in the Becke partition.
     mol = gto.M(atom='He 0 0 0', basis='sto3g', verbose=0)
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.atom_grid = (12, 50)
     g.radi_method = rule
-    gen_grid.grids_build(g)
+    g.build()
     xyz, w = g.gen_atomic_grids(mol, g.atom_grid, rule, g.level, g.prune)['He']
     points = g.coords
     order = np.lexsort(points.T)
@@ -142,7 +153,7 @@ def test_radial_rules(rule):
 
 
 def test_atom_grid_dict(mol):
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.prune = None
     g.atom_grid = {'O': (12, 110), 'H': (5, 50)}
     _, _, _, offsets = gen_grid._prepare_radial_angular_tables(g, mol, mol.natm)
@@ -150,9 +161,9 @@ def test_atom_grid_dict(mol):
 
 
 def test_native_coords(mol):
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.level = 0
-    gen_grid.grids_build(g)
+    g.build()
     assert g._coords is None
     points = g.coords
     assert points.shape == (g.size, 3)
@@ -161,60 +172,52 @@ def test_native_coords(mol):
     with pytest.raises(NotImplementedError):
         g.make_mask(mol, points)
     g.reset()
+    with pytest.raises(AttributeError):
+        g.coords = points
     assert g.coords is None and getattr(g, '_panels', None) is None
-    gen_grid.grids_build(g)
-    gen_grid.grids_build(g, sort_grids=False, with_non0tab=True)
-    assert g.coords.ndim == 2 and g.non0tab is not None
-    gen_grid.grids_build(g)
     g.build()
-    assert type(g) is dft.gen_grid.Grids and g.atm_idx is not None
+    with pytest.raises(AssertionError):
+        g.build(sort_grids=False, with_non0tab=True)
+    g.build()
+    assert type(g) is gen_grid.Grids and g._panels is not None
 
 
 def test_grid_subclass(mol):
-    class CustomGrids(dft.gen_grid.Grids):
+    class CustomGrids(gen_grid.Grids):
         pass
 
-    g = CustomGrids(mol)
-    g.level = 0
-    gen_grid.grids_build(g, with_non0tab=True)
-    assert type(g) is CustomGrids
-    assert g.coords.shape == (g.size, 3) and g.non0tab is not None
+    with pytest.raises(AssertionError):
+        CustomGrids(mol).build()
 
 
-def test_native_pruning(mol):
-    g = dft.gen_grid.Grids(mol)
+def test_density_pruning_is_noop(mol):
+    g = gen_grid.Grids(mol)
     g.level = 0
-    gen_grid.grids_build(g)
+    g.build()
     rho = np.ones(g.size)
     rho[::2] = 0
     rho *= mol.nelectron / np.dot(rho, g.weights)
-    keep = np.abs(rho * g.weights) > 1e-6 / g.size
-    points, weights = g.coords[keep], g.weights[keep]
-    gen_grid.grids_prune_by_density_(g, rho, 1e-6)
+    points, weights = g.coords.copy(), g.weights.copy()
+    panels, screen = g._panels, g._screen
+    assert g.prune_by_density_(rho, 1e-6) is g
+    assert g._panels is panels and g._screen is screen
     np.testing.assert_array_equal(g.coords, points)
     np.testing.assert_array_equal(g.weights, weights)
     assert g.non0tab is None and g.atm_idx is None
 
 
-def test_weight_length(mol):
-    g = grids(mol)
-    ni = dft.numint.NumInt()
-    gen_grid._prepare_grid_cache(ni, mol, g)
-    g.weights = g.weights[:-1]
-    with pytest.raises(ValueError, match='same length'):
-        gen_grid._prepare_grid_cache(ni, mol, g)
+def test_grid_pair_screen(mol):
+    g = native_grids(mol)
+    raw = mol.get_overlap_cond()
+    np.testing.assert_array_equal(g._vpairs, raw < -np.log(dft.numint.NumInt.cutoff))
+    np.testing.assert_array_equal(g._overlap, np.exp(-raw))
 
 
 def test_custom_partition(mol):
-    def partition(*args, **kwargs):
-        xyz, weights = gen_grid._partition(*args, **kwargs)
-        return xyz, np.full_like(weights, 2.)
-
-    g = dft.gen_grid.Grids(mol)
-    g.level = 0
-    g.get_partition = partition
-    gen_grid.grids_build(g)
-    np.testing.assert_array_equal(g.weights[g.atm_idx >= 0], 2.)
+    g = gen_grid.Grids(mol)
+    g.get_partition = lambda *args: None
+    with pytest.raises(AssertionError):
+        g.build()
 
 
 def test_native_screen_inside_peak():
@@ -222,41 +225,40 @@ def test_native_screen_inside_peak():
     # full contraction bound even when the tail is below the cutoff.
     basis = [[4, [8., .1], [.25, .8], [.01, .2]]]
     mol = gto.M(atom='He 0 0 0', basis=basis, verbose=0)
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.cutoff = .1
     g.gen_atomic_grids = lambda *args: {'He': (np.array([[5., 0., 0.]]), np.ones(1))}
-    gen_grid.grids_build(g)
-    assert g._boost_screen[-1][0, 0] == 255
+    g.build()
+    assert g._screen[0, 0] == 255
 
 
 def test_native_weight_cutoff():
     # At each nucleus the owner's partition is one. Only the original
     # per-grid weight filter should remove points, even for tiny volumes.
     mol = gto.M(atom=[('He', (0, 0, 2*i)) for i in range(17)], basis='sto3g', verbose=0)
-    g = dft.gen_grid.Grids(mol)
+    g = gen_grid.Grids(mol)
     g.gen_atomic_grids = lambda *args, **kwargs: {
         'He': (np.zeros((2, 3)), np.array([5e-19, 5e-22]))}
-    gen_grid.grids_build(g)
+    g.build()
     assert g.size == mol.natm
     np.testing.assert_allclose(g.weights, 5e-19, atol=0, rtol=1e-13)
 
     # With no survivor, even the screened path must keep every weight.
     g.gen_atomic_grids = lambda *args, **kwargs: {
         'He': (np.zeros((1, 3)), np.array([-5e-22]))}
-    gen_grid.grids_build(g)
+    g.build()
     assert g.size == mol.natm
     np.testing.assert_allclose(g.weights, -5e-22, atol=0, rtol=1e-13)
 
 
 def test_native_all_weights_below_cutoff():
     mol = gto.M(atom='He 0 0 0', basis='sto3g', verbose=0)
-    g = dft.gen_grid.Grids(mol)
-    # A full panel and a partial one must both survive when _weight_mask
-    # would keep the entire grid.
+    g = gen_grid.Grids(mol)
+    # If all weights are tiny, keep both full and partial panels.
     xyz = np.arange(3 * (gen_grid.PANEL_SIZE + 7), dtype=float).reshape(-1, 3) * .01
     weights = np.linspace(-5e-22, 5e-22, len(xyz))
     g.gen_atomic_grids = lambda *args: {'He': (xyz, weights)}
-    gen_grid.grids_build(g)
+    g.build()
     coords = g.coords
     order = np.argsort(coords[:, 0])
     np.testing.assert_array_equal(coords[order], xyz)
@@ -264,49 +266,42 @@ def test_native_all_weights_below_cutoff():
 
 
 def test_grid_cache_lifetime(mol):
-    g = grids(mol)
-    ni = dft.numint.NumInt()
+    g = native_grids(mol)
     dm = scf.hf.init_guess_by_minao(mol)
-    original = type(g).__setattr__
     _patch.enable()
     try:
+        ni = dft.numint.NumInt()
         ni.nr_rks(mol, g, 'PBE', dm)
-        cached = g._boost_screen
+        cached = g._screen
         ni.nr_rks(mol, g, 'R2SCAN', dm * .99)
-        assert g._boost_screen is cached
-        rho = np.full(g.size, mol.nelectron / g.weights.sum())
-        g.prune_by_density_(rho, threshold=1e-6)
-        assert not hasattr(g, '_boost_screen')
-        ni.nr_rks(mol, g, 'PBE', dm)
-        prev = g._boost_screen
+        assert g._screen is cached
         g.build(with_non0tab=True)
-        assert g._boost_screen is not prev
-        eager = g._boost_screen
+        assert g._screen is not cached
+        eager = g._screen
         ni.nr_rks(mol, g, 'PBE', dm)
-        assert g._boost_screen is eager
+        assert g._screen is eager
         assert not g.coords.flags.writeable
         points = g.coords
         with pytest.raises(AttributeError):
             g.coords = points.copy()
         with pytest.raises(AttributeError):
             g.coords = None
-        assert g.coords is points and g._boost_screen is eager
+        assert g.coords is points and g._screen is eager
         g.build()
-        assert g._boost_screen is not eager and g._coords is None
+        assert g._screen is not eager and g._coords is None
         g.reset()
-        assert not hasattr(g, '_boost_screen')
+        assert g._screen is g._overlap is g._vpairs is None
     finally:
         _patch.disable()
-    assert type(g).__setattr__ is original
 
 
 @pytest.mark.parametrize('change', ['geometry', 'exponent', 'shell', 'atom'])
-def test_molecular_screen_invalidation(mol, change):
-    g = grids(mol)
+def test_molecular_screen_rebuild(mol, change):
+    g = native_grids(mol)
     ni = dft.numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
     numint.nr_rks(ni, mol, g, 'PBE', dm)
-    cached = g._boost_screen
+    cached = g._screen
     if change == 'geometry':
         mol._env[mol._atm[0, gto.PTR_COORD]] += .25
     elif change == 'exponent':
@@ -316,30 +311,25 @@ def test_molecular_screen_invalidation(mol, change):
         mol._bas[first, gto.ATOM_OF] = 1
     else:
         mol._atm[[1, 2], gto.PTR_COORD] = mol._atm[[2, 1], gto.PTR_COORD]
-    g.non0tab[:] = g.make_mask(mol, g.coords)
+    g.build()
+    assert g._screen is not cached
     actual = numint.nr_rks(ni, mol, g, 'PBE', dm)
-    assert g._boost_screen is not cached
-    del g._boost_screen
-    expected = numint.nr_rks(ni, mol, g, 'PBE', dm)
+    expected = numint.nr_rks(ni, mol, native_grids(mol), 'PBE', dm)
     for x, y in zip(expected, actual):
         np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
 
 
-def test_moved_points(mol):
+def test_numint_requires_native_grids(mol):
     g = grids(mol)
     ni = dft.numint.NumInt()
-    dm = scf.hf.init_guess_by_minao(mol)
-    numint.nr_rks(ni, mol, g, 'PBE', dm)
-    g.coords[:, 0] += 1e-5
-    g.non0tab[:] = g.make_mask(mol, g.coords)
-    expected = numint._rks(ni, mol, g, 'PBE', dm)
-    actual = numint.nr_rks(ni, mol, g, 'PBE', dm)
-    for x, y in zip(expected, actual):
-        np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
+    dm = np.eye(mol.nao)
+    for fn, d in [(numint.nr_rks, dm), (numint.nr_uks, np.array([dm, dm]))]:
+        with pytest.raises(AssertionError, match='native'):
+            fn(ni, mol, g, 'PBE', d)
 
 
 def test_weight_screen(mol):
-    g = grids(mol)
+    g = native_grids(mol)
     ni = dft.numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
     original = g.weights.copy()
@@ -350,33 +340,33 @@ def test_weight_screen(mol):
             g.weights[1::3] = -1e-25
         if mode == 'reweight':
             # Change weights without changing the active points or their order.
-            cached = g._boost_screen
+            cached = g._screen
             g.weights[g.weights > 1e-8] *= .9
         weights = g.weights.copy()
-        expected = numint._rks(ni, mol, g, 'R2SCAN', dm)
+        expected = dft.numint.nr_rks(ni, mol, g, 'R2SCAN', dm)
         actual = numint.nr_rks(ni, mol, g, 'R2SCAN', dm)
         if mode == 'reweight':
-            assert g._boost_screen is cached
+            assert g._screen is cached
         np.testing.assert_array_equal(g.weights, weights)
         for x, y in zip(expected, actual):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
 
 
 def test_incremental_xc_matrix(mol, isa, monkeypatch):
-    g = grids(mol)
+    g = native_grids(mol)
     ni = dft.numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
-    integrate = numint.dll.dft_integrate
+    integrate = numint.libdft.dft_integrate
     updates = []
 
     def record(*args):
         updates.append(args[-2] is not None)
         return integrate(*args)
 
-    monkeypatch.setattr(numint.dll, 'dft_integrate', record)
-    for xc in ('PBE', 'R2SCAN'):
-        for fn, ref, d in [(numint.nr_rks, numint._rks, dm),
-                           (numint.nr_uks, numint._uks, np.array([dm*.6, dm*.4]))]:
+    monkeypatch.setattr(numint.libdft, 'dft_integrate', record)
+    for xc in ('LDA,VWN', 'PBE', 'R2SCAN'):
+        for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm),
+                           (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             updates.clear()
             for scale in (1., .9, .999999, .999999):
                 result = fn(ni, mol, g, xc, d*scale)
@@ -384,50 +374,55 @@ def test_incremental_xc_matrix(mol, isa, monkeypatch):
                 for a, b in zip(result, expected):
                     np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
                 result[2].fill(0.)  # A caller can overwrite the returned matrix.
-            fn(ni, mol, g, xc, d, max_memory=0)
-            assert updates == [False, True, True, True, False]
-            assert not hasattr(g, '_boost_xc')
+            result = fn(ni, mol, g, xc, d, max_memory=0)
+            assert updates == [False, True, True, True, True]
+            np.testing.assert_allclose(result[2], ref(ni, mol, g, xc, d)[2], rtol=0, atol=1e-10)
+            assert hasattr(ni, '_xc_matrix_cache')
+            assert not hasattr(g, '_xc_matrix_cache')
+    fn(dft.numint.NumInt(), mol, g, xc, d)
+    assert not updates[-1]
+    fn(ni, mol, native_grids(mol), xc, d)
+    assert not updates[-1]
 
 
 @pytest.mark.parametrize('cart', [False, True])
-def test_numint(mol, cart, isa, monkeypatch):
-
-    cgto = numint._cgto
-
-    class WithoutGemm:
-        def __getattr__(self, name):
-            assert name != 'dgemm_'
-            return getattr(cgto, name)
-
-    monkeypatch.setattr(numint, '_cgto', WithoutGemm())
+def test_numint(mol, cart, isa):
     mol.cart = cart
     dm = scf.hf.init_guess_by_minao(mol)
     ni = dft.numint.NumInt()
-    g = grids(mol)
-    for xc in ('PBE', 'PBE0', 'B3LYP', 'WB97X', 'R2SCAN', 'WB97M_V'):
-        for fn, ref, d in [(numint.nr_rks, numint._rks, dm),
-                           (numint.nr_uks, numint._uks, (dm*.6, dm*.4))]:
+    g = native_grids(mol)
+    for xc in ('LDA', 'LDA,VWN', 'PBE', 'PBE0', 'B3LYP', 'WB97X', 'R2SCAN', 'WB97M_V'):
+        for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm),
+                           (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             expected = ref(ni, mol, g, xc, d)
             result = fn(ni, mol, g, xc, d, max_memory=1)
-            assert hasattr(g, '_boost_screen')
+            assert g._screen is not None
             for a, b in zip(expected, result):
                 np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
 
 
-def test_angular_shells(isa):
-    # Mix direct spherical contractions with a libcgto h shell in one panel.
-    basis = [[l, [1.8, .3, .4], [.5, .7, -.2]] for l in range(6)]
-    mol = gto.M(atom='He 0 0 0; He 0 0 2', basis=basis, verbose=0)
-    g = grids(mol)
+@pytest.mark.parametrize('cart', [False, True])
+def test_angular_shells(isa, cart):
+    # Two contractions per shell exercise the output strides and both
+    # higher spherical orders exercise the recurrence beyond g.
+    basis = [[l, [1.8, .3, .4], [.5, .7, -.2]] for l in range(7)]
+    mol = gto.M(atom='He 0 0 0; He 0 0 2', basis=basis, cart=cart, verbose=0)
+    g = native_grids(mol)
     ni = dft.numint.NumInt()
     c = np.random.default_rng(197).normal(size=(2, mol.nao, 3)) * .08
     c[1, :mol.nao//3] = 0
     dm = c @ c.transpose(0, 2, 1)
-    for xc in ('PBE', 'R2SCAN'):
-        expected = numint._uks(ni, mol, g, xc, dm)
+    for xc in ('LDA,VWN', 'PBE', 'R2SCAN'):
+        expected = dft.numint.nr_uks(ni, mol, g, xc, dm)
         actual = numint.nr_uks(ni, mol, g, xc, dm)
         for x, y in zip(expected, actual):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
+
+
+def test_angular_limit():
+    mol = gto.M(atom='He 0 0 0', basis=[[7, [1., 1.]]], verbose=0)
+    with pytest.raises(AssertionError):
+        numint.nr_rks(dft.numint.NumInt(), mol, gen_grid.Grids(mol), 'PBE', np.eye(mol.nao))
 
 
 @pytest.mark.parametrize('radius, coefficient', [(3.6, .01), (3.9, 100.)])
@@ -436,10 +431,7 @@ def test_density_pair_screen(radius, coefficient):
     # tests small-coefficient trimming and the initial AO pair cutoff.
     mol = gto.M(atom='He 0 0 0', basis=[[0, [5., 1.]], [0, [1., 1.]]], verbose=0)
     dm = np.diag([1., coefficient])
-    g = dft.gen_grid.Grids(mol)
-    g.coords = np.array([[radius, 0., 0.]])
-    g.weights = np.ones(1)
-    g.non0tab = g.screen_index = g.make_mask(mol, g.coords)
+    g = single_point_grid(mol, (radius, 0., 0.))
     ao = mol.eval_gto('GTOval_sph', g.coords)
     expected = (ao @ dm @ ao.T)[0, 0]
     ni = dft.numint.NumInt()
@@ -459,12 +451,9 @@ def test_spin_tail():
     dm = np.zeros((2, mol.nao, mol.nao))
     dm[0][pair] = np.linalg.inv(s)
     dm[1][pair] = np.outer(c, c) / (c @ s @ c)
-    g = dft.gen_grid.Grids(mol)
-    g.coords = np.array([[10.2, 0., -1.2]])
-    g.weights = np.ones(1)
-    g.non0tab = g.screen_index = g.make_mask(mol, g.coords)
+    g = single_point_grid(mol, (10.2, 0., -1.2))
     ni = dft.numint.NumInt()
-    expected = numint._uks(ni, mol, g, 'R2SCAN', dm)
+    expected = dft.numint.nr_uks(ni, mol, g, 'R2SCAN', dm)
     actual = numint.nr_uks(ni, mol, g, 'R2SCAN', dm)
     np.testing.assert_allclose(actual[0], expected[0], atol=0, rtol=1e-11)
     assert np.isfinite(actual[1]) and np.isfinite(actual[2]).all()
@@ -484,35 +473,42 @@ def test_scf(mol):
         assert abs(energy()-ref) < 1e-9
     finally:
         _patch.disable()
-    assert dft.numint.NumInt.nr_rks is numint._rks
+    assert dft.numint.NumInt.nr_rks is dft.numint.nr_rks
 
 
-def test_unbuilt_grid_fallback(mol):
-    g = dft.gen_grid.Grids(mol)
-    g.level = 0
+def test_native_lda_unbuilt_grid(mol):
     dm = scf.hf.init_guess_by_minao(mol)
     ni = dft.numint.NumInt()
-    ref = numint._rks(ni, mol, grids(mol), 'LDA,VWN', dm)
+    ref = dft.numint.nr_rks(ni, mol, grids(mol), 'LDA,VWN', dm)
     try:
         _patch.enable()
+        assert dft.Grids is dft.gen_grid.Grids is gen_grid.Grids
+        assert dft.numint.NumInt is numint.NumInt
+        ni = dft.numint.NumInt()
+        assert ni.block_loop is NotImplemented
+        g = dft.Grids(mol)
+        g.level = 0
         result = ni.nr_rks(mol, g, 'LDA,VWN', dm)
-        assert g.coords.shape == (g.size, 3) and g.non0tab is None
+        assert g._coords is None and g.non0tab is None
+        assert ni._xc_matrix_cache[2].shape == (len(g._panels), 1, 1, gen_grid.PANEL_SIZE)
         for x, y in zip(ref, result):
             np.testing.assert_allclose(x, y, rtol=0, atol=1e-10)
     finally:
         _patch.disable()
 
 
-def test_fallbacks(mol):
-    g = grids(mol)
+def test_unsupported_inputs(mol):
+    g = native_grids(mol)
     dm = scf.hf.init_guess_by_minao(mol)
-    ni = dft.numint.NumInt()
-    for xc, d, hermi in [('LDA,VWN', dm, 1), ('PBE', dm.astype(complex), 1),
-                         ('PBE', [dm, dm], 1), ('PBE', dm, 0)]:
-        expected = numint._rks(ni, mol, g, xc, d, hermi=hermi)
-        result = numint.nr_rks(ni, mol, g, xc, d, hermi=hermi)
-        for a, b in zip(expected, result):
-            np.testing.assert_allclose(a, b, rtol=0, atol=1e-11)
+    patched = numint.NumInt()
+    for fn, d in [(patched.nr_rks, dm), (patched.nr_uks, np.array([dm*.6, dm*.4]))]:
+        with pytest.raises(AssertionError):
+            fn(mol, g, 'PBE', d, hermi=0)
+        with pytest.raises(AssertionError):
+            fn(mol, g, 'PBE', d.astype(complex))
+        batch = np.stack([d, d*.9], axis=-3)
+        with pytest.raises(AssertionError):
+            fn(mol, g, 'PBE', batch)
 
 
 @pytest.mark.parametrize('distance', [3., 5.])
@@ -521,29 +517,31 @@ def test_imbalanced_density(distance):
     mol = gto.M(atom=[('H', (0., 0., distance*i)) for i in range(12)],
                 basis='cc-pvdz', verbose=0)
     g = grids(mol)
+    native = native_grids(mol)
     c = np.random.default_rng(870).normal(size=(mol.nao, 4))
     c[:mol.nao//12] *= 4
     c[mol.nao//2:] *= .002
     dm = c @ c.T
     ni = dft.numint.NumInt()
-    for fn, ref, d in [(numint.nr_rks, numint._rks, dm), (numint.nr_uks, numint._uks, (dm*.6, dm*.4))]:
+    for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm), (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
         expected = ref(ni, mol, g, 'R2SCAN', d)
-        result = fn(ni, mol, g, 'R2SCAN', d, max_memory=1)
+        result = fn(ni, mol, native, 'R2SCAN', d, max_memory=1)
         for a, b in zip(expected, result):
             np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
     try:
         _patch.enable()
+        patched = dft.numint.NumInt()
         h = grids(mol)
         assert h.non0tab is None
-        for fn, ref, d in [(ni.nr_rks, numint._rks, dm), (ni.nr_uks, numint._uks, (dm*.6, dm*.4))]:
+        for fn, ref, d in [(patched.nr_rks, dft.numint.nr_rks, dm), (patched.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             expected = ref(ni, mol, g, 'R2SCAN', d)
             result = fn(mol, h, 'R2SCAN', d, max_memory=1)
             for a, b in zip(expected, result):
                 np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
-        native = h._panels
-        exp_lda = numint._rks(ni, mol, g, 'LDA,VWN', dm)
-        res_lda = ni.nr_rks(mol, h, 'LDA,VWN', dm)
-        assert h._panels is native
+        panels = h._panels
+        exp_lda = dft.numint.nr_rks(ni, mol, g, 'LDA,VWN', dm)
+        res_lda = patched.nr_rks(mol, h, 'LDA,VWN', dm)
+        assert h._panels is panels
         for a, b in zip(exp_lda, res_lda):
             np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
     finally:

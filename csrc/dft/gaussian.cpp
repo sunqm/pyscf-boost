@@ -1,156 +1,317 @@
-#include "dispatch.h"
+#include "gaussian.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-// exp(-x) for x = alpha*r^2 >= 0. Reduce to |r| <= log(2)/2 with
-// split log(2), then use Estrin's scheme to keep the FMAs independent.
+namespace DFT_SIMD {
+
+// For x = alpha * distance^2 >= 0, write exp(-x) = 2^(-k) exp(r).
+// Round k to the nearest x/log(2) and subtract with a split log(2)
+// to retain the low bits of r. With |r| <= log(2)/2, the degree-12
+// Taylor remainder is at most sqrt(2)*(log(2)/2)^13/13! in absolute
+// value for exp(r), before rounding. Estrin groups independent FMAs.
 static inline double radial(double x) {
-    x=std::min(x,709.);
-    double k=std::floor(x*1.4426950408889634+.5);
-    double r=std::fma(k,0.6931471805582987,-x);
-    r=std::fma(k,1.6465949582897082e-12,r);
-    double r2=r*r, r4=r2*r2;
-    double p2=.5+r/6;
-    double p4=1./24+r/120;
-    double p6=1./720+r/5040;
-    double p8=1./40320+r/362880;
-    double p10=1./3628800+r*(1./39916800+r/479001600);
-    double p=(p2+r2*p4)+r4*(p6+r2*p8)+r4*r4*p10;
-    // k = 1023 gives zero in the negligible subnormal tail.
-    uint64_t bits=uint64_t(1023-int(k))<<52;
+    // Cap k at 1023 so the biased binary64 exponent 1023-k cannot
+    // go negative. At k=1023 the zero mantissa gives zero exactly.
+    x = std::min(x, 709.0);
+    const double k = std::floor(x * 1.4426950408889634 + 0.5);
+    double r = std::fma(k, 0.6931471805582987, -x);
+    r = std::fma(k, 1.6465949582897082e-12, r);
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
+    const double p2 = 0.5 + r / 6.0;
+    const double p4 = 1.0 / 24.0 + r / 120.0;
+    const double p6 = 1.0 / 720.0 + r / 5040.0;
+    const double p8 = 1.0 / 40320.0 + r / 362880.0;
+    const double p10 = 1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r / 479001600.0);
+    const double p = (p2 + r2 * p4) + r4 * (p6 + r2 * p8) + r4 * r4 * p10;
+    const uint64_t bits = uint64_t(1023 - int(k)) << 52;
     double scale;
-    std::memcpy(&scale,&bits,sizeof(scale));
-    return scale*(1+(r+r2*p));
-}
-
-// Contract radial factors and twice their derivatives with respect to r^2.
-// libcgto pads each row to 56, the direct panel uses the entire row.
-template<int B, int stride>
-static void contract_radial(double *out, const double *rr, const double *alpha,
-                            const double *coeff, int np, int nc, double factor) {
-    double *deriv=out+40*stride;
-    double prim[B];
-    // At alpha*r^2 > 128 the radial factor is below 3e-56. Leave
-    // ample headroom for angular powers and first derivatives.
-    double min_rr=*std::min_element(rr,rr+B);
-    bool first=true;
-    for (int i=0; i<np; ++i) {
-        if (alpha[i]*min_rr>128) continue;
-#pragma omp simd
-        for (int k=0; k<B; ++k)
-            prim[k]=factor*radial(alpha[i]*rr[k]);
-        for (int j=0; j<nc; ++j) {
-            double c=coeff[j*np+i], d=-2*alpha[i]*c;
-#pragma omp simd
-            for (int k=0; k<B; ++k) {
-                int h=j*stride+k;
-                out[h]=(first ? 0. : out[h])+c*prim[k];
-                deriv[h]=(first ? 0. : deriv[h])+d*prim[k];
-            }
-        }
-        first=false;
-    }
-    if (first) {
-        std::fill_n(out,nc*stride,0.);
-        std::fill_n(deriv,nc*stride,0.);
-    }
-}
-
-extern "C" int DFT_KERNEL(gaussian)(double *out, double *xyz, double *alpha, double *coeff,
-                        int, int np, int nc, size_t, double factor) {
-    constexpr int B=32, stride=56;
-    double rr[B];
-    for (int k=0; k<B; ++k)
-        rr[k]=xyz[k]*xyz[k]+xyz[stride+k]*xyz[stride+k]+xyz[2*stride+k]*xyz[2*stride+k];
-    contract_radial<B,stride>(out,rr,alpha,coeff,np,nc,factor);
-    return 1;
+    std::memcpy(&scale, &bits, sizeof(scale));
+    return scale * (1.0 + (r + r2 * p));
 }
 
 namespace {
-constexpr int B=64;
+constexpr int B = DFT_PANEL_SIZE;
 
-// Real solid harmonics in libcint order. Apply the product rule to the
-// polynomial and the radial contraction once per AO and grid point.
-template<int L, bool single>
-inline void harmonics(double *out, int pitch, int stride, const double *xyz, const double *prim,
-                      double alpha, double coeff) {
+// Each contraction stores one row of values and an optional derivative. Multiplying
+// the second row (twice the derivative in r^2) by x, y or z gives the
+// Cartesian derivative without dividing by the radius at the nucleus.
+template <bool gradients>
+void contract_radial(double *out, const double *rr, const double *alpha,
+                     const double *coeff, int nprim, int nctr, double factor) {
+    constexpr int stride = gradients ? 2 * B : B;
+    double prim[B];
+    // At alpha*r^2 > 128 the radial factor is below 3e-56. Leave
+    // ample headroom for angular powers and first derivatives.
+    const double min_rr = *std::min_element(rr, rr + B);
+    bool first = true;
+    for (int i = 0; i < nprim; ++i) {
+        if (alpha[i] * min_rr > 128.0) continue;
 #pragma omp simd
-    for (int g=0; g<B; ++g) {
-        double x=xyz[g], y=xyz[B+g], z=xyz[2*B+g];
-        double e=single ? coeff*radial(alpha*xyz[3*B+g]) : prim[g];
-        double d=single ? -2*alpha*e : prim[40*B+g];
-        double dx=d*x, dy=d*y, dz=d*z;
+        for (int g = 0; g < B; ++g)
+            prim[g] = factor * radial(alpha[i] * rr[g]);
+        for (int j = 0; j < nctr; ++j) {
+            const double c = coeff[j * nprim + i];
+            const double d = -2.0 * alpha[i] * c;
+#pragma omp simd
+            for (int g = 0; g < B; ++g) {
+                const int h = stride * j + g;
+                out[h] = (first ? 0.0 : out[h]) + c * prim[g];
+                if constexpr (gradients)
+                    out[h + B] = (first ? 0.0 : out[h + B]) + d * prim[g];
+            }
+        }
+        first = false;
+    }
+    if (first) std::fill_n(out, stride * nctr, 0.0);
+}
+
+// Real solid harmonics in libcint order. For s and p, cart_normalization
+// supplies the normalization through factor. For d through g the constants
+// in put() include the angular normalization of the Cartesian polynomials.
+// Point g stays contiguous for both layouts. ao_stride advances one AO and
+// field_stride advances one field (value, dx, dy, dz), both in doubles.
+template <int L, bool single_primitive, bool gradients>
+inline void harmonics(double *out, int ao_stride, int field_stride, const double *xyz,
+                      const double *prim, double alpha, double coeff) {
+#pragma omp simd
+    for (int g = 0; g < B; ++g) {
+        const double x = xyz[g];
+        const double y = xyz[B + g];
+        const double z = xyz[2 * B + g];
+        const double e = single_primitive ? coeff * radial(alpha * xyz[3 * B + g]) : prim[g];
+        double d = 0.0;
+        if constexpr (gradients)
+            d = single_primitive ? -2.0 * alpha * e : prim[B + g];
+        const double dx = d * x, dy = d * y, dz = d * z;
         auto put = [&](int i, double c, double p, double px, double py, double pz) {
-            double *dst=out+i*pitch+g;
-            dst[0]=c*e*p;
-            dst[stride]=c*(dx*p+e*px);
-            dst[2*stride]=c*(dy*p+e*py);
-            dst[3*stride]=c*(dz*p+e*pz);
+            double *dst = out + i * ao_stride + g;
+            dst[0] = c * e * p;
+            if constexpr (!gradients) return;
+            dst[field_stride] = c * (dx * p + e * px);
+            dst[2 * field_stride] = c * (dy * p + e * py);
+            dst[3 * field_stride] = c * (dz * p + e * pz);
         };
-        double xx=x*x, yy=y*y, zz=z*z, xy=x*y, yz=y*z, xz=x*z;
-        double r=xx+yy, q=xx-yy;
-        if constexpr (L==0) {
-            put(0,1,1,0,0,0);
-        } else if constexpr (L==1) {
-            put(0,1,x,1,0,0);
-            put(1,1,y,0,1,0);
-            put(2,1,z,0,0,1);
-        } else if constexpr (L==2) {
-            constexpr double a=1.0925484305920792, b=.31539156525252;
-            put(0,a,xy,y,x,0);
-            put(1,a,yz,0,z,y);
-            put(2,b,2*zz-r,-2*x,-2*y,4*z);
-            put(3,a,xz,z,0,x);
-            put(4,a*.5,q,2*x,-2*y,0);
-        } else if constexpr (L==3) {
-            constexpr double a=.59004358992664352, b=2.8906114426405543;
-            constexpr double c=.45704579946446572, h=.37317633259011540;
-            double u=4*zz-r;
-            put(0,a,y*(3*xx-yy),6*xy,3*q,0);
-            put(1,b,xy*z,yz,xz,xy);
-            put(2,c,y*u,-2*xy,u-2*yy,8*yz);
-            put(3,h,z*(2*zz-3*r),-6*xz,-6*yz,6*zz-3*r);
-            put(4,c,x*u,u-2*xx,-2*xy,8*xz);
-            put(5,b*.5,z*q,2*xz,-2*yz,q);
-            put(6,a,x*(xx-3*yy),3*q,-6*xy,0);
+        const double xx = x * x, yy = y * y, zz = z * z;
+        const double xy = x * y, yz = y * z, xz = x * z;
+        const double r = xx + yy, q = xx - yy;
+        if constexpr (L == 0) {
+            put(0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        } else if constexpr (L == 1) {
+            put(0, 1.0, x, 1.0, 0.0, 0.0);
+            put(1, 1.0, y, 0.0, 1.0, 0.0);
+            put(2, 1.0, z, 0.0, 0.0, 1.0);
+        } else if constexpr (L == 2) {
+            constexpr double a = 1.0925484305920792;
+            constexpr double b = 0.31539156525252;
+            put(0, a, xy, y, x, 0.0);
+            put(1, a, yz, 0.0, z, y);
+            put(2, b, 2.0 * zz - r, -2.0 * x, -2.0 * y, 4.0 * z);
+            put(3, a, xz, z, 0.0, x);
+            put(4, 0.5 * a, q, 2.0 * x, -2.0 * y, 0.0);
+        } else if constexpr (L == 3) {
+            constexpr double a = 0.59004358992664352;
+            constexpr double b = 2.8906114426405543;
+            constexpr double c = 0.45704579946446572;
+            constexpr double h = 0.37317633259011540;
+            const double u = 4.0 * zz - r;
+            put(0, a, y * (3.0 * xx - yy), 6.0 * xy, 3.0 * q, 0.0);
+            put(1, b, xy * z, yz, xz, xy);
+            put(2, c, y * u, -2.0 * xy, u - 2.0 * yy, 8.0 * yz);
+            put(3, h, z * (2.0 * zz - 3.0 * r), -6.0 * xz, -6.0 * yz, 6.0 * zz - 3.0 * r);
+            put(4, c, x * u, u - 2.0 * xx, -2.0 * xy, 8.0 * xz);
+            put(5, 0.5 * b, z * q, 2.0 * xz, -2.0 * yz, q);
+            put(6, a, x * (xx - 3.0 * yy), 3.0 * q, -6.0 * xy, 0.0);
         } else {
-            constexpr double a=2.5033429417967046, b=1.7701307697799304;
-            constexpr double c=.94617469575755997, h=.66904654355728921;
-            constexpr double j=.10578554691520431;
-            double u=6*zz-r, v=4*zz-3*r, w=4*zz-r, xyz3=xy*z;
-            double s=3*xx-yy, t=xx-3*yy;
-            put(0,a,xy*q,y*s,x*t,0);
-            put(1,b,yz*s,6*xyz3,3*z*q,y*s);
-            put(2,c,xy*u,y*(u-2*xx),x*(u-2*yy),12*xyz3);
-            put(3,h,yz*v,-6*xyz3,z*(v-6*yy),3*y*w);
-            put(4,j,8*zz*zz-24*r*zz+3*r*r,12*x*(r-4*zz),12*y*(r-4*zz),16*z*(2*zz-3*r));
-            put(5,h,xz*v,z*(v-6*xx),-6*xyz3,3*x*w);
-            put(6,c*.5,q*u,4*x*(3*zz-xx),-4*y*(3*zz-yy),12*z*q);
-            put(7,b,xz*t,3*z*q,-6*xyz3,x*t);
-            put(8,a*.25,q*q-4*xy*xy,4*x*t,-4*y*s,0);
+            constexpr double a = 2.5033429417967046;
+            constexpr double b = 1.7701307697799304;
+            constexpr double c = 0.94617469575755997;
+            constexpr double h = 0.66904654355728921;
+            constexpr double j = 0.10578554691520431;
+            const double u = 6.0 * zz - r;
+            const double v = 4.0 * zz - 3.0 * r;
+            const double w = 4.0 * zz - r;
+            const double xyz3 = xy * z;
+            const double s = 3.0 * xx - yy;
+            const double t = xx - 3.0 * yy;
+            put(0, a, xy * q, y * s, x * t, 0.0);
+            put(1, b, yz * s, 6.0 * xyz3, 3.0 * z * q, y * s);
+            put(2, c, xy * u, y * (u - 2.0 * xx), x * (u - 2.0 * yy), 12.0 * xyz3);
+            put(3, h, yz * v, -6.0 * xyz3, z * (v - 6.0 * yy), 3.0 * y * w);
+            put(4, j, 8.0 * zz * zz - 24.0 * r * zz + 3.0 * r * r,
+                12.0 * x * (r - 4.0 * zz), 12.0 * y * (r - 4.0 * zz),
+                16.0 * z * (2.0 * zz - 3.0 * r));
+            put(5, h, xz * v, z * (v - 6.0 * xx), -6.0 * xyz3, 3.0 * x * w);
+            put(6, 0.5 * c, q * u, 4.0 * x * (3.0 * zz - xx), -4.0 * y * (3.0 * zz - yy),
+                12.0 * z * q);
+            put(7, b, xz * t, 3.0 * z * q, -6.0 * xyz3, x * t);
+            put(8, 0.25 * a, q * q - 4.0 * xy * xy, 4.0 * x * t, -4.0 * y * s, 0.0);
         }
     }
 }
 
-template<int L>
-void shell(double *out, int pitch, int stride, const double *xyz, const double *alpha,
-           const double *coeff, int np, int nc, double factor, double *prim) {
-    if (np==1 && nc==1) {
-        harmonics<L,true>(out,pitch,stride,xyz,nullptr,alpha[0],coeff[0]*factor);
-    } else {
-        contract_radial<B,B>(prim,xyz+3*B,alpha,coeff,np,nc,factor);
-        for (int j=0; j<nc; ++j)
-            harmonics<L,false>(out+j*(2*L+1)*pitch,pitch,stride,xyz,prim+j*B,0.,0.);
+// Cartesian order descends first in the x power and then in the y power.
+// Share powers across monomials and contractions. A leading zero row
+// makes the derivative of t^0 zero even when the coordinate t is zero.
+template <bool gradients>
+void cartesian(double *out, int ao_stride, int field_stride, int l, const double *xyz,
+               const double *rad, int nctr, double *powers) {
+    const int ncart = (l + 1) * (l + 2) / 2;
+    const int axis_size = (l + 2) * B;
+    for (int axis = 0; axis < 3; ++axis) {
+        double *base = powers + axis * axis_size;
+        std::fill_n(base, B, 0.0);
+        std::fill_n(base + B, B, 1.0);
+        for (int k = 1; k <= l; ++k) {
+#pragma omp simd
+            for (int g = 0; g < B; ++g)
+                base[(k + 1) * B + g] = base[k * B + g] * xyz[axis * B + g];
+        }
+    }
+    for (int i = l; i >= 0; --i) {
+        const double *xp = powers + (i + 1) * B;
+        for (int j = l - i; j >= 0; --j) {
+            const int k = l - i - j;
+            const double *yp = powers + axis_size + (j + 1) * B;
+            const double *zp = powers + 2 * axis_size + (k + 1) * B;
+            for (int c = 0; c < nctr; ++c) {
+                double *dst = out + c * ncart * ao_stride;
+                const double *r = rad + c * (gradients ? 2 * B : B);
+#pragma omp simd
+                for (int g = 0; g < B; ++g) {
+                    const double xy = xp[g] * yp[g];
+                    const double p = xy * zp[g];
+                    dst[g] = r[g] * p;
+                    if constexpr (!gradients) continue;
+                    const double d = r[B + g] * p;
+                    dst[field_stride + g] = d * xyz[g] + r[g] * i * xp[g - B] * yp[g] * zp[g];
+                    dst[2 * field_stride + g] = d * xyz[B + g] + r[g] * j * xp[g] * yp[g - B] * zp[g];
+                    dst[3 * field_stride + g] = d * xyz[2 * B + g] + r[g] * k * xy * zp[g - B];
+                }
+            }
+            out += ao_stride;
+        }
     }
 }
+
+// Real h and i solid harmonics in m = -l,...,l order. Factor each into
+// (x+iy)^m and a real polynomial Q_l(z,r^2) for m >= 0. The real part
+// goes to +m, the imaginary part to -m. This avoids Cartesian expansion
+// and stays regular at the origin and on the polar axis.
+template <bool gradients>
+void solid_harmonics(double *out, int ao_stride, int field_stride, int l, const double *xyz,
+                     const double *rad, int nctr) {
+    double re[B], im[B];
+    std::fill_n(re, B, 1.0);
+    std::fill_n(im, B, 0.0);
+    double norm = std::sqrt((2 * l + 1) / (4.0 * M_PI));
+    for (int m = 0; m <= l; ++m) {
+        // Absorb (2m-1)!! into the spherical normalization so Q_m = 1.
+        // Real harmonics with nonzero m carry an additional sqrt(2).
+        if (m) norm *= (2 * m - 1) * std::sqrt((m == 1 ? 2.0 : 1.0) / ((l + m) * (l - m + 1)));
+        for (int g = 0; g < B; ++g) {
+            const double x = xyz[g];
+            const double y = xyz[B + g];
+            const double z = xyz[2 * B + g];
+            const double rr = xyz[3 * B + g];
+            // Differentiate the associated Legendre recurrence in rr at
+            // fixed z. The total z derivative is (l+m)*Q_{l-1}.
+            double prev = 0.0, q = 1.0, dprev = 0.0, dq = 0.0;
+            for (int n = m + 1; n <= l; ++n) {
+                const double a = (2 * n - 1) * z;
+                const double b = n + m - 1;
+                const double inv = 1.0 / (n - m);
+                const double next = (a * q - b * rr * prev) * inv;
+                if constexpr (gradients) {
+                    const double dnext = (a * dq - b * (prev + rr * dprev)) * inv;
+                    dprev = dq;
+                    dq = dnext;
+                }
+                prev = q;
+                q = next;
+            }
+            const double dx = m * re[g];
+            const double dy = m * im[g];
+            if (m) {
+                const double real = x * re[g] - y * im[g];
+                im[g] = y * re[g] + x * im[g];
+                re[g] = real;
+            }
+            for (int c = 0; c < nctr; ++c) {
+                const double *r = rad + c * (gradients ? 2 * B : B);
+                const double value = norm * r[g] * q;
+                const double dr = gradients ? norm * r[B + g] * q : 0.;
+                const double dxy = dr + 2.0 * norm * r[g] * dq;
+                const double dz = dr * z + norm * r[g] * (l + m) * prev;
+                auto put = [&](int order, double p, double px, double py) {
+                    double *dst = out + (c * (2 * l + 1) + l + order) * ao_stride + g;
+                    dst[0] = value * p;
+                    if constexpr (!gradients) return;
+                    dst[field_stride] = dxy * x * p + value * px;
+                    dst[2 * field_stride] = dxy * y * p + value * py;
+                    dst[3 * field_stride] = dz * p;
+                };
+                put(m, re[g], dx, -dy);
+                if (m) put(-m, im[g], dy, dx);
+            }
+        }
+    }
+}
+
+template <int L, bool gradients>
+void eval_shell(double *out, int ao_stride, int field_stride, const double *xyz,
+                const double *alpha, const double *coeff, int nprim, int nctr, double *prim) {
+    constexpr double factor = cart_normalization(L);
+    if (nprim == 1 && nctr == 1) {
+        harmonics<L, true, gradients>(out, ao_stride, field_stride, xyz,
+                                      nullptr, alpha[0], coeff[0] * factor);
+    } else {
+        contract_radial<gradients>(prim, xyz + 3 * B, alpha, coeff, nprim, nctr, factor);
+        for (int j = 0; j < nctr; ++j) {
+            const double *rad = prim + j * (gradients ? 2 * B : B);
+            harmonics<L, false, gradients>(out + j * (2 * L + 1) * ao_stride,
+                                           ao_stride, field_stride, xyz, rad, 0.0, 0.0);
+        }
+    }
+}
+
+template <bool gradients>
+void eval_ao_impl(
+        double *out, int ao_stride, int field_stride, bool cart, int l,
+        const double *xyz, const double *alpha, const double *coeff,
+        int nprim, int nctr, std::vector<double> &scratch) {
+    // s and p have the same order and normalization in both representations.
+    const bool use_cartesian = cart && l >= 2;
+    const int radial_size = (gradients ? 2 : 1) * nctr * B;
+    const size_t needed = radial_size + (use_cartesian ? 3 * (l + 2) * B : 0);
+    if (scratch.size() < needed) scratch.resize(needed);
+    double *prim = scratch.data();
+    if (!use_cartesian && l <= 4) {
+        static constexpr decltype(&eval_shell<0, gradients>) funcs[] = {
+            eval_shell<0, gradients>, eval_shell<1, gradients>, eval_shell<2, gradients>,
+            eval_shell<3, gradients>, eval_shell<4, gradients>
+        };
+        funcs[l](out, ao_stride, field_stride, xyz, alpha, coeff, nprim, nctr, prim);
+        return;
+    }
+    contract_radial<gradients>(prim, xyz + 3 * B, alpha, coeff, nprim, nctr, 1.0);
+    if (use_cartesian)
+        cartesian<gradients>(out, ao_stride, field_stride, l, xyz, prim, nctr, prim + radial_size);
+    else
+        solid_harmonics<gradients>(out, ao_stride, field_stride, l, xyz, prim, nctr);
+}
+
 } // namespace
 
-extern "C" void DFT_KERNEL(spherical)(double *out, int pitch, int stride, int l, const double *xyz,
-                  const double *alpha, const double *coeff, int np, int nc, double factor,
-                  double *prim) {
-    static constexpr decltype(&shell<0>) funcs[]={shell<0>,shell<1>,shell<2>,shell<3>,shell<4>};
-    funcs[l](out,pitch,stride,xyz,alpha,coeff,np,nc,factor,prim);
+void eval_ao(
+        double *out, int ao_stride, int field_stride, bool cart, int l,
+        const double *xyz, const double *alpha, const double *coeff,
+        int nprim, int nctr, std::vector<double> &scratch) {
+    auto eval = field_stride ? eval_ao_impl<true> : eval_ao_impl<false>;
+    eval(out, ao_stride, field_stride, cart, l, xyz, alpha, coeff, nprim, nctr, scratch);
 }
+
+} // namespace DFT_SIMD

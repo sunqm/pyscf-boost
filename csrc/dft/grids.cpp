@@ -16,6 +16,8 @@
 #include "grids_avx2.h"
 #endif
 
+namespace DFT_SIMD {
+
 using std::vector;
 constexpr int B = DFT_PANEL_SIZE;
 constexpr int BVECS = B / BLANES;
@@ -91,6 +93,8 @@ __attribute__((always_inline)) static inline void skilling_bit_step(IVec &x0, IV
     }
 }
 
+// Move bit i of a 10-bit coordinate to bit 3*i. The three Hilbert
+// coordinates can then interleave without crossing a 32-bit lane.
 __attribute__((always_inline)) static inline IVec spread10_vec32(IVec v) {
     v = iv_and(iv_or(v, iv_slli32<16>(v)), iv_set1_32(0x030000FF));
     v = iv_and(iv_or(v, iv_slli32<8>(v)),  iv_set1_32(0x0300F00F));
@@ -122,108 +126,6 @@ __attribute__((always_inline)) static inline void hilbert_keys30_simd(
                          iv_slli32<1>(spread10_vec32(x1))),
                    spread10_vec32(x2));
     iv_storeu32(keys_out, k);
-}
-
-static inline uint64_t hilbert_key_point(const double *c, const double *origin, double scale) {
-    return hilbert_key_coords<16>(c[0], c[1], c[2], origin, scale);
-}
-
-struct KeyIdx { uint64_t key; int32_t idx; };
-
-// Parallel 2-stage stable radix sort of 48-bit Hilbert keys:
-// Stage 1 partitions by top 10 bits (1024 buckets); Stage 2 runs L2-resident
-// 5-pass 8-bit LSD radix sort per bucket and invokes `emit_bucket(start, cnt, sorted_ptr)`.
-template <typename EmitFn>
-static void hilbert_sort_core(int ng, const double *coords, const double *origin,
-                              double scale, EmitFn &&emit_bucket) {
-    if (ng <= 0) return;
-    if (ng == 1) {
-        KeyIdx one{0, 0};
-        emit_bucket(0, 1, &one);
-        return;
-    }
-    constexpr int NBK = 1024;
-    const int nth = omp_get_max_threads();
-    vector<KeyIdx> src(ng), buf1(ng);
-    vector<int> th_hist(size_t(nth) * NBK, 0);
-    vector<int> bucket_off(NBK + 1, 0);
-
-#pragma omp parallel
-    {
-        const int tid = omp_get_thread_num();
-        const int nt = omp_get_num_threads();
-        const int i0 = int((int64_t(ng) * tid) / nt);
-        const int i1 = int((int64_t(ng) * (tid + 1)) / nt);
-        int *h = th_hist.data() + size_t(tid) * NBK;
-        for (int i = i0; i < i1; ++i) {
-            uint64_t k = hilbert_key_point(coords + 3 * size_t(i), origin, scale);
-            src[i] = {k, i};
-            h[int((k >> 38) & 1023)]++;
-        }
-#pragma omp barrier
-#pragma omp single
-        {
-            int acc = 0;
-            for (int b = 0; b < NBK; ++b) {
-                bucket_off[b] = acc;
-                for (int t = 0; t < nt; ++t) {
-                    int c = th_hist[size_t(t) * NBK + b];
-                    th_hist[size_t(t) * NBK + b] = acc;
-                    acc += c;
-                }
-            }
-            bucket_off[NBK] = acc;
-        }
-        for (int i = i0; i < i1; ++i) {
-            int b = int((src[i].key >> 38) & 1023);
-            buf1[th_hist[size_t(tid) * NBK + b]++] = src[i];
-        }
-#pragma omp barrier
-        vector<KeyIdx> local_tmp;
-#pragma omp for schedule(dynamic, 4)
-        for (int b = 0; b < NBK; ++b) {
-            const int start = bucket_off[b];
-            const int cnt = bucket_off[b + 1] - start;
-            if (cnt <= 0) continue;
-            if (cnt == 1) {
-                emit_bucket(start, 1, buf1.data() + start);
-                continue;
-            }
-            if (int(local_tmp.size()) < cnt) local_tmp.resize(cnt);
-            KeyIdx *in_p = buf1.data() + start;
-            KeyIdx *out_p = local_tmp.data();
-            for (int shift = 0; shift < 38; shift += 8) {
-                const uint64_t mask = (shift == 32) ? 0x3FULL : 0xFFULL;
-                const int radix = (shift == 32) ? 64 : 256;
-                int hist[256] = {};
-                for (int i = 0; i < cnt; ++i)
-                    hist[int((in_p[i].key >> shift) & mask)]++;
-                int first_byte = int((in_p[0].key >> shift) & mask);
-                if (hist[first_byte] == cnt) continue;
-                int sum = 0;
-                for (int r = 0; r < radix; ++r) {
-                    int c = hist[r];
-                    hist[r] = sum;
-                    sum += c;
-                }
-                for (int i = 0; i < cnt; ++i) {
-                    int byte = int((in_p[i].key >> shift) & mask);
-                    out_p[hist[byte]++] = in_p[i];
-                }
-                std::swap(in_p, out_p);
-            }
-            emit_bucket(start, cnt, in_p);
-        }
-    }
-}
-
-extern "C" void DFT_KERNEL(hilbert_sort)(int ng, const double *coords, const double *origin,
-                                         double scale, int32_t *order_out) {
-    hilbert_sort_core(ng, coords, origin, scale,
-                      [&](int start, int cnt, const KeyIdx *sorted) {
-                          for (int k = 0; k < cnt; ++k)
-                              order_out[start + k] = sorted[k].idx;
-                      });
 }
 
 // Evaluate explicit-SIMD Becke partition on a small molecule (n <= 16) 64-point panel.
@@ -282,7 +184,7 @@ static void becke_panel_small_simd(int n, int m, const double *bx, const double 
 
 // Choose one set of nearby atoms for the whole spatial panel. Their
 // products and the denominator bound are still evaluated per point.
-// The loops below process six atoms in two passes of three on AVX-512
+// becke_near_products processes six atoms in two passes of three on AVX-512
 // or three passes of two on AVX2. Both loops assume this group size.
 constexpr int becke_near = 6;
 static void select_becke_atoms(int n, int n_pad, int m,
@@ -329,6 +231,9 @@ static void select_becke_atoms(int n, int n_pad, int m,
         }
     }
 
+    // Squared distances make this a displacement of up to one quarter
+    // of the sixth atom's distance. Reuse can change which products are
+    // completed first, but the omission budget is recomputed per point.
     reuse = S_dist[K - 1] / 16;
     for (int t = 0; t < K; ++t) tag[S[t]] = 1;
     int n_rest = 0;
@@ -346,9 +251,8 @@ static void select_becke_atoms(int n, int n_pad, int m,
 // omission fits the point's budget below. need_owner protects P_A for
 // retained points even when its denominator contribution would fit.
 //
-// L1/L2-friendly 2-SIMD-vector (B2 = 2 * BLANES: 16 pts on AVX-512, 8 pts on AVX2) Becke partition:
-// Exposes 4-chain independent FMA ILP (2 atoms x 2 vectors on AVX-512) matching Skylake-X's 48-cycle
-// becke_step_vec latency while keeping S pinned in registers with zero inner-loop p[S] memory traffic.
+// Work on two vectors at a time (16 points on AVX-512, 8 on AVX2)
+// so distances and partial products for S can stay in registers.
 static void becke_vec2_simd(int n, int ms,
                             const double *bx, const double *by, const double *bz,
                             const int32_t *own, const double *vol,
@@ -362,7 +266,7 @@ static void becke_vec2_simd(int n, int ms,
     constexpr int B2 = 2 * BLANES;
     const BVec vone = bset1(1.0);
 
-    // 2. Branchless 4-way pipelined Euclidean distances r[0..n-1, 0..B2-1].
+    // Two atoms per iteration give four independent distance calculations.
     const BVec vx0 = bload(bx), vx1 = bload(bx + BLANES);
     const BVec vy0 = bload(by), vy1 = bload(by + BLANES);
     const BVec vz0 = bload(bz), vz1 = bload(bz + BLANES);
@@ -391,7 +295,7 @@ static void becke_vec2_simd(int n, int ms,
         bstore(r + size_t(ir) * B2 + BLANES, bsqrt_fast(bfma(dx1, dx1, bfma(dy1, dy1, dz1 * dz1))));
     }
 
-    // 3. Mutual S x S pairs (15 pairs x 2 vectors).
+    // Each of the 6*5/2 unordered pairs updates both products.
     for (int t = 0; t < K; ++t) {
         double *pt = p + size_t(S[t]) * B2;
         bstore(pt, vone);
@@ -419,7 +323,7 @@ static void becke_vec2_simd(int n, int ms,
         bstore(pt_p + BLANES, pt1);
     }
 
-    // 4. Complete S against the remaining atoms and initialize their partial products.
+    // Complete S against the remaining atoms and initialize their partial products.
     BVec vsig0, vsig1;
     becke_near_products(n, pairs, r, p, S, rest, n_rest, vsig0, vsig1);
 
@@ -435,7 +339,7 @@ static void becke_vec2_simd(int n, int ms,
     // partial product from vthr0/vthr1, so all omissions share one
     // budget per lane. The active weight cutoff (skip_cut) is separate.
     constexpr double abs_tol = 1e-15, floor = abs_tol / 1e-12;
-    // For a complete block owned by the nearest atom, its two
+    // For a complete block owned by S[0], its two
     // numerator vectors are already final and contiguous.
     const bool same = all_owned_by(own, S[0]);
     const bool uniform = same && ms == B2 && bhmin(bmin(vsig0, vsig1)) > 0;
@@ -480,6 +384,10 @@ static void becke_vec2_simd(int n, int ms,
         vthr0 = bload(thr);
         vthr1 = bload(thr + BLANES);
     }
+    // Dropping P_i from the denominator increases the magnitude of a
+    // retained weight in exact arithmetic. The errors can accumulate.
+    // A dead atom still supplies a switch to every surviving product.
+    // Only its own product can be abandoned.
     int n_act_in = 0, n_dead = 0;
     for (int idx = 0; idx < n_rest; ++idx) {
         int i = rest[idx];
@@ -629,11 +537,13 @@ static void becke_vec2_simd(int n, int ms,
     }
 }
 
-// Compute 64-point native shell screening labels directly from packed SoA (n_panels, 3, B) panels.
-extern "C" void DFT_KERNEL(screen_panels)(Factor factor, int cart, int nbas, const int *atm,
-                                          const int *bas, const double *env, int n_panels,
-                                          const double *panels, int bins, double cutoff,
-                                          uint8_t *mask) {
+// mask[panel][shell] stores a logarithmic magnitude estimate. Zero skips
+// the shell. Positive scores use floor(score)+1 saturated at 255. Adding
+// two labels lets numint screen AO products without exponentiation.
+void screen_panels(int cart, int nbas, const int *atm,
+                   const int *bas, const double *env, int n_panels,
+                   const double *panels, int bins, double cutoff,
+                   uint8_t *mask) {
     if (n_panels <= 0 || nbas <= 0) return;
     struct Shell {
         double alpha, half_l, peak, log_c, tail, peak_hl_log, rr_zero;
@@ -661,6 +571,10 @@ extern "C" void DFT_KERNEL(screen_panels)(Factor factor, int cart, int nbas, con
         int l = sh[1], np = sh[2], nc = sh[3];
         double a = *std::min_element(alpha, alpha + np), c = 0.;
         for (int j = 0; j < np * nc; ++j) c = std::max(c, std::abs(coeff[j]));
+        // Factor out the slowest Gaussian exp(-a*rr). For a*rr >= 2,
+        // each residual exp(-(alpha[p]-a)*rr) is largest at rr = 2/a.
+        // The tail estimate only tightens the original maximum-coefficient
+        // heuristic. It is not a rigorous bound on the full contraction.
         double tail = 0.;
         for (int p = 0; p < np; ++p) {
             double cp = 0.;
@@ -668,8 +582,11 @@ extern "C" void DFT_KERNEL(screen_panels)(Factor factor, int cart, int nbas, con
                 cp = std::max(cp, std::abs(coeff[j * np + p]));
             tail += cp * std::exp(-2 * (alpha[p] - a) / a);
         }
-        double fac = (!cart && l >= 2) ? std::sqrt((2 * l + 1) / (4 * M_PI)) : factor(l);
+        double fac = (!cart && l >= 2) ? std::sqrt((2 * l + 1) / (4 * M_PI)) : cart_normalization(l);
         double hl = .5 * l;
+        // rr is squared distance in bohr^2. The envelope rr^(l/2)
+        // times exp(-a*rr) decreases only beyond pk. A panel whose
+        // closest point lies inside pk may still sample the peak.
         double pk = hl / a;
         double pk_hll = hl ? (hl * std::log(pk)) : 0.0;
         Shell sb{a, hl, pk, std::log(c * fac), std::log(std::min(c, tail) * fac), pk_hll, 1e300};
@@ -765,33 +682,34 @@ extern "C" void DFT_KERNEL(screen_panels)(Factor factor, int cart, int nbas, con
     }
 }
 
-// Native grid construction:
-// 1. Element-table bounding box and stable 30-bit Hilbert radix sort.
-// 2. Streamed L1-stack explicit-SIMD pruned Becke partition writing survivors directly into panels_out/weights_out.
-// 3. Overwrite-free in-place panel compaction + 64-point native shell screening.
-extern "C" int DFT_KERNEL(build_native_grid)(
-        Factor factor, int cart, int nbas,
+// atom_template_offsets indexes reusable atom-centered templates. atom_grid_offsets
+// indexes the concatenated molecular grid, where each atom owns a
+// distinct range even if it shares its template with another atom.
+//
+// Return the number of points packed in Hilbert order. Keep the whole
+// grid if every weight falls at or below the cutoff.
+int build_native_grid(
+        int cart, int nbas,
         const int *atm, const int *bas, const double *env,
         int bins, double grid_cutoff,
         int n, int ng,
         const double *u_xyz, const double *u_vol,
-        int n_uelem, int n_uang,
-        const double *rad_all, const double *rw_all, const int *ang_id_all,
-        const int *uelem_rad_off, const int *uelem_u_off,
-        const double *uang_xyzw, const int *uang_off,
-        const int *atom_u_off, const int *atom_grid_off,
+        int n_elements, int n_angular_grids,
+        const double *radial_coords, const double *radial_weights, const int *angular_grid_ids,
+        const int *element_radial_offsets, const int *element_grid_offsets,
+        const double *angular_coords_weights, const int *angular_offsets,
+        const int *atom_template_offsets, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out,
-        double *coords_out) {
-    const bool atom_order = panels_out == nullptr;
+        double *panels_out, double *weights_out, uint8_t *screen_out) {
     if (ng <= 0) return 0;
 
-    // 1. Exact bounding box + SoA unique atomic grids (expanded directly from radial x Lebedev tables when n_uelem > 0).
+    // 1. Bound each template once. Positive n_elements selects radial and
+    // Lebedev tables. Otherwise u_xyz and u_vol supply expanded points.
     struct FreeDel { void operator()(void *p) const { std::free(p); } };
-    int u_tot = (n_uelem > 0) ? uelem_u_off[n_uelem] : 0;
-    if (n_uelem <= 0) {
+    int u_tot = (n_elements > 0) ? element_grid_offsets[n_elements] : 0;
+    if (n_elements <= 0) {
         for (int o = 0; o < n; ++o) {
-            int end_u = atom_u_off[o] + (atom_grid_off[o + 1] - atom_grid_off[o]);
+            int end_u = atom_template_offsets[o] + (atom_grid_offsets[o + 1] - atom_grid_offsets[o]);
             if (end_u > u_tot) u_tot = end_u;
         }
     }
@@ -807,17 +725,18 @@ extern "C" int DFT_KERNEL(build_native_grid)(
     vector<Box3> u_boxes;
     vector<int> atom_box_id(n, 0);
 
-    if (n_uelem > 0) {
+    if (n_elements > 0) {
         double *uvol_dst = static_cast<double *>(std::malloc(std::max<size_t>(1, size_t(u_tot)) * sizeof(double)));
         u_vol_buf.reset(uvol_dst);
         uvol_all = uvol_dst;
-        u_boxes.resize(n_uelem);
+        u_boxes.resize(n_elements);
 
-#pragma omp parallel for schedule(dynamic, 1) if (n_uelem > 1)
-        for (int ue = 0; ue < n_uelem; ++ue) {
-            const int r0 = uelem_rad_off[ue], r1 = uelem_rad_off[ue + 1];
+#pragma omp parallel for schedule(dynamic, 1) if (n_elements > 1)
+        for (int element_id = 0; element_id < n_elements; ++element_id) {
+            const int r0 = element_radial_offsets[element_id];
+            const int r1 = element_radial_offsets[element_id + 1];
             const int n_rad = r1 - r0;
-            const int u0 = uelem_u_off[ue];
+            const int u0 = element_grid_offsets[element_id];
             AtomicGrid grid{ux_all, uy_all, uz_all, uvol_dst, u0};
             int idx_stack[256];
             vector<int> idx_heap;
@@ -827,23 +746,23 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 idx_buf = idx_heap.data();
             }
 
-            for (int aid = 0; aid < n_uang; ++aid) {
+            for (int aid = 0; aid < n_angular_grids; ++aid) {
                 int n_idx = 0;
                 for (int r = r0; r < r1; ++r)
-                    if (ang_id_all[r] == aid) idx_buf[n_idx++] = r;
+                    if (angular_grid_ids[r] == aid) idx_buf[n_idx++] = r;
                 if (n_idx == 0) continue;
 
-                const int a0 = uang_off[aid];
-                const int n_a = uang_off[aid + 1] - a0;
-                const double *ang = uang_xyzw + 4 * size_t(a0);
+                const int a0 = angular_offsets[aid];
+                const int n_a = angular_offsets[aid + 1] - a0;
+                const double *ang = angular_coords_weights + 4 * size_t(a0);
 
                 for (int i0 = 0; i0 < n_idx; i0 += 12) {
                     const int cnt = std::min(12, n_idx - i0);
                     alignas(64) double rv_pad[16], rw_pad[16];
                     for (int m = 0; m < cnt; ++m) {
                         int ri = idx_buf[i0 + m];
-                        rv_pad[m] = rad_all[ri];
-                        rw_pad[m] = rw_all[ri];
+                        rv_pad[m] = radial_coords[ri];
+                        rw_pad[m] = radial_weights[ri];
                     }
                     for (int m = cnt; m < 16; ++m) {
                         rv_pad[m] = rv_pad[cnt - 1];
@@ -853,22 +772,22 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 }
             }
             if (grid.out > u0) {
-                u_boxes[ue] = {u0, grid.out - u0,
+                u_boxes[element_id] = {u0, grid.out - u0,
                                {bhmin(grid.xmin), bhmin(grid.ymin), bhmin(grid.zmin)},
                                {bhmax(grid.xmax), bhmax(grid.ymax), bhmax(grid.zmax)}};
             } else {
-                u_boxes[ue] = {u0, 0, {1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+                u_boxes[element_id] = {u0, 0, {1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
             }
         }
         for (int o = 0; o < n; ++o) {
-            int u0 = atom_u_off[o];
-            for (int ue = 0; ue < n_uelem; ++ue) {
-                if (u_boxes[ue].u0 == u0) { atom_box_id[o] = ue; break; }
+            int u0 = atom_template_offsets[o];
+            for (int element_id = 0; element_id < n_elements; ++element_id) {
+                if (u_boxes[element_id].u0 == u0) { atom_box_id[o] = element_id; break; }
             }
         }
     } else {
         for (int o = 0; o < n; ++o) {
-            int u0 = atom_u_off[o], len = atom_grid_off[o + 1] - atom_grid_off[o];
+            int u0 = atom_template_offsets[o], len = atom_grid_offsets[o + 1] - atom_grid_offsets[o];
             int bid = -1;
             for (int j = 0; j < int(u_boxes.size()); ++j) {
                 if (u_boxes[j].u0 == u0 && u_boxes[j].len == len) { bid = j; break; }
@@ -898,7 +817,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
     double origin[3] = {1e300, 1e300, 1e300};
     double max_c[3] = {-1e300, -1e300, -1e300};
     for (int o = 0; o < n; ++o) {
-        int len = atom_grid_off[o + 1] - atom_grid_off[o];
+        int len = atom_grid_offsets[o + 1] - atom_grid_offsets[o];
         if (len <= 0) continue;
         const auto &bx = u_boxes[atom_box_id[o]];
         for (int d = 0; d < 3; ++d) {
@@ -909,30 +828,28 @@ extern "C" int DFT_KERNEL(build_native_grid)(
         }
     }
     const double span = std::max({max_c[0] - origin[0], max_c[1] - origin[1], max_c[2] - origin[2], 1e-30});
+    // One scale preserves the aspect ratio. Ten bits per axis map the
+    // longest extent to [0,1023] and keep each key in one uint32_t.
     const double scale10 = 1023.0 / span;
 
-    // Coarse O(1) owner lookup table: 1 entry per 256 grid indices (L1-resident, ~35 KB on Water47).
+    // Store the owner at each 256-point boundary. Walk forward from
+    // that atom to resolve any owner changes inside the block.
     const int n_lut = (ng >> 8) + 2;
     vector<int32_t> owner_lut(n_lut, 0);
     for (int o = 0; o < n; ++o) {
-        if (atom_grid_off[o] == atom_grid_off[o + 1]) continue;
-        int b0 = atom_grid_off[o] >> 8;
-        int b1 = (atom_grid_off[o + 1] - 1) >> 8;
+        if (atom_grid_offsets[o] == atom_grid_offsets[o + 1]) continue;
+        int b0 = atom_grid_offsets[o] >> 8;
+        int b1 = (atom_grid_offsets[o + 1] - 1) >> 8;
         for (int b = b0; b <= b1; ++b) {
-            if (atom_grid_off[o] <= (b << 8)) owner_lut[b] = o;
+            if (atom_grid_offsets[o] <= (b << 8)) owner_lut[b] = o;
         }
     }
 
-    // Standalone get_partition scatters weights back to atom order.
-    // Borrow its x column for the permutation until the scatter finishes.
-    double *order = atom_order ? coords_out : weights_out;
     // 2. Distribute the high 12 bits first, then two local 9-bit passes.
-    if (atom_order && n <= 16) {
-        // Dense partitioning needs no spatial neighbors.
-        for (int g = 0; g < ng; ++g)
-            std::memcpy(order + g, &g, sizeof(g));
-    } else {
-        auto *keys = reinterpret_cast<unsigned char *>(atom_order ? coords_out + ng : panels_out);
+    // Each panel consumes its indices before overwriting them with weights.
+    double *order = weights_out;
+    {
+        auto *keys = reinterpret_cast<unsigned char *>(panels_out);
         struct Record { int index; uint32_t key; };
         static_assert(sizeof(Record) == sizeof(double) && offsetof(Record, index) == 0);
         constexpr int NBK = 4096;
@@ -954,11 +871,12 @@ extern "C" int DFT_KERNEL(build_native_grid)(
             alignas(64) uint32_t kbatch[HILB_W];
 
             if (i0 < i1) {
-                int o0 = int(std::upper_bound(atom_grid_off, atom_grid_off + n + 1, i0) - atom_grid_off) - 1;
-                for (int o = o0; o < n && atom_grid_off[o] < i1; ++o) {
-                    int g_start = std::max(i0, atom_grid_off[o]);
-                    int g_end = std::min(i1, atom_grid_off[o + 1]);
-                    int u_base = atom_u_off[o] - atom_grid_off[o];
+                int o0 = int(std::upper_bound(atom_grid_offsets, atom_grid_offsets + n + 1, i0)
+                             - atom_grid_offsets) - 1;
+                for (int o = o0; o < n && atom_grid_offsets[o] < i1; ++o) {
+                    int g_start = std::max(i0, atom_grid_offsets[o]);
+                    int g_end = std::min(i1, atom_grid_offsets[o + 1]);
+                    int u_base = atom_template_offsets[o] - atom_grid_offsets[o];
                     double ax = atoms[3 * o], ay = atoms[3 * o + 1], az = atoms[3 * o + 2];
                     BVec vax = bset1(ax), vay = bset1(ay), vaz = bset1(az);
                     int g = g_start;
@@ -1039,12 +957,11 @@ extern "C" int DFT_KERNEL(build_native_grid)(
     }
 
 
-    // 3. Streamed L1-stack Becke partition writing surviving points directly into panels_out / weights_out.
+    // 3. Partition each spatial panel before compacting across panels.
     const int n_panels_raw = (ng + B - 1) / B;
     vector<int> panel_cnt(n_panels_raw + 1, 0);
     // Native integration may zero negligible weights before compaction.
-    // Standalone get_partition keeps even tiny weights in atom order.
-    const double wcut = atom_order ? 0.0 : std::min(1e-20, grid_cutoff / double(ng));
+    const double wcut = std::min(1e-20, grid_cutoff / double(ng));
 
     vector<PairParam> pairs;
     if (n > 1) {
@@ -1054,6 +971,9 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 double dx = atoms[3 * i]     - atoms[3 * j];
                 double dy = atoms[3 * i + 1] - atoms[3 * j + 1];
                 double dz = atoms[3 * i + 2] - atoms[3 * j + 2];
+                // With mu = (ri-rj)/Rij, becke_step_vec forms
+                // (mu + adjust_ij*(1-mu^2))/sqrt(2). In these units the
+                // cubic Becke iteration becomes u*(1.5-u^2).
                 double vd = kSqrt0p5 / std::sqrt(dx * dx + dy * dy + dz * dz);
                 double ai = kSqrt0p5 * adjust[size_t(i) * n + j];
                 double aj = kSqrt0p5 * adjust[size_t(j) * n + i];
@@ -1102,8 +1022,8 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 int src_i;
                 std::memcpy(&src_i, order + g + k, sizeof(src_i));
                 int o = owner_lut[src_i >> 8];
-                while (src_i >= atom_grid_off[o + 1]) ++o;
-                int u_idx = atom_u_off[o] + (src_i - atom_grid_off[o]);
+                while (src_i >= atom_grid_offsets[o + 1]) ++o;
+                int u_idx = atom_template_offsets[o] + (src_i - atom_grid_offsets[o]);
                 bx[k] = ux_all[u_idx] + atoms_x[o];
                 by[k] = uy_all[u_idx] + atoms_y[o];
                 bz[k] = uz_all[u_idx] + atoms_z[o];
@@ -1118,6 +1038,8 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 own[k] = own[m - 1];
             }
 
+            // The dense path has at most 16*15/2 switches per point.
+            // Larger systems amortize selection and omission bookkeeping.
             if (n <= 1) {
                 std::copy_n(vol, m, w_panel);
             } else if (n <= 16) {
@@ -1141,14 +1063,6 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 }
             }
 
-            if (atom_order) {
-                for (int k = 0; k < m; ++k) {
-                    int dst;
-                    std::memcpy(&dst, order + g + k, sizeof(dst));
-                    weights_out[dst] = w_panel[k];
-                }
-                continue;
-            }
             double *opan = panels_out + size_t(pb) * 3 * B;
             double *ow = weights_out + size_t(pb) * B;
             int c = 0;
@@ -1163,7 +1077,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 }
             }
             panel_cnt[pb] = c;
-            // Like _weight_mask, retain the original grid if no panel
+            // Retain the original grid if no panel
             // has an above-cutoff weight. Otherwise skip empty panels.
             if (c == 0) {
                 std::copy_n(bx, m, opan);
@@ -1172,23 +1086,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 std::copy_n(w_panel, m, ow);
             }
         }
-        if (atom_order) {
-            // The permutation is no longer needed. Stream each atom's
-            // coordinates directly into the three contiguous output columns.
-#pragma omp for schedule(static)
-            for (int a = 0; a < n; ++a) {
-                int g = atom_grid_off[a], u = atom_u_off[a];
-                for (; g < atom_grid_off[a + 1]; ++g, ++u) {
-                    coords_out[g] = ux_all[u] + atoms_x[a];
-                    coords_out[size_t(ng) + g] = uy_all[u] + atoms_y[a];
-                    coords_out[2 * size_t(ng) + g] = uz_all[u] + atoms_z[a];
-                }
-            }
-        }
     }
-
-
-    if (atom_order) return ng;
 
     // 4. Overwrite-free in-place panel compaction across panels_out / weights_out.
     int ng_act = 0;
@@ -1235,7 +1133,9 @@ extern "C" int DFT_KERNEL(build_native_grid)(
         }
     }
 
-    // Pad trailing lanes of final active panel for full-vector screen_panels and AO evaluation.
+    // Duplicate the last point so padding cannot change the minimum
+    // distance to a shell. Only coordinates are padded. Integration must
+    // stop reading weights at ng_act even though AO evaluation uses B lanes.
     {
         const int last_ob = (ng_act - 1) / B;
         const int m_act = ng_act - last_ob * B;
@@ -1249,26 +1149,10 @@ extern "C" int DFT_KERNEL(build_native_grid)(
 
 
     const int n_panels_act = (ng_act + B - 1) / B;
-    DFT_KERNEL(screen_panels)(factor, cart, nbas, atm, bas, env,
-                              n_panels_act, panels_out, bins, grid_cutoff, screen_out);
+    screen_panels(cart, nbas, atm, bas, env,
+                  n_panels_act, panels_out, bins, grid_cutoff, screen_out);
 
     return ng_act;
 }
 
-// Validate the compact panels while gathering the latest weights. Coordinates
-// and weights on a PySCF grid can both change without replacing the array.
-extern "C" int DFT_KERNEL(gather_weights)(int n, double cutoff, const double *xyz,
-                       const double *weights, const int *index, const double *panels,
-                       double *out) {
-    int changed=0;
-#pragma omp parallel for schedule(static) reduction(|:changed)
-    for (int i=0; i<n; ++i) {
-        int j=index[i];
-        changed |= (j>=0)!=(std::abs(weights[i])>cutoff);
-        if (j<0) continue;
-        const double *p=panels+3*(j/B)*B+j%B;
-        changed |= (xyz[3*i]!=p[0]) | (xyz[3*i+1]!=p[B]) | (xyz[3*i+2]!=p[2*B]);
-        out[j]=weights[i];
-    }
-    return changed;
-}
+} // namespace DFT_SIMD

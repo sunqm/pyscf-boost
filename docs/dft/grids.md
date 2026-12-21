@@ -1,4 +1,4 @@
-# Molecular DFT Grid Construction (`Grids.build`, `get_partition`) Performance Optimizations
+# Molecular DFT Grid Construction (`Grids.build`) Performance Optimizations
 
 The native molecular grid builder orders points by spatial proximity **before** evaluating the Becke partition. Each 64-point panel can then share a small set of nearby atoms. Most distant atom products terminate early. The builder packs the surviving points directly into the layout used by `nr_rks` and `nr_uks` and computes their shell screening labels once per geometry.
 
@@ -116,11 +116,13 @@ This comparison covers the default radial rule. The nondefault `radi.becke` rule
 - **Preserve the integration cutoff.** Keep points with $|w|>\min(10^{-20},\mathrm{grids.cutoff}/N_{\rm physical})$. Once a retained point is known in a chunk, an upper bound on the owner weight can retire small points early. If every point falls below the cutoff, retain the entire grid. This filter is separate from the denominator allowance.
 - **Pack directly into 64-point panels.** Write survivors into separate coordinate rows in `(n_panels, 3, 64)` storage, compact the ranges in place and repeat the last coordinate in unused lanes. Parallel moves cover only the space already freed. The active weight count excludes padding.
 - **Compute shell labels once.** Group consecutive shells by atomic center. Precompute shell bounds from exponents, contraction coefficients, normalization and angular momentum. Compute minimum squared distances to 16 centers at a time, reject distant centers and shells, and share a logarithm across surviving shells at a center. Generate the 64-point labels directly, eliminating the intermediate 56-point PySCF mask. The combined changes to mask preparation reduced single-thread Water47 time from 5.25 s to 0.21 s. Batching 16 centers alone reduced single-thread Water47 shell screening from 226 to 194 ms in a separate comparison.
-- **Reuse geometry across density updates.** Cache the packed grid, shell labels, overlap conditions and geometry-dependent pair masks. Native coordinates are read-only. Rebuilding or pruning the grid invalidates the cache. A change in the numerical integration cutoff can reuse the raw overlap conditions to rebuild the pair mask.
+- **Reuse geometry across density updates.** Cache the packed grid, shell labels, overlap conditions and geometry-dependent pair masks. Native coordinates are read-only. Grid construction fixes the pair mask using the class default `NumInt.cutoff`. Rebuild the grid after changing the molecule.
 
 ### Native grid contract
 
-The native builder stores read-only coordinates in `_panels` with shape `(n_panels, 3, 64)`. Native NumInt and density pruning use these panels directly. On first access, the `coords` property transposes and flattens the panels into a read-only `(size, 3)` array in weight order, excluding padding. It caches this array until coordinates change. Reading `coords` can therefore allocate a second copy. Assigning to `coords` raises `AttributeError` on native grids. Use `reset()` or `build()` to replace the grid.
+The native builder stores read-only coordinates in `_panels` with shape `(n_panels, 3, 64)`. Native NumInt uses these panels directly. `prune_by_density_()` returns the grid unchanged for every threshold. On first access, the `coords` property transposes and flattens the panels into a read-only `(size, 3)` array in weight order, excluding padding. It caches this array until coordinates change. Reading `coords` can therefore allocate a second copy. Assigning to `coords` raises `AttributeError` on native grids. Use `reset()` or `build()` to replace the grid.
+
+The builder asserts that the native grid configuration is supported. It requires sorted grids, the original Becke scheme and a supported radius adjustment. Subclasses and custom partition functions are unsupported.
 
 Native grids use 64-point shell labels even when built with `with_non0tab=True`. Calling `make_mask` on packed grids raises `NotImplementedError`. The fields `non0tab`, `screen_index`, `atm_idx` and `quadrature_weights` remain unset. The point list alone cannot supply the generating atom or its original quadrature volume for grid-response calculations.
 
@@ -128,9 +130,9 @@ Native grids use 64-point shell labels even when built with `with_non0tab=True`.
 
 Compact panels let the integrator skip zero shells, group active AOs by screening bin and restrict density and matrix contractions to the surviving pairs. Contiguous point coordinates support SIMD Gaussian evaluation and reuse of primitive values across contractions and derivatives. Both UKS spin channels can share the same AO panel. Geometry-dependent masks persist across SCF steps. Density-dependent masks must be updated for each new density. See [numerical integration](numint.md) for contraction blocking, functional evaluation and parallel matrix accumulation.
 
-### Standalone `get_partition`
+### Earlier standalone `get_partition` experiment
 
-`get_partition` returns every physical point in atom order without the integration cutoff. For larger systems, borrow the output $x$ column for the permutation, scatter weights back to atom order and stream the three coordinate columns afterward. The small dense path needs no spatial sort.
+The patch leaves PySCF’s standalone `get_partition` and `arg_group_grids` unchanged. The earlier optimized `get_partition` returned every physical point in atom order without the integration cutoff. For larger systems, it borrowed the output $x$ column for the permutation, scattered weights back to atom order and streamed the three coordinate columns afterward. The small dense path needed no spatial sort.
 
 In a Water47 benchmark with looser screening, the standalone call was 12.10× faster at one thread and 13.41× faster at eight threads than the dense implementation with Python array assembly. These timings exclude atomic table generation. The native grid builder performs partitioning internally, so the standalone time is a separate measurement.
 
@@ -146,7 +148,7 @@ Repeated comparisons of the same build differed by 0.49–0.79% overall. Treat s
 |---|---|
 | Apply an extra `1e-18` filter before packing | Restoring the original cutoff recovered 18,980 penicillin and 70,794 Water47 points. Test signed volumes, partial panels and the case where every weight falls below the cutoff. |
 | Use the tail estimate at the radial peak to discard an entire high-angular-momentum shell | The molecular cases passed, but 84 synthetic cases failed. A single $g$ shell at 5 bohr and cutoff 0.1 received label 0 instead of 255. Retain the inner region where the larger contraction coefficient applies. The corrected version matched all 400 synthetic screens. |
-| Change radial power rounding or bypass a custom partition | Keep `float_power` for the Treutler rule and honor instance-specific partition functions. Compare the radial tables and derivatives directly and test overridden grid methods as well as standard molecules. |
+| Change radial power rounding or bypass a custom partition | Keep `float_power` for the Treutler rule and reject instance-specific partition functions before building. Compare the radial tables and derivatives directly and test overridden grid methods as well as standard molecules. |
 
 ### Spatial ordering, packing and shell labels
 

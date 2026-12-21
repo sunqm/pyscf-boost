@@ -1,22 +1,64 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 
 #ifdef __AVX512F__
-#define DFT_KERNEL(name) dft_avx512_##name
+#define DFT_SIMD dft_avx512
 #else
-#define DFT_KERNEL(name) dft_avx2_##name
+#define DFT_SIMD dft_avx2
 #endif
 
-// Native grid panel size and PySCF CINTcommon_fac_sp callback.
 constexpr int DFT_PANEL_SIZE = 64;
-using Factor = double (*)(int);
 
-// ABI of PySCF's grid_ao_drv.h and grid_ao_drv.c.
-using Eval = void (*)(double*,double*,double*,double*,double*,double*,double*,
-                      int,int,int,size_t,size_t,size_t);
-using Spherical = double *(*)(double*,double*,int,int,int);
+// PySCF normalizes the Cartesian s and p functions like their spherical
+// counterparts. Higher Cartesian monomials have no angular prefactor.
+constexpr double cart_normalization(int l) {
+    // sqrt(1/(4*pi)), sqrt(3/(4*pi))
+    return l == 0 ? 0.28209479177387814 : l == 1 ? 0.4886025119029199 : 1.;
+}
 
 using LDA = void (*)(const void*,size_t,const double*,double*,double*);
 using GGA = void (*)(const void*,size_t,const double*,const double*,double*,double*,double*);
 using MGGA = void (*)(const void*,size_t,const double*,const double*,const double*,
                        const double*,double*,double*,double*,double*,double*);
+
+using ScreenPanels = void(
+        int cart, int nbas, const int *atm, const int *bas, const double *env,
+        int n_panels, const double *panels, int bins, double cutoff, uint8_t *mask);
+
+using BuildNativeGrid = int(
+        int cart, int nbas, const int *atm, const int *bas, const double *env,
+        int bins, double grid_cutoff, int n, int ng, const double *u_xyz, const double *u_vol,
+        int n_elements, int n_angular_grids,
+        const double *radial_coords, const double *radial_weights, const int *angular_grid_ids,
+        const int *element_radial_offsets, const int *element_grid_offsets,
+        const double *angular_coords_weights, const int *angular_offsets,
+        const int *atom_template_offsets, const int *atom_grid_offsets,
+        const double *atoms, const double *adjust,
+        double *panels_out, double *weights_out, uint8_t *screen_out);
+
+using Integrate = void(
+        int ns, int nc, int cart, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm, double *vs,
+        int size, const double *coords, const double *weights, const uint8_t *mask,
+        const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
+        double cutoff, int local_id,
+        LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
+        const double *fac, double *totals, const double *prev_wv, double *next_wv);
+
+namespace dft_avx2 {
+ScreenPanels screen_panels;
+BuildNativeGrid build_native_grid;
+Integrate integrate;
+}
+
+namespace dft_avx512 {
+ScreenPanels screen_panels;
+BuildNativeGrid build_native_grid;
+Integrate integrate;
+}
+
+namespace DFT_SIMD {
+int pbe(int, double, const double *, const double *, double *, int);
+int r2scan(int, const double *, const double *, const double *, double *, int);
+}
