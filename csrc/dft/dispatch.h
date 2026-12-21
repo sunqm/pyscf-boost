@@ -43,7 +43,8 @@ using Integrate = void(
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
-        const double *fac, double *totals, const double *prev_wv, double *next_wv);
+        const double *fac, double *totals, double *cache_v,
+        const double *prev_wv, double *next_wv);
 
 namespace dft_avx2 {
 BuildNativeGrid build_native_grid;

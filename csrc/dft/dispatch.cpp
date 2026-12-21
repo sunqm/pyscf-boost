@@ -35,9 +35,10 @@ extern "C" void dft_integrate(
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
-        const double *fac, double *totals, const double *prev_wv, double *next_wv) {
+        const double *fac, double *totals, double *cache_v,
+        const double *prev_wv, double *next_wv) {
     auto fn = boost_get_isa() == 2 ? dft_avx512::integrate : dft_avx2::integrate;
     fn(ns, nc, cart, nbas, atm, bas, env, ao_loc, dm, vs, size, coords, weights,
        mask, overlap, vpairs, bins, grid_cutoff, cutoff,
-       local_xc, lda, gga, mgga, nfn, xc, nvar, fac, totals, prev_wv, next_wv);
+       local_xc, lda, gga, MGGA(mgga), nfn, xc, nvar, fac, totals, cache_v, prev_wv, next_wv);
 }

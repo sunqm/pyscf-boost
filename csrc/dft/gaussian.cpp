@@ -16,7 +16,12 @@ static inline double radial(double x) {
     // Cap k at 1023 so the biased binary64 exponent 1023-k cannot
     // go negative. At k=1023 the zero mantissa gives zero exactly.
     x = std::min(x, 709.0);
-    const double k = std::floor(x * 1.4426950408889634 + 0.5);
+    // Binary64 spacing is one near 1.5 * 2^52. The FMA rounds to an
+    // integer in that range, with 1023-k in the low bits. The same
+    // rounded value supplies k and the exponent field of 2^(-k).
+    constexpr double bias = 0x1.8p52 + 1023.0;
+    const double shift = std::fma(x, -1.4426950408889634, bias);
+    const double k = bias - shift;
     double r = std::fma(k, 0.6931471805582987, -x);
     r = std::fma(k, 1.6465949582897082e-12, r);
     const double r2 = r * r;
@@ -27,7 +32,9 @@ static inline double radial(double x) {
     const double p8 = 1.0 / 40320.0 + r / 362880.0;
     const double p10 = 1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r / 479001600.0);
     const double p = (p2 + r2 * p4) + r4 * (p6 + r2 * p8) + r4 * r4 * p10;
-    const uint64_t bits = uint64_t(1023 - int(k)) << 52;
+    uint64_t bits;
+    std::memcpy(&bits, &shift, sizeof(bits));
+    bits <<= 52;
     double scale;
     std::memcpy(&scale, &bits, sizeof(scale));
     return scale * (1.0 + (r + r2 * p));

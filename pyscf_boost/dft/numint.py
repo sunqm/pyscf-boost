@@ -51,11 +51,21 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
     key = (xc_code, spin, cutoff)
     prev_screen, prev_key, prev_wv, prev_v = getattr(self, '_xc_matrix_cache', (None,)*4)
     if prev_screen is not screen or prev_key != key:
-        prev_wv = prev_v = None
+        # Fresh build: allocate a new weighted-derivative history buffer and reuse
+        # cache_v storage if its shape matches. C++ zero_lower_v/finish_v initializes
+        # every entry of v and populates vpairs-eligible lower-triangle entries of cache_v.
+        prev_wv_arg = None
+        next_wv = np.empty((len(screen), spin, nc, PANEL_SIZE))
+        cache_v = prev_v if (prev_v is not None and prev_v.shape == dm.shape) else np.empty(dm.shape, dtype=np.float64)
     else:
-        prev_wv = prev_wv.ctypes
-    next_wv = np.empty((len(screen), spin, nc, PANEL_SIZE))
-    v = np.zeros_like(dm)
+        # Incremental update: alias prev_wv and next_wv to update panel derivatives
+        # in place without allocating a second full-grid buffer (75-335 MB on large
+        # grids). cache_v stays separate from the returned v because PySCF may
+        # modify v in place when adding J/K.
+        prev_wv_arg = prev_wv.ctypes
+        next_wv = prev_wv
+        cache_v = prev_v
+    v = np.empty(dm.shape, dtype=np.float64)
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
     totals = np.zeros(3)
     libdft.dft_integrate(
@@ -64,11 +74,9 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
         grids.weights.ctypes, screen.ctypes, grids._overlap.ctypes, grids._vpairs.ctypes,
         ni.NBINS, ctypes.c_double(grids.cutoff),
         ctypes.c_double(cutoff), *xc_args,
-        totals.ctypes, prev_wv, next_wv.ctypes)
-    if prev_v is not None:
-        v += prev_v
+        totals.ctypes, cache_v.ctypes, prev_wv_arg, next_wv.ctypes)
     # PySCF may modify the returned matrix in place when adding J/K.
-    self._xc_matrix_cache = (screen, key, next_wv, v.copy())
+    self._xc_matrix_cache = (screen, key, next_wv, cache_v)
     if is_rks:
         return totals[0], totals[2], v
     return totals[:spin], totals[2], v

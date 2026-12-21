@@ -4,9 +4,12 @@
 #include <immintrin.h>
 
 using Vec = __m512d;
-constexpr int lanes=8, rows=3, cols=8;
+// scatter_rows = 4 splits the 8-column ket tile into two 4-row groups so each
+// pocket column index is loaded once per four rows over their common prefix.
+constexpr int lanes=8, rows=3, cols=8, scatter_rows=4;
 static inline Vec loadv(const double *a) { return _mm512_loadu_pd(a); }
 static inline void storev(double *a, Vec x) { _mm512_storeu_pd(a,x); }
+static inline double hsum(Vec x) { return _mm512_reduce_add_pd(x); }
 
 static inline bool any_negative(const double *field) {
     __mmask8 mask = 0;
@@ -20,11 +23,16 @@ constexpr bool preload_reflected=false;
 constexpr bool clip_to_diagonal_first=false;
 
 // Transpose whole SIMD tiles from AO-major into point-major storage.
-// Duplicate only unused lanes of the last tile.
-static void transpose_ao(int n, int m, const double *src, double *dst, int ld, int pitch=DFT_PANEL_SIZE) {
+// Duplicate only unused lanes of the last tile. When perm is non-null, gather
+// AO rows in Cauchy-Schwarz sorted order without permuting src.
+static void transpose_ao(int n, int m, const double *src, double *dst, int ld,
+                         int pitch=DFT_PANEL_SIZE, const int *perm=nullptr) {
     for (int j=0; j<n; j+=8) {
         const double *col[8];
-        for (int r=0; r<8; ++r) col[r]=src+std::min(j+r,n-1)*pitch;
+        for (int r=0; r<8; ++r) {
+            const int idx = std::min(j+r, n-1);
+            col[r] = src + size_t(perm ? perm[idx] : idx) * pitch;
+        }
         for (int i=0; i<m; i+=8) {
             __m512d t[8];
 #pragma GCC unroll 4
@@ -46,17 +54,4 @@ static void transpose_ao(int n, int m, const double *src, double *dst, int ld, i
             }
         }
     }
-}
-
-static inline void scatter_row(double *row, const int *idx, const double *values,
-                               int stop, bool shared) {
-    int j=0;
-    // Use scatter for private rows. Scalar stores are faster under row locks.
-    for (; !shared && j+8<=stop; j+=8) {
-        __m256i indices=_mm256_loadu_si256((const __m256i *)(idx+j));
-        __m512d old=_mm512_i32gather_pd(indices,row,8);
-        __m512d add=_mm512_loadu_pd(values+j);
-        _mm512_i32scatter_pd(row,indices,_mm512_add_pd(old,add),8);
-    }
-    for (; j<stop; ++j) row[idx[j]]+=values[j];
 }
