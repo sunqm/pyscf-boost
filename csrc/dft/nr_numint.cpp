@@ -6,6 +6,12 @@
 #include <vector>
 #include <immintrin.h>
 
+#ifdef __AVX512F__
+#include "numint_avx512.h"
+#else
+#include "numint_avx2.h"
+#endif
+
 using std::vector;
 constexpr int B = DFT_PANEL_SIZE;
 // Stagger the L1 cache sets for consecutive AO columns.
@@ -37,17 +43,20 @@ extern "C" void DFT_KERNEL(spherical)(double*,int,int,int,const double*,const do
 
 // Process active shells in atom order. Write AOs in descending bin order,
 // so all eligible partners form a prefix of each row.
-static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
+static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval, const double *norm,
                        int nbas, int *atm, int *bas, double *env, int *loc,
-                       double *coords, uint8_t *mask, int *lowest, int *index,
+                       double *coords, uint8_t *mask, int *lowest, int *active, int *index,
                        uint8_t *label, double *ao, vector<double> &cart, bool meta) {
     // libcgto uses two NPRIMAX x BLKSIZE buffers for exponents.
     alignas(64) double xyz[4*B], prim[80*B];
-    int n=0;
+    int n=0, nshell=0;
     int next[256] = {};
     uint8_t *s=mask+size_t(b)*nbas;
-    for (int i=0; i<nbas; ++i)
-        if (s[i]>=lowest[b]) next[s[i]] += loc[i+1]-loc[i];
+    for (int i=0; i<nbas; ++i) {
+        if (s[i]<lowest[b]) continue;
+        active[nshell++]=i;
+        next[s[i]]+=loc[i+1]-loc[i];
+    }
     for (int k=255; k>0; --k) {
         int width=next[k];
         next[k]=n;
@@ -58,8 +67,8 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
     int pitch=meta ? meta_pitch : B;
     int stride=meta ? B : n*B;
     int atom=-1;
-    for (int i=0; i<nbas; ++i) {
-        if (s[i]<lowest[b]) continue;
+    for (int u=0; u<nshell; ++u) {
+        int i=active[u];
         int &off=next[s[i]];
         double *dst=ao+off*pitch;
         for (int j=loc[i]; j<loc[i+1]; ++j) {
@@ -84,7 +93,7 @@ static void eval_panel(int b, Spherical c2s, Factor factor, Eval eval,
             }
         }
         if (l<2 || (l<=4 && c2s)) {
-            DFT_KERNEL(spherical)(dst,pitch,stride,l,xyz,alpha,coeff,np,nc,factor(l),prim);
+            DFT_KERNEL(spherical)(dst,pitch,stride,l,xyz,alpha,coeff,np,nc,norm[l],prim);
             continue;
         }
         bool convert=c2s && l>=2;
@@ -244,77 +253,23 @@ static void eval_weights(int local_id, LDA lda, GGA gga, MGGA mgga, int nfn, voi
     }
 }
 
-
-// Transpose whole SIMD tiles from AO-major into point-major storage.
-// Duplicate only unused lanes of the last tile.
-static void transpose_ao(int n, int m, const double *src, double *dst, int ld, int pitch=B) {
-#ifdef __AVX512F__
-    for (int j=0; j<n; j+=8) {
-        const double *col[8];
-        for (int r=0; r<8; ++r) col[r]=src+std::min(j+r,n-1)*pitch;
-        for (int i=0; i<m; i+=8) {
-            __m512d t[8];
-#pragma GCC unroll 4
-            for (int r=0; r<8; r+=2) {
-                __m512d a=_mm512_loadu_pd(col[r]+i), b=_mm512_loadu_pd(col[r+1]+i);
-                t[r]=_mm512_unpacklo_pd(a,b);
-                t[r+1]=_mm512_unpackhi_pd(a,b);
-            }
-#pragma GCC unroll 2
-            for (int r=0; r<2; ++r) {
-                __m512d a=_mm512_shuffle_f64x2(t[r],t[r+2],0x88);
-                __m512d b=_mm512_shuffle_f64x2(t[r+4],t[r+6],0x88);
-                __m512d c=_mm512_shuffle_f64x2(t[r],t[r+2],0xdd);
-                __m512d d=_mm512_shuffle_f64x2(t[r+4],t[r+6],0xdd);
-                _mm512_storeu_pd(dst+(i+r)*ld+j,_mm512_shuffle_f64x2(a,b,0x88));
-                _mm512_storeu_pd(dst+(i+r+2)*ld+j,_mm512_shuffle_f64x2(c,d,0x88));
-                _mm512_storeu_pd(dst+(i+r+4)*ld+j,_mm512_shuffle_f64x2(a,b,0xdd));
-                _mm512_storeu_pd(dst+(i+r+6)*ld+j,_mm512_shuffle_f64x2(c,d,0xdd));
-            }
-        }
-    }
-#else
-    for (int j=0; j<n; j+=4) {
-        const double *col[4];
-        for (int r=0; r<4; ++r) col[r]=src+std::min(j+r,n-1)*pitch;
-        for (int i=0; i<m; i+=4) {
-            __m256d a=_mm256_loadu_pd(col[0]+i), b=_mm256_loadu_pd(col[1]+i);
-            __m256d c=_mm256_loadu_pd(col[2]+i), d=_mm256_loadu_pd(col[3]+i);
-            __m256d x=_mm256_unpacklo_pd(a,b), y=_mm256_unpackhi_pd(a,b);
-            __m256d z=_mm256_unpacklo_pd(c,d), w=_mm256_unpackhi_pd(c,d);
-            _mm256_storeu_pd(dst+i*ld+j,_mm256_permute2f128_pd(x,z,0x20));
-            _mm256_storeu_pd(dst+(i+1)*ld+j,_mm256_permute2f128_pd(y,w,0x20));
-            _mm256_storeu_pd(dst+(i+2)*ld+j,_mm256_permute2f128_pd(x,z,0x31));
-            _mm256_storeu_pd(dst+(i+3)*ld+j,_mm256_permute2f128_pd(y,w,0x31));
-        }
-    }
-#endif
-}
-
-
 // A SIMD lane represents one point for density or one bra AO for V.
 // Accumulate an entire tile before storing any result.
-#ifdef __AVX512F__
-using Vec = __m512d;
-constexpr int lanes=8, rows=3, cols=8;
-static inline Vec loadv(const double *a) { return _mm512_loadu_pd(a); }
-static inline void storev(double *a, Vec x) { _mm512_storeu_pd(a,x); }
-#else
-using Vec = __m256d;
-constexpr int lanes=4, rows=2, cols=6;
-static inline Vec loadv(const double *a) { return _mm256_loadu_pd(a); }
-static inline void storev(double *a, Vec x) { _mm256_storeu_pd(a,x); }
-#endif
 constexpr int mr=rows*lanes;
-template<bool reflect=false, bool twice=false, int nr=rows, int nc=cols>
+template<bool reflect=false, int nr=rows, int nc=cols>
 __attribute__((always_inline)) static inline void contract_tile(int depth,
                        const double *__restrict__ a, int lda,
                        const double *__restrict__ b, int ldb,
                        double *__restrict__ v, int ldv) {
     Vec sum[nc][nr]={};
-#ifndef __AVX512F__
+    if constexpr (reflect && preload_reflected) {
+#pragma GCC unroll 12
+        for (int i=0; i<nc; ++i)
+#pragma GCC unroll 4
+            for (int j=0; j<nr; ++j)
+                sum[i][j]=loadv(v+i*ldv+j*lanes);
+    }
 #pragma GCC unroll 2
-#endif
     for (int k=0; k<depth; ++k) {
         Vec x[nr];
 #pragma GCC unroll 4
@@ -333,8 +288,7 @@ __attribute__((always_inline)) static inline void contract_tile(int depth,
         for (int j=0; j<nr; ++j) {
             double *dst=v+i*ldv+j*lanes;
             Vec x=sum[i][j];
-            if constexpr (twice) x+=x;
-            if constexpr (reflect) x+=loadv(dst);
+            if constexpr (reflect && !preload_reflected) x+=loadv(dst);
             storev(dst,x);
         }
 }
@@ -343,9 +297,9 @@ template<int depth>
 __attribute__((noinline)) static void matrix_tile(const double *a, int lda,
                        const double *b, double *v, int ldv, int left) {
     if (left<=lanes)
-        contract_tile<false,false,1>(depth,a,lda,b,depth,v,ldv);
+        contract_tile<false,1>(depth,a,lda,b,depth,v,ldv);
     else if (rows==3 && left<=2*lanes)
-        contract_tile<false,false,2>(depth,a,lda,b,depth,v,ldv);
+        contract_tile<false,2>(depth,a,lda,b,depth,v,ldv);
     else
         contract_tile(depth,a,lda,b,depth,v,ldv);
 }
@@ -355,17 +309,16 @@ static int padded_cols(int n) {
 }
 
 // AO times a packed D band, with a zero-padded edge.
-constexpr int dc=6, dm_rows=lanes/2, density_band=12;
+constexpr int dc=6, dm_rows=lanes/2, density_band=24;
+static_assert(density_band%dc==0);  // Only the last band needs edge padding.
 static int padded_d(int n) { return (n+dc-1)/dc*dc; }
 
 template<int m, bool reflect=false>
-__attribute__((noinline)) static void density_product(int n, int k, const double *a,
+__attribute__((always_inline)) static inline void density_product(int k, const double *a,
                     const double *d, int ldd, double *out) {
     constexpr int lda=m==B ? B : meta_pitch;
     for (int g=0; g<m; g+=lanes*dm_rows)
-        for (int i=0; i<n; i+=dc)
-            contract_tile<reflect,m==4*B,dm_rows,dc>(k,a+g,lda,d+i*(reflect ? 1 : ldd),ldd,
-                                           out+i*m+g,m);
+        contract_tile<reflect,dm_rows,dc>(k,a+g,lda,d,ldd,out+g,m);
 }
 
 // Pack only active submatrices. The grid index is contiguous in every AO panel.
@@ -380,6 +333,8 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                          double *weights, int size, double *totals,
                          const double *prev_wv, double *next_wv) {
     constexpr int ng=B, fields=4*B;
+    double norm[5];
+    for (int l=0; l<=4; ++l) norm[l]=factor(l);
     // Bounds indexed by the sum of two AO labels. Keep at least the
     // panel interval implied by any one density element in a band.
     double threshold[511]={};
@@ -398,15 +353,15 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
         vector<double> work, cart;
         vector<double> transpose_buf;
         int local=shared ? 0 : omp_get_thread_num();
-        vector<int> index(max_width);
+        vector<int> index(max_width), active(nbas);
         vector<uint8_t> label(max_width);
         // Each worker consumes a complete panel before moving to the next.
         vector<double> panel(size_t(max_width)*(nc==5 ? meta_pitch : 4*B)+8);
         double *ao=reinterpret_cast<double *>((uintptr_t(panel.data())+63) & ~uintptr_t(63));
 #pragma omp for schedule(dynamic,4)
         for (int b=0; b<nb; ++b) {
-            eval_panel(b,c2s,factor,eval,nbas,atm,bas,env,loc,coords,mask,
-                       lowest,index.data(),label.data(),ao,cart,nc==5);
+            eval_panel(b,c2s,factor,eval,norm,nbas,atm,bas,env,loc,coords,mask,
+                       lowest,active.data(),index.data(),label.data(),ao,cart,nc==5);
             alignas(64) double den[10*B]={}, wv[10*B]={};
             int prefix=0, ldb=0;
             double *bra=nullptr;
@@ -475,7 +430,7 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                     int count=(nc==5 ? 4 : 1);
                     int stride=n*B;
                     // Fill one density microkernel across all meta-GGA spin channels.
-                    const int band=matrix ? 48 : (nc==5 ? dc/group : density_band);
+                    const int band=matrix ? cols : (nc==5 ? dc/group : density_band);
                     // The first p AOs interact with each other. All other AOs
                     // interact only with a prefix of these p.
                     int bins=base_bins, p=0;
@@ -532,74 +487,143 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                     };
                     int end=n;
                     if (!matrix) {
+                        int used=0;
                         for (int i0=0; i0<n; i0+=band) {
                             int width=std::min(band,n-i0);
-                            int k=0, before=end;
-                            int ld=std::max(1,limit(i0,i0+width));
+                            // Sorted labels only shorten the partner prefix across bands.
+                            int k=0, before=end, ld;
+                            if constexpr (clip_to_diagonal_first) {
+                                // Keep a valid stride even for an empty prefix.
+                                ld=std::max(1,limit(i0,std::min(end,i0+width)));
+                            } else {
+                                before=limit(i0,end);
+                                if (!before) break;
+                                ld=std::min(before,i0+width);
+                            }
                             if (nc==4 && ld<i0) ld=padded_d(ld);
                             for (int u=0; u<group; ++u) {
                                 int extent=0;
                                 end=before;
                                 const double *d=dm+size_t(u)*nao*nao;
-                                for (int i=i0; i<i0+width; ++i) {
-                                    const double *row=d+size_t(idx[i])*nao;
+                                auto row_end = [&](int i,const double *row) {
                                     end=limit(i,end);
                                     int stop=std::min(end,ld);
                                     if (pass==0)
                                         while (stop>extent && std::abs(row[idx[stop-1]])<threshold[s[i]+s[stop-1]]) --stop;
                                     extent=std::max(extent,stop);
+                                    return stop;
+                                };
+                                for (int i=i0; i<i0+width; ++i) {
+                                    const double *row=d+size_t(idx[i])*nao;
+                                    int stop=row_end(i,row);
                                     double *dst=tile+(u*width+i-i0)*ld;
                                     int mid=nc==5 ? std::min(i0,stop) : stop;
-#pragma omp simd
-                                    for (int j=0; j<mid; ++j)
+                                    // Pair independent indexed loads into contiguous stores.
+                                    int j=0;
+                                    if (nc==4 && i+1<i0+width) {
+                                        // Reuse the index loads across adjacent rows.
+                                        ++i;
+                                        const double *other=d+size_t(idx[i])*nao;
+                                        int second=row_end(i,other);
+                                        int common=std::min(stop,second);
+                                        for (; j+1<common; j+=2) {
+                                            int x=idx[j], y=idx[j+1];
+                                            _mm_storeu_pd(dst+j,_mm_set_pd(row[y],row[x]));
+                                            _mm_storeu_pd(dst+ld+j,_mm_set_pd(other[y],other[x]));
+                                        }
+                                        for (int h=j; h<second; ++h)
+                                            dst[ld+h]=other[idx[h]];
+                                        std::fill(dst+ld+second,dst+2*ld,0.);
+                                    }
+                                    for (; j+3<mid; j+=4) {
+                                        _mm_storeu_pd(dst+j,_mm_set_pd(row[idx[j+1]],row[idx[j]]));
+                                        _mm_storeu_pd(dst+j+2,_mm_set_pd(row[idx[j+3]],row[idx[j+2]]));
+                                    }
+                                    for (; j<mid; ++j)
                                         dst[j]=row[idx[j]];
-#pragma omp simd
                                     for (int j=mid; j<stop; ++j)
                                         dst[j]=.5*row[idx[j]];
                                     std::fill(dst+stop,dst+ld,0.);
                                 }
                                 k=std::max(k,extent);
                             }
-                            std::fill(tile+width*group*ld,tile+padded_d(width*group)*ld,0.);
+                            if (!k) {
+                                // Reflected GGA terms from later bands still add into tmp.
+                                if (nc==4) std::fill_n(tmp+i0*B,width*B,0.);
+                                continue;
+                            }
+                            if (width<band)
+                                std::fill(tile+width*group*ld,tile+padded_d(width*group)*ld,0.);
                             if (nc==5) {
                                 // D = (L + L^T) / 2. Each lower off-diagonal band
                                 // occurs twice, each full diagonal band once.
-                                int cols=width*group;
-                                density_product<fields>(cols,k,a,tile,ld,tmp);
+                                // The last band is zero-padded to a complete register tile.
+                                density_product<fields>(k,a,tile,ld,tmp);
                                 for (int u=0; u<group; ++u) {
                                     double *out=r+u*nc*B;
-                                    for (int i=0; i<width; ++i) {
-#pragma omp simd
-                                        for (int k=0; k<B; ++k) {
+                                    for (int k=0; k<B; k+=lanes) {
+                                        Vec v[5];
+                                        for (int c=0; c<5; ++c)
+                                            v[c]=loadv(out+c*B+k);
+                                        for (int i=0; i<width; ++i) {
                                             int h=(i0+i)*meta_pitch+k, t=(u*width+i)*fields+k;
-                                            double x=tmp[t], y=a[h];
-                                            out[k]+=x*y;
-                                            out[ng+k]+=x*a[B+h]+y*tmp[B+t];
-                                            out[2*ng+k]+=x*a[2*B+h]+y*tmp[2*B+t];
-                                            out[3*ng+k]+=x*a[3*B+h]+y*tmp[3*B+t];
-                                            out[4*ng+k]+=.5*(tmp[B+t]*a[B+h]
-                                                          +tmp[2*B+t]*a[2*B+h]
-                                                          +tmp[3*B+t]*a[3*B+h]);
+                                            Vec x=loadv(tmp+t), y=loadv(a+h);
+                                            v[0]+=x*y;
+                                            Vec tau={};
+                                            for (int c=1; c<4; ++c) {
+                                                Vec da=loadv(a+h+c*B);
+                                                Vec dt=loadv(tmp+t+c*B);
+                                                v[c]+=x*da+y*dt;
+                                                tau+=da*dt;
+                                            }
+                                            v[4]+=tau;
                                         }
+                                        for (int c=0; c<5; ++c)
+                                            storev(out+c*B+k,v[c]);
                                     }
                                 }
                             } else {
-                                density_product<B>(width,k,a,tile,ld,tmp+i0*B);
+                                used=(i0+width)*B;
+                                int depth=k;
+                                for (int i=0; i<width; i+=dc) {
+                                    // Later tiles cannot extend beyond their strongest row.
+                                    depth=limit(i0+i,depth);
+                                    density_product<B>(depth,a,tile+i*ld,ld,tmp+(i0+i)*B);
+                                }
                                 int left=std::min(i0,k);
-                                if (left)
-                                    density_product<B,true>(left,width,a+i0*B,tile,ld,tmp);
+                                int last=i0+width;
+                                for (int j=0; j<left; j+=dc) {
+                                    // A preceding AO can meet only a prefix of this band.
+                                    last=limit(j,last);
+                                    density_product<B,true>(last-i0,a+i0*B,tile+j,ld,tmp+j*B);
+                                }
                             }
                         }
-                        if (nc==4) {
-                            for (int i=0; i<stride; i+=B) {
+                        if (nc==5) {
+                            // Restore the reflected half once per panel. The
+                            // kinetic density already includes a factor of 1/2.
+                            for (int u=0; u<group; ++u) {
+                                double *out=r+u*nc*B;
 #pragma omp simd
-                                for (int k=0; k<B; ++k) {
-                                    int h=i+k;
-                                    r[k]+=tmp[h]*a[h];
-                                    r[ng+k]+=2*tmp[h]*a[stride+h];
-                                    r[2*ng+k]+=2*tmp[h]*a[2*stride+h];
-                                    r[3*ng+k]+=2*tmp[h]*a[3*stride+h];
+                                for (int k=0; k<4*B; ++k) out[k]*=2;
+                            }
+                        } else {
+                            // Keep four field reductions in registers across all AOs.
+                            for (int g=0; g<B; g+=lanes*dm_rows) {
+                                Vec sum[4][dm_rows]={};
+                                for (int i=0; i<used; i+=B) {
+                                    for (int j=0; j<dm_rows; ++j) {
+                                        int h=i+g+j*lanes;
+                                        Vec t=loadv(tmp+h);
+                                        for (int c=0; c<4; ++c)
+                                            sum[c][j]+=t*loadv(a+c*stride+h);
+                                    }
                                 }
+                                for (int c=0; c<4; ++c)
+                                    for (int j=0; j<dm_rows; ++j) {
+                                        Vec t=sum[c][j];
+                                        storev(r+c*B+g+j*lanes,c==0 ? t : t+t);
+                                    }
                             }
                         }
                     } else {
@@ -647,18 +671,14 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                             else
                                 weight(a+i0*(nc==5 ? meta_pitch : B),weighted,width);
                             int depth=nc==5 ? fields : 2*B;
-                            std::fill(weighted+width*depth,weighted+padded_cols(width)*depth,0.);
-                            for (int i=0; i<width; i+=cols) {
-                                int stop=i0+i<p ? std::min(k,i0+i+cols) : limit(i0+i,k);
-                                if (nc==5) {
-                                    for (int j=0; j<stop; j+=mr)
-                                        matrix_tile<fields>(bra+j*fields,mr,weighted+i*fields,
-                                                            block+i*ldv+j,ldv,stop-j);
-                                } else {
-                                    for (int j=0; j<stop; j+=mr)
-                                        matrix_tile<2*B>(bra+2*j*B,mr,weighted+i*2*B,
-                                                         block+i*ldv+j,ldv,stop-j);
-                                }
+                            // One padded ket tile, bounded by its first row.
+                            std::fill(weighted+width*depth,weighted+cols*depth,0.);
+                            if (nc==5) {
+                                for (int j=0; j<k; j+=mr)
+                                    matrix_tile<fields>(bra+j*fields,mr,weighted,block+j,ldv,k-j);
+                            } else {
+                                for (int j=0; j<k; j+=mr)
+                                    matrix_tile<2*B>(bra+2*j*B,mr,weighted,block+j,ldv,k-j);
                             }
                             for (int i=i0; i<i0+width; ++i) {
                                 double *row=v+size_t(idx[i])*nao;
@@ -666,17 +686,7 @@ extern "C" void DFT_KERNEL(integrate)(int nc, int nb, int nao, int copies,
                                 int stop=std::min(end,i+1);
                                 if (!stop) break;
                                 if (shared) omp_set_lock(&locks[idx[i]]);
-                                int j=0;
-#ifdef __AVX512F__
-                                // Use scatter for private rows. Scalar stores are faster under row locks.
-                                for (; !shared && j+8<=stop; j+=8) {
-                                    __m256i cols=_mm256_loadu_si256((__m256i *)(idx+j));
-                                    __m512d old=_mm512_i32gather_pd(cols,row,8);
-                                    __m512d add=_mm512_loadu_pd(&block[(i-i0)*ldv+j]);
-                                    _mm512_i32scatter_pd(row,cols,_mm512_add_pd(old,add),8);
-                                }
-#endif
-                                for (; j<stop; ++j) row[idx[j]]+=block[(i-i0)*ldv+j];
+                                scatter_row(row,idx,block+(i-i0)*ldv,stop,shared);
                                 if (shared) omp_unset_lock(&locks[idx[i]]);
                             }
                         }

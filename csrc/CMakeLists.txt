@@ -22,6 +22,9 @@ if(NOT SKBUILD)
   set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../pyscf_boost/_lib")
 endif()
 
+set(ISA_AVX2 -mavx2 -mfma -mbmi -mbmi2)
+set(ISA_AVX512 -mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma -mbmi -mbmi2)
+
 add_library(common_boost SHARED common/cpu_isa.cpp)
 add_subdirectory(vhf)
 add_subdirectory(dft)

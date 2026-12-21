@@ -47,17 +47,12 @@ set(FLAGS_BASELINE
   -ffunction-sections -fdata-sections -g0 -fstrict-overflow
 )
 
-set(FLAGS_AVX2
-  -O3 -mavx2 -mfma -mbmi -mbmi2
+set(VHF_FLAGS
   -fno-math-errno -fno-trapping-math -ffp-contract=fast
   -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
 )
-
-set(FLAGS_AVX512
-  -O3 -mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma -mbmi -mbmi2
-  -fno-math-errno -fno-trapping-math -ffp-contract=fast
-  -fvisibility=hidden -ffunction-sections -fdata-sections -g0 -fstrict-overflow
-)
+set(FLAGS_AVX2 -O3 ${ISA_AVX2} ${VHF_FLAGS})
+set(FLAGS_AVX512 -O3 ${ISA_AVX512} ${VHF_FLAGS})
 
 target_link_libraries(md_avx2 PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(md_avx512 PRIVATE OpenMP::OpenMP_CXX)

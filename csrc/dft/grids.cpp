@@ -9,142 +9,16 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
-#include <immintrin.h>
+
+#ifdef __AVX512F__
+#include "grids_avx512.h"
+#else
+#include "grids_avx2.h"
+#endif
 
 using std::vector;
 constexpr int B = DFT_PANEL_SIZE;
-
-#ifdef __AVX512F__
-using BVec = __m512d;
-constexpr int BLANES = 8;
-static inline BVec bload(const double *p) { return _mm512_loadu_pd(p); }
-static inline void bstore(double *p, BVec v) { _mm512_storeu_pd(p, v); }
-static inline BVec bset1(double x) { return _mm512_set1_pd(x); }
-static inline BVec bmax(BVec a, BVec b) { return _mm512_max_pd(a, b); }
-static inline BVec bmin(BVec a, BVec b) { return _mm512_min_pd(a, b); }
-static inline BVec bfma(BVec a, BVec b, BVec c) { return _mm512_fmadd_pd(a, b, c); }
-static inline BVec bfms(BVec a, BVec b, BVec c) { return _mm512_fmsub_pd(a, b, c); }
-static inline BVec bfnma(BVec a, BVec b, BVec c) { return _mm512_fnmadd_pd(a, b, c); }
-__attribute__((always_inline)) static inline BVec bsqrt_fast(BVec d) {
-    __mmask8 nz = _mm512_cmp_pd_mask(d, bset1(0.0), _CMP_GT_OQ);
-    BVec y = _mm512_maskz_rsqrt14_pd(nz, d);
-    BVec t = d * y;
-    // sqrt(d) = t / sqrt(1-e). With the 14-bit seed, the omitted
-    // fourth-order term is smaller than 7e-17 for positive distances.
-    BVec e = bfnma(t, y, bset1(1.0));
-    BVec c = bfma(e, bset1(5./16), bset1(3./8));
-    return bfma(t * e, bfma(e, c, bset1(0.5)), t);
-}
-static inline double bhmax(BVec v) { return _mm512_reduce_max_pd(v); }
-static inline double bhmin(BVec v) { return _mm512_reduce_min_pd(v); }
-static inline bool bvec_any_gt(BVec a, BVec b) {
-    return _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ) != 0;
-}
-static inline bool bvec2_any_gt(BVec a0, BVec a1, BVec t0, BVec t1) {
-    return (_mm512_cmp_pd_mask(a0, t0, _CMP_GT_OQ) |
-            _mm512_cmp_pd_mask(a1, t1, _CMP_GT_OQ)) != 0;
-}
-using IVec = __m512i;
-constexpr int HILB_W = 16;
-static inline IVec iv_set1_32(int x) { return _mm512_set1_epi32(x); }
-static inline IVec iv_and(IVec a, IVec b) { return _mm512_and_si512(a, b); }
-static inline IVec iv_or(IVec a, IVec b) { return _mm512_or_si512(a, b); }
-static inline IVec iv_xor(IVec a, IVec b) { return _mm512_xor_si512(a, b); }
-static inline IVec iv_sub32(IVec a, IVec b) { return _mm512_sub_epi32(a, b); }
-template <int Shift> static inline IVec iv_srli32(IVec a) { return _mm512_srli_epi32(a, Shift); }
-template <int Shift> static inline IVec iv_slli32(IVec a) { return _mm512_slli_epi32(a, Shift); }
-static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs) {
-    const BVec vzero = bset1(0.0), vmax10 = bset1(1023.0);
-    BVec d0 = bmin(vmax10, bmax(vzero, ((bload(u) + va) - vo) * vs));
-    BVec d1 = bmin(vmax10, bmax(vzero, ((bload(u + 8) + va) - vo) * vs));
-    __m256i i0 = _mm512_cvttpd_epi32(d0);
-    __m256i i1 = _mm512_cvttpd_epi32(d1);
-    return _mm512_inserti64x4(_mm512_castsi256_si512(i0), i1, 1);
-}
-static inline void iv_storeu32(uint32_t *p, IVec v) {
-    _mm512_storeu_si512(reinterpret_cast<void *>(p), v);
-}
-#else
-using BVec = __m256d;
-constexpr int BLANES = 4;
-static inline BVec bload(const double *p) { return _mm256_loadu_pd(p); }
-static inline void bstore(double *p, BVec v) { _mm256_storeu_pd(p, v); }
-static inline BVec bset1(double x) { return _mm256_set1_pd(x); }
-static inline BVec bsqrt_fast(BVec x) { return _mm256_sqrt_pd(x); }
-static inline BVec bmax(BVec a, BVec b) { return _mm256_max_pd(a, b); }
-static inline BVec bmin(BVec a, BVec b) { return _mm256_min_pd(a, b); }
-static inline BVec bfma(BVec a, BVec b, BVec c) { return _mm256_fmadd_pd(a, b, c); }
-static inline BVec bfms(BVec a, BVec b, BVec c) { return _mm256_fmsub_pd(a, b, c); }
-static inline BVec bfnma(BVec a, BVec b, BVec c) { return _mm256_fnmadd_pd(a, b, c); }
-static inline double bhmax(BVec v) {
-    __m128d lo = _mm256_castpd256_pd128(v);
-    __m128d hi = _mm256_extractf128_pd(v, 1);
-    __m128d m1 = _mm_max_pd(lo, hi);
-    __m128d m2 = _mm_max_pd(m1, _mm_permute_pd(m1, 1));
-    return _mm_cvtsd_f64(m2);
-}
-static inline double bhmin(BVec v) {
-    __m128d lo = _mm256_castpd256_pd128(v);
-    __m128d hi = _mm256_extractf128_pd(v, 1);
-    __m128d m1 = _mm_min_pd(lo, hi);
-    __m128d m2 = _mm_min_pd(m1, _mm_permute_pd(m1, 1));
-    return _mm_cvtsd_f64(m2);
-}
-static inline bool bvec_any_gt(BVec a, BVec b) {
-    return _mm256_movemask_pd(_mm256_cmp_pd(a, b, _CMP_GT_OQ)) != 0;
-}
-static inline bool bvec2_any_gt(BVec a0, BVec a1, BVec t0, BVec t1) {
-    return _mm256_movemask_pd(_mm256_or_pd(_mm256_cmp_pd(a0, t0, _CMP_GT_OQ),
-                                           _mm256_cmp_pd(a1, t1, _CMP_GT_OQ))) != 0;
-}
-using IVec = __m256i;
-constexpr int HILB_W = 8;
-static inline IVec iv_set1_32(int x) { return _mm256_set1_epi32(x); }
-static inline IVec iv_and(IVec a, IVec b) { return _mm256_and_si256(a, b); }
-static inline IVec iv_or(IVec a, IVec b) { return _mm256_or_si256(a, b); }
-static inline IVec iv_xor(IVec a, IVec b) { return _mm256_xor_si256(a, b); }
-static inline IVec iv_sub32(IVec a, IVec b) { return _mm256_sub_epi32(a, b); }
-template <int Shift> static inline IVec iv_srli32(IVec a) { return _mm256_srli_epi32(a, Shift); }
-template <int Shift> static inline IVec iv_slli32(IVec a) { return _mm256_slli_epi32(a, Shift); }
-static inline IVec pack_hilb_coord10(const double *u, BVec va, BVec vo, BVec vs) {
-    const BVec vzero = bset1(0.0), vmax10 = bset1(1023.0);
-    BVec d0 = bmin(vmax10, bmax(vzero, ((bload(u) + va) - vo) * vs));
-    BVec d1 = bmin(vmax10, bmax(vzero, ((bload(u + 4) + va) - vo) * vs));
-    __m128i i0 = _mm256_cvttpd_epi32(d0);
-    __m128i i1 = _mm256_cvttpd_epi32(d1);
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(i0), i1, 1);
-}
-static inline void iv_storeu32(uint32_t *p, IVec v) {
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(p), v);
-}
-#endif
 constexpr int BVECS = B / BLANES;
-
-// The radius-adjusted distance is quadratic in the distance difference.
-// Fold both scale factors into its coefficients once per atom pair.
-struct PairParam { double linear, quadratic, constant; };
-static constexpr double kSqrt0p5 = 0.70710678118654752440084436210484903928483593768847;
-
-__attribute__((always_inline)) static inline BVec becke_switch(BVec u) {
-    const BVec v1p5 = bset1(1.5);
-    for (int t = 0; t < 3; ++t)
-        u = u * bfnma(u, u, v1p5);
-    return bmax(bset1(0.), bfnma(bset1(kSqrt0p5), u, bset1(0.5)));
-}
-
-__attribute__((always_inline)) static inline BVec becke_step_vec(
-        BVec ri, BVec rj, const PairParam &p) {
-    BVec d = ri - rj;
-    return becke_switch(bfma(d, bfnma(d, bset1(p.quadratic), bset1(p.linear)),
-                             bset1(p.constant)));
-}
-
-__attribute__((always_inline)) static inline BVec becke_step_vec_rev(
-        BVec ri, BVec rj, const PairParam &p) {
-    BVec d = ri - rj;
-    return becke_switch(bfms(d, bfma(d, bset1(p.quadratic), bset1(p.linear)),
-                             bset1(p.constant)));
-}
 
 inline constexpr std::array<uint64_t, 256> make_spread3() {
     std::array<uint64_t, 256> tab{};
@@ -353,10 +227,6 @@ extern "C" void DFT_KERNEL(hilbert_sort)(int ng, const double *coords, const dou
 }
 
 // Evaluate explicit-SIMD Becke partition on a small molecule (n <= 16) 64-point panel.
-static inline BVec complement_product(BVec p, BVec f) {
-    return bfnma(p, f, p);  // p * (1 - f)
-}
-
 static void becke_panel_small_simd(int n, int m, const double *bx, const double *by, const double *bz,
                                    const int32_t *own, const double *vol, const double *atoms,
                                    const PairParam *pairs,
@@ -549,175 +419,9 @@ static void becke_vec2_simd(int n, int ms,
         bstore(pt_p + BLANES, pt1);
     }
 
-    const int s0 = S[0], s1 = S[1], s2 = S[2], s3 = S[3], s4 = S[4], s5 = S[5];
+    // 4. Complete S against the remaining atoms and initialize their partial products.
     BVec vsig0, vsig1;
-
-    // 4. Register-pinned rest x S with 4-chain FMA ILP and L1-resident unit-stride row_s[ia] access.
-#ifdef __AVX512F__
-    // Pass A: S[0..2] pinned (12 ZMMs), 2 atoms x 2 vectors = 4 simultaneous chains.
-    {
-        const PairParam *row_s0 = pairs + size_t(s0) * n;
-        const PairParam *row_s1 = pairs + size_t(s1) * n;
-        const PairParam *row_s2 = pairs + size_t(s2) * n;
-        BVec rs0_0 = bload(r + size_t(s0)*B2), rs0_1 = bload(r + size_t(s0)*B2 + BLANES);
-        BVec rs1_0 = bload(r + size_t(s1)*B2), rs1_1 = bload(r + size_t(s1)*B2 + BLANES);
-        BVec rs2_0 = bload(r + size_t(s2)*B2), rs2_1 = bload(r + size_t(s2)*B2 + BLANES);
-        BVec ps0_0 = bload(p + size_t(s0)*B2), ps0_1 = bload(p + size_t(s0)*B2 + BLANES);
-        BVec ps1_0 = bload(p + size_t(s1)*B2), ps1_1 = bload(p + size_t(s1)*B2 + BLANES);
-        BVec ps2_0 = bload(p + size_t(s2)*B2), ps2_1 = bload(p + size_t(s2)*B2 + BLANES);
-
-        int idx = 0;
-        for (; idx + 2 <= n_rest; idx += 2) {
-            const int ia = rest[idx], ib = rest[idx + 1];
-            BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec rb0 = bload(r + size_t(ib)*B2), rb1 = bload(r + size_t(ib)*B2 + BLANES);
-
-            BVec f0a_0 = becke_step_vec_rev(ra0, rs0_0, row_s0[ia]);
-            BVec f0a_1 = becke_step_vec_rev(ra1, rs0_1, row_s0[ia]);
-            BVec f0b_0 = becke_step_vec_rev(rb0, rs0_0, row_s0[ib]);
-            BVec f0b_1 = becke_step_vec_rev(rb1, rs0_1, row_s0[ib]);
-            ps0_0 = complement_product(complement_product(ps0_0, f0a_0), f0b_0);
-            ps0_1 = complement_product(complement_product(ps0_1, f0a_1), f0b_1);
-
-            BVec f1a_0 = becke_step_vec_rev(ra0, rs1_0, row_s1[ia]);
-            BVec f1a_1 = becke_step_vec_rev(ra1, rs1_1, row_s1[ia]);
-            BVec f1b_0 = becke_step_vec_rev(rb0, rs1_0, row_s1[ib]);
-            BVec f1b_1 = becke_step_vec_rev(rb1, rs1_1, row_s1[ib]);
-            ps1_0 = complement_product(complement_product(ps1_0, f1a_0), f1b_0);
-            ps1_1 = complement_product(complement_product(ps1_1, f1a_1), f1b_1);
-            BVec pa0 = f0a_0 * f1a_0, pa1 = f0a_1 * f1a_1;
-            BVec pb0 = f0b_0 * f1b_0, pb1 = f0b_1 * f1b_1;
-
-            BVec f2a_0 = becke_step_vec_rev(ra0, rs2_0, row_s2[ia]);
-            BVec f2a_1 = becke_step_vec_rev(ra1, rs2_1, row_s2[ia]);
-            BVec f2b_0 = becke_step_vec_rev(rb0, rs2_0, row_s2[ib]);
-            BVec f2b_1 = becke_step_vec_rev(rb1, rs2_1, row_s2[ib]);
-            ps2_0 = complement_product(complement_product(ps2_0, f2a_0), f2b_0);
-            ps2_1 = complement_product(complement_product(ps2_1, f2a_1), f2b_1);
-
-            bstore(p + size_t(ia)*B2,          pa0 * f2a_0);
-            bstore(p + size_t(ia)*B2 + BLANES, pa1 * f2a_1);
-            bstore(p + size_t(ib)*B2,          pb0 * f2b_0);
-            bstore(p + size_t(ib)*B2 + BLANES, pb1 * f2b_1);
-        }
-        for (; idx < n_rest; ++idx) {
-            const int ia = rest[idx];
-            BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec f0_0 = becke_step_vec_rev(ra0, rs0_0, row_s0[ia]), f0_1 = becke_step_vec_rev(ra1, rs0_1, row_s0[ia]);
-            ps0_0 = complement_product(ps0_0, f0_0); ps0_1 = complement_product(ps0_1, f0_1);
-            BVec f1_0 = becke_step_vec_rev(ra0, rs1_0, row_s1[ia]), f1_1 = becke_step_vec_rev(ra1, rs1_1, row_s1[ia]);
-            ps1_0 = complement_product(ps1_0, f1_0); ps1_1 = complement_product(ps1_1, f1_1);
-            BVec f2_0 = becke_step_vec_rev(ra0, rs2_0, row_s2[ia]), f2_1 = becke_step_vec_rev(ra1, rs2_1, row_s2[ia]);
-            ps2_0 = complement_product(ps2_0, f2_0); ps2_1 = complement_product(ps2_1, f2_1);
-            bstore(p + size_t(ia)*B2,          (f0_0 * f1_0) * f2_0);
-            bstore(p + size_t(ia)*B2 + BLANES, (f0_1 * f1_1) * f2_1);
-        }
-        bstore(p + size_t(s0)*B2, ps0_0); bstore(p + size_t(s0)*B2 + BLANES, ps0_1);
-        bstore(p + size_t(s1)*B2, ps1_0); bstore(p + size_t(s1)*B2 + BLANES, ps1_1);
-        bstore(p + size_t(s2)*B2, ps2_0); bstore(p + size_t(s2)*B2 + BLANES, ps2_1);
-        vsig0 = (ps0_0 + ps1_0) + ps2_0;
-        vsig1 = (ps0_1 + ps1_1) + ps2_1;
-    }
-    // Pass B: S[3..5] pinned (12 ZMMs), 2 atoms x 2 vectors = 4 simultaneous chains.
-    {
-        const PairParam *row_s3 = pairs + size_t(s3) * n;
-        const PairParam *row_s4 = pairs + size_t(s4) * n;
-        const PairParam *row_s5 = pairs + size_t(s5) * n;
-        BVec rs3_0 = bload(r + size_t(s3)*B2), rs3_1 = bload(r + size_t(s3)*B2 + BLANES);
-        BVec rs4_0 = bload(r + size_t(s4)*B2), rs4_1 = bload(r + size_t(s4)*B2 + BLANES);
-        BVec rs5_0 = bload(r + size_t(s5)*B2), rs5_1 = bload(r + size_t(s5)*B2 + BLANES);
-        BVec ps3_0 = bload(p + size_t(s3)*B2), ps3_1 = bload(p + size_t(s3)*B2 + BLANES);
-        BVec ps4_0 = bload(p + size_t(s4)*B2), ps4_1 = bload(p + size_t(s4)*B2 + BLANES);
-        BVec ps5_0 = bload(p + size_t(s5)*B2), ps5_1 = bload(p + size_t(s5)*B2 + BLANES);
-
-        int idx = 0;
-        for (; idx + 2 <= n_rest; idx += 2) {
-            const int ia = rest[idx], ib = rest[idx + 1];
-            BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec rb0 = bload(r + size_t(ib)*B2), rb1 = bload(r + size_t(ib)*B2 + BLANES);
-
-            BVec f3a_0 = becke_step_vec_rev(ra0, rs3_0, row_s3[ia]);
-            BVec f3a_1 = becke_step_vec_rev(ra1, rs3_1, row_s3[ia]);
-            BVec f3b_0 = becke_step_vec_rev(rb0, rs3_0, row_s3[ib]);
-            BVec f3b_1 = becke_step_vec_rev(rb1, rs3_1, row_s3[ib]);
-            ps3_0 = complement_product(complement_product(ps3_0, f3a_0), f3b_0);
-            ps3_1 = complement_product(complement_product(ps3_1, f3a_1), f3b_1);
-
-            BVec f4a_0 = becke_step_vec_rev(ra0, rs4_0, row_s4[ia]);
-            BVec f4a_1 = becke_step_vec_rev(ra1, rs4_1, row_s4[ia]);
-            BVec f4b_0 = becke_step_vec_rev(rb0, rs4_0, row_s4[ib]);
-            BVec f4b_1 = becke_step_vec_rev(rb1, rs4_1, row_s4[ib]);
-            ps4_0 = complement_product(complement_product(ps4_0, f4a_0), f4b_0);
-            ps4_1 = complement_product(complement_product(ps4_1, f4a_1), f4b_1);
-            BVec pa0 = bload(p + size_t(ia)*B2) * (f3a_0 * f4a_0);
-            BVec pa1 = bload(p + size_t(ia)*B2 + BLANES) * (f3a_1 * f4a_1);
-            BVec pb0 = bload(p + size_t(ib)*B2) * (f3b_0 * f4b_0);
-            BVec pb1 = bload(p + size_t(ib)*B2 + BLANES) * (f3b_1 * f4b_1);
-
-            BVec f5a_0 = becke_step_vec_rev(ra0, rs5_0, row_s5[ia]);
-            BVec f5a_1 = becke_step_vec_rev(ra1, rs5_1, row_s5[ia]);
-            BVec f5b_0 = becke_step_vec_rev(rb0, rs5_0, row_s5[ib]);
-            BVec f5b_1 = becke_step_vec_rev(rb1, rs5_1, row_s5[ib]);
-            ps5_0 = complement_product(complement_product(ps5_0, f5a_0), f5b_0);
-            ps5_1 = complement_product(complement_product(ps5_1, f5a_1), f5b_1);
-
-            bstore(p + size_t(ia)*B2,          pa0 * f5a_0);
-            bstore(p + size_t(ia)*B2 + BLANES, pa1 * f5a_1);
-            bstore(p + size_t(ib)*B2,          pb0 * f5b_0);
-            bstore(p + size_t(ib)*B2 + BLANES, pb1 * f5b_1);
-        }
-        for (; idx < n_rest; ++idx) {
-            const int ia = rest[idx];
-            BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec f3_0 = becke_step_vec_rev(ra0, rs3_0, row_s3[ia]), f3_1 = becke_step_vec_rev(ra1, rs3_1, row_s3[ia]);
-            ps3_0 = complement_product(ps3_0, f3_0); ps3_1 = complement_product(ps3_1, f3_1);
-            BVec f4_0 = becke_step_vec_rev(ra0, rs4_0, row_s4[ia]), f4_1 = becke_step_vec_rev(ra1, rs4_1, row_s4[ia]);
-            ps4_0 = complement_product(ps4_0, f4_0); ps4_1 = complement_product(ps4_1, f4_1);
-            BVec f5_0 = becke_step_vec_rev(ra0, rs5_0, row_s5[ia]), f5_1 = becke_step_vec_rev(ra1, rs5_1, row_s5[ia]);
-            ps5_0 = complement_product(ps5_0, f5_0); ps5_1 = complement_product(ps5_1, f5_1);
-            bstore(p + size_t(ia)*B2,          bload(p + size_t(ia)*B2) * ((f3_0 * f4_0) * f5_0));
-            bstore(p + size_t(ia)*B2 + BLANES, bload(p + size_t(ia)*B2 + BLANES) * ((f3_1 * f4_1) * f5_1));
-        }
-        bstore(p + size_t(s3)*B2, ps3_0); bstore(p + size_t(s3)*B2 + BLANES, ps3_1);
-        bstore(p + size_t(s4)*B2, ps4_0); bstore(p + size_t(s4)*B2 + BLANES, ps4_1);
-        bstore(p + size_t(s5)*B2, ps5_0); bstore(p + size_t(s5)*B2 + BLANES, ps5_1);
-        vsig0 += (ps3_0 + ps4_0) + ps5_0;
-        vsig1 += (ps3_1 + ps4_1) + ps5_1;
-    }
-#else
-    // AVX2 (16 YMM registers): 3 passes of 2 S atoms (8 YMMs pinned -> zero YMM spills).
-    vsig0 = bset1(0.0);
-    vsig1 = bset1(0.0);
-    for (int pass = 0; pass < 3; ++pass) {
-        const int sa = S[2 * pass], sb = S[2 * pass + 1];
-        const PairParam *row_sa = pairs + size_t(sa) * n;
-        const PairParam *row_sb = pairs + size_t(sb) * n;
-        BVec rsa0 = bload(r + size_t(sa)*B2), rsa1 = bload(r + size_t(sa)*B2 + BLANES);
-        BVec rsb0 = bload(r + size_t(sb)*B2), rsb1 = bload(r + size_t(sb)*B2 + BLANES);
-        BVec psa0 = bload(p + size_t(sa)*B2), psa1 = bload(p + size_t(sa)*B2 + BLANES);
-        BVec psb0 = bload(p + size_t(sb)*B2), psb1 = bload(p + size_t(sb)*B2 + BLANES);
-        for (int idx = 0; idx < n_rest; ++idx) {
-            const int ia = rest[idx];
-            BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec fa0 = becke_step_vec_rev(ra0, rsa0, row_sa[ia]), fa1 = becke_step_vec_rev(ra1, rsa1, row_sa[ia]);
-            psa0 = complement_product(psa0, fa0); psa1 = complement_product(psa1, fa1);
-            BVec fb0 = becke_step_vec_rev(ra0, rsb0, row_sb[ia]), fb1 = becke_step_vec_rev(ra1, rsb1, row_sb[ia]);
-            psb0 = complement_product(psb0, fb0); psb1 = complement_product(psb1, fb1);
-            double *pi_p = p + size_t(ia)*B2;
-            if (pass == 0) {
-                bstore(pi_p, fa0 * fb0);
-                bstore(pi_p + BLANES, fa1 * fb1);
-            } else {
-                bstore(pi_p, bload(pi_p) * (fa0 * fb0));
-                bstore(pi_p + BLANES, bload(pi_p + BLANES) * (fa1 * fb1));
-            }
-        }
-        bstore(p + size_t(sa)*B2, psa0); bstore(p + size_t(sa)*B2 + BLANES, psa1);
-        bstore(p + size_t(sb)*B2, psb0); bstore(p + size_t(sb)*B2 + BLANES, psb1);
-        vsig0 += psa0 + psb0;
-        vsig1 += psa1 + psb1;
-    }
-#endif
+    becke_near_products(n, pairs, r, p, S, rest, n_rest, vsig0, vsig1);
 
     alignas(64) double sigma[B2];
     uint8_t lane_dead[B2];
@@ -733,12 +437,7 @@ static void becke_vec2_simd(int n, int ms,
     constexpr double abs_tol = 1e-15, floor = abs_tol / 1e-12;
     // For a complete block owned by the nearest atom, its two
     // numerator vectors are already final and contiguous.
-#ifdef __AVX512F__
-    const bool same = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512(own), _mm512_set1_epi32(S[0])) == 0xffff;
-#else
-    const bool same = _mm256_movemask_epi8(_mm256_cmpeq_epi32(
-        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(own)), _mm256_set1_epi32(S[0]))) == -1;
-#endif
+    const bool same = all_owned_by(own, S[0]);
     const bool uniform = same && ms == B2 && bhmin(bmin(vsig0, vsig1)) > 0;
     const double *owner_p = p + size_t(S[0])*B2;
     if (uniform) {
@@ -1119,7 +818,7 @@ extern "C" int DFT_KERNEL(build_native_grid)(
             const int r0 = uelem_rad_off[ue], r1 = uelem_rad_off[ue + 1];
             const int n_rad = r1 - r0;
             const int u0 = uelem_u_off[ue];
-            int out = u0;
+            AtomicGrid grid{ux_all, uy_all, uz_all, uvol_dst, u0};
             int idx_stack[256];
             vector<int> idx_heap;
             int *idx_buf = idx_stack;
@@ -1127,10 +826,6 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                 idx_heap.resize(n_rad);
                 idx_buf = idx_heap.data();
             }
-
-            BVec vxmin = bset1(1e300), vxmax = bset1(-1e300);
-            BVec vymin = bset1(1e300), vymax = bset1(-1e300);
-            BVec vzmin = bset1(1e300), vzmax = bset1(-1e300);
 
             for (int aid = 0; aid < n_uang; ++aid) {
                 int n_idx = 0;
@@ -1154,84 +849,13 @@ extern "C" int DFT_KERNEL(build_native_grid)(
                         rv_pad[m] = rv_pad[cnt - 1];
                         rw_pad[m] = rw_pad[cnt - 1];
                     }
-#ifdef __AVX512F__
-                    const BVec vrv0 = bload(rv_pad), vrw0 = bload(rw_pad);
-                    if (cnt <= 8) {
-                        for (int j = 0; j < n_a; ++j) {
-                            BVec vgx = bset1(ang[4 * j]),     vgy = bset1(ang[4 * j + 1]);
-                            BVec vgz = bset1(ang[4 * j + 2]), vgw = bset1(ang[4 * j + 3]);
-                            BVec vx0 = vrv0 * vgx, vy0 = vrv0 * vgy, vz0 = vrv0 * vgz;
-                            bstore(ux_all + out, vx0);
-                            bstore(uy_all + out, vy0);
-                            bstore(uz_all + out, vz0);
-                            bstore(uvol_dst + out, vrw0 * vgw);
-                            vxmin = bmin(vxmin, vx0); vxmax = bmax(vxmax, vx0);
-                            vymin = bmin(vymin, vy0); vymax = bmax(vymax, vy0);
-                            vzmin = bmin(vzmin, vz0); vzmax = bmax(vzmax, vz0);
-                            out += cnt;
-                        }
-                    } else {
-                        const BVec vrv1 = bload(rv_pad + 8), vrw1 = bload(rw_pad + 8);
-                        for (int j = 0; j < n_a; ++j) {
-                            BVec vgx = bset1(ang[4 * j]),     vgy = bset1(ang[4 * j + 1]);
-                            BVec vgz = bset1(ang[4 * j + 2]), vgw = bset1(ang[4 * j + 3]);
-                            BVec vx0 = vrv0 * vgx, vy0 = vrv0 * vgy, vz0 = vrv0 * vgz;
-                            BVec vx1 = vrv1 * vgx, vy1 = vrv1 * vgy, vz1 = vrv1 * vgz;
-                            bstore(ux_all + out, vx0);     bstore(ux_all + out + 8, vx1);
-                            bstore(uy_all + out, vy0);     bstore(uy_all + out + 8, vy1);
-                            bstore(uz_all + out, vz0);     bstore(uz_all + out + 8, vz1);
-                            bstore(uvol_dst + out, vrw0 * vgw);
-                            bstore(uvol_dst + out + 8, vrw1 * vgw);
-                            vxmin = bmin(vxmin, bmin(vx0, vx1)); vxmax = bmax(vxmax, bmax(vx0, vx1));
-                            vymin = bmin(vymin, bmin(vy0, vy1)); vymax = bmax(vymax, bmax(vy0, vy1));
-                            vzmin = bmin(vzmin, bmin(vz0, vz1)); vzmax = bmax(vzmax, bmax(vz0, vz1));
-                            out += cnt;
-                        }
-                    }
-#else
-                    const BVec vrv0 = bload(rv_pad),     vrw0 = bload(rw_pad);
-                    const BVec vrv1 = bload(rv_pad + 4), vrw1 = bload(rw_pad + 4);
-                    const BVec vrv2 = bload(rv_pad + 8), vrw2 = bload(rw_pad + 8);
-                    for (int j = 0; j < n_a; ++j) {
-                        BVec vgx = bset1(ang[4 * j]),     vgy = bset1(ang[4 * j + 1]);
-                        BVec vgz = bset1(ang[4 * j + 2]), vgw = bset1(ang[4 * j + 3]);
-                        BVec vx0 = vrv0 * vgx, vy0 = vrv0 * vgy, vz0 = vrv0 * vgz;
-                        bstore(ux_all + out, vx0);
-                        bstore(uy_all + out, vy0);
-                        bstore(uz_all + out, vz0);
-                        bstore(uvol_dst + out, vrw0 * vgw);
-                        vxmin = bmin(vxmin, vx0); vxmax = bmax(vxmax, vx0);
-                        vymin = bmin(vymin, vy0); vymax = bmax(vymax, vy0);
-                        vzmin = bmin(vzmin, vz0); vzmax = bmax(vzmax, vz0);
-                        if (cnt > 4) {
-                            BVec vx1 = vrv1 * vgx, vy1 = vrv1 * vgy, vz1 = vrv1 * vgz;
-                            bstore(ux_all + out + 4, vx1);
-                            bstore(uy_all + out + 4, vy1);
-                            bstore(uz_all + out + 4, vz1);
-                            bstore(uvol_dst + out + 4, vrw1 * vgw);
-                            vxmin = bmin(vxmin, vx1); vxmax = bmax(vxmax, vx1);
-                            vymin = bmin(vymin, vy1); vymax = bmax(vymax, vy1);
-                            vzmin = bmin(vzmin, vz1); vzmax = bmax(vzmax, vz1);
-                        }
-                        if (cnt > 8) {
-                            BVec vx2 = vrv2 * vgx, vy2 = vrv2 * vgy, vz2 = vrv2 * vgz;
-                            bstore(ux_all + out + 8, vx2);
-                            bstore(uy_all + out + 8, vy2);
-                            bstore(uz_all + out + 8, vz2);
-                            bstore(uvol_dst + out + 8, vrw2 * vgw);
-                            vxmin = bmin(vxmin, vx2); vxmax = bmax(vxmax, vx2);
-                            vymin = bmin(vymin, vy2); vymax = bmax(vymax, vy2);
-                            vzmin = bmin(vzmin, vz2); vzmax = bmax(vzmax, vz2);
-                        }
-                        out += cnt;
-                    }
-#endif
+                    grid.expand(cnt, rv_pad, rw_pad, n_a, ang);
                 }
             }
-            if (out > u0) {
-                u_boxes[ue] = {u0, out - u0,
-                               {bhmin(vxmin), bhmin(vymin), bhmin(vzmin)},
-                               {bhmax(vxmax), bhmax(vymax), bhmax(vzmax)}};
+            if (grid.out > u0) {
+                u_boxes[ue] = {u0, grid.out - u0,
+                               {bhmin(grid.xmin), bhmin(grid.ymin), bhmin(grid.zmin)},
+                               {bhmax(grid.xmax), bhmax(grid.ymax), bhmax(grid.zmax)}};
             } else {
                 u_boxes[ue] = {u0, 0, {1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
             }

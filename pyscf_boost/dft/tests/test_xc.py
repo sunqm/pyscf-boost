@@ -343,15 +343,20 @@ def test_weight_screen(mol):
     ni = dft.numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
     original = g.weights.copy()
-    for small in (True, False):
-        # Change the active set in place on a grid reused between calls.
+    for mode in ('trim', 'reweight', 'restore'):
         g.weights[:] = original
-        if small:
+        if mode != 'restore':
             g.weights[::3] = 1e-25
             g.weights[1::3] = -1e-25
+        if mode == 'reweight':
+            # Change weights without changing the active points or their order.
+            cached = g._boost_screen
+            g.weights[g.weights > 1e-8] *= .9
         weights = g.weights.copy()
         expected = numint._rks(ni, mol, g, 'R2SCAN', dm)
         actual = numint.nr_rks(ni, mol, g, 'R2SCAN', dm)
+        if mode == 'reweight':
+            assert g._boost_screen is cached
         np.testing.assert_array_equal(g.weights, weights)
         for x, y in zip(expected, actual):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)

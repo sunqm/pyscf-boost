@@ -467,14 +467,16 @@ def _prepare_grid_cache(obj, mol, grids):
     _, vpairs, overlap = _overlap_data(mol, obj.cutoff)
     keep = _weight_mask(grids)
     points = coords if keep is None else coords[keep]
-    point_weights = np.ascontiguousarray(weights if keep is None else weights[keep], dtype=np.float64)
     ng = len(points)
-    index = np.arange(ng, dtype=np.int32)
-    if keep is not None:
-        selected = np.full(len(weights), -1, dtype=np.int32)
-        selected[keep] = index
-        index = selected
-    panels = _pack_panels(points)
+    # Keep external arrays in caller order. Compact spatial panels reduce
+    # the number of active AO pairs. The inverse map lets gather_weights
+    # check coordinate changes and refresh weights in panel order.
+    order = hilbert_order(mol, points)
+    index = np.full(len(weights), -1, dtype=np.int32)
+    active = order if keep is None else np.flatnonzero(keep)[order]
+    index[active] = np.arange(ng, dtype=np.int32)
+    point_weights = weights[active]
+    panels = _pack_panels(points[order])
     screen = np.empty((len(panels), mol.nbas), dtype=np.uint8)
     dll.dft_screen_panels(_cgto.CINTcommon_fac_sp, int(mol.cart), mol.nbas,
                           atm.ctypes, bas.ctypes, env.ctypes, len(panels), panels.ctypes,
