@@ -7,16 +7,25 @@ import numpy as np
 from pyscf.dft import libxc, numint as ni
 from pyscf.gto import ANG_OF
 
-from pyscf_boost.misc import load_library
 from .gen_grid import PANEL_SIZE, Grids, libdft
 
-_cached_functional = lru_cache(100)(libxc.XCFunctionalCache)
 _XC_FIELDS = {'LDA': 1, 'GGA': 4, 'MGGA': 5}
-_LOCAL_XC = {
-    'PBE': (libxc.XC_CODES['GGA_X_PBE'], libxc.XC_CODES['GGA_C_PBE']),
-    'PBE0': (libxc.XC_CODES['HYB_GGA_XC_PBEH'],),
-    'R2SCAN': (libxc.XC_CODES['MGGA_X_R2SCAN'], libxc.XC_CODES['MGGA_C_R2SCAN']),
-}
+# LocalXC in dispatch.h reserves zero for LibXC.
+_LOCAL_XC = {'pbe': 1, 'pbe0': 2, 'b3lyp': 3, 'r2scan': 4}
+
+
+@lru_cache(100)
+def _cached_functional(xc_code, spin):
+    functional = libxc.XCFunctionalCache(xc_code, spin-1)
+    assert functional.xc_type in _XC_FIELDS
+    n = functional.nfunc
+    variables = [_XC_FIELDS[libxc.xc_type(fid)] for fid in functional.fn_ids]
+    args = (_LOCAL_XC.get(xc_code.lower(), 0),
+            libxc._itrf.xc_lda_exc_vxc, libxc._itrf.xc_gga_exc_vxc, libxc._itrf.xc_mgga_exc_vxc,
+            n, (ctypes.c_void_p*n)(*functional.xc_objs),
+            (ctypes.c_int*n)(*variables), (ctypes.c_double*n)(*functional.facs))
+    # The functional owns the LibXC objects referenced by the pointers in args.
+    return functional, args
 
 
 def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
@@ -24,7 +33,6 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
     assert isinstance(grids, Grids), 'NumInt requires a native pyscf_boost grid'
     if grids.weights is None:
         grids.build()
-    assert grids._panels is not None
     assert self.omega is None
     assert isinstance(xc_code, str)
     assert self.libxc is libxc
@@ -37,29 +45,15 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
         spin = 1
     else:
         spin = 2
-    functional = _cached_functional(xc_code, spin-1)
-    assert functional.xc_type in _XC_FIELDS
+    functional, xc_args = _cached_functional(xc_code, spin)
     nc = _XC_FIELDS[functional.xc_type]
-    n = functional.nfunc
-    variables = [_XC_FIELDS[libxc.xc_type(fid)] for fid in functional.fn_ids]
-
-    local_id = 0
-    ids = _LOCAL_XC.get(xc_code.upper())
-    if ids is not None:
-        local_id = int(ids[0])
-
     screen = grids._screen
-
-    # A new geometry or grid layout replaces the AO screening table.
-    # Keep separate input and output buffers so a failed call cannot publish
-    # partially updated derivatives.
-    history = vars(self).pop('_xc_matrix_cache', None)
-    key = (xc_code, spin, nc, cutoff)
-    prev_wv = prev_v = None
-    if history is not None and history[0] is screen and history[1] == key:
-        prev_wv = history[2].ctypes
-        prev_v = history[3]
-    del history
+    key = (xc_code, spin, cutoff)
+    prev_screen, prev_key, prev_wv, prev_v = getattr(self, '_xc_matrix_cache', (None,)*4)
+    if prev_screen is not screen or prev_key != key:
+        prev_wv = prev_v = None
+    else:
+        prev_wv = prev_wv.ctypes
     next_wv = np.empty((len(screen), spin, nc, PANEL_SIZE))
     v = np.zeros_like(dm)
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
@@ -69,10 +63,7 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
         ao_loc.ctypes, dm.ctypes, v.ctypes, grids.size, grids._panels.ctypes,
         grids.weights.ctypes, screen.ctypes, grids._overlap.ctypes, grids._vpairs.ctypes,
         ni.NBINS, ctypes.c_double(grids.cutoff),
-        ctypes.c_double(cutoff), local_id,
-        libxc._itrf.xc_lda_exc_vxc, libxc._itrf.xc_gga_exc_vxc, libxc._itrf.xc_mgga_exc_vxc,
-        n, (ctypes.c_void_p*n)(*functional.xc_objs),
-        (ctypes.c_int*n)(*variables), (ctypes.c_double*n)(*functional.facs),
+        ctypes.c_double(cutoff), *xc_args,
         totals.ctypes, prev_wv, next_wv.ctypes)
     if prev_v is not None:
         v += prev_v

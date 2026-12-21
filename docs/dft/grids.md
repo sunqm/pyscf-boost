@@ -38,7 +38,7 @@ The table reports medians of six paired AVX-512 runs with `(99, 590)` grids, NWC
 
 ## 1. Atomic Grids and Spatial Ordering
 
-- **Share atomic grids by element.** Build radial coordinates, $4\pi r^2\,dr$ weights and angular point counts once per atomic symbol. Vectorize the Treutler–Ahlrichs radial rule with `numpy.float_power` to match PySCF's scalar rounding. Apply the requested radial pruning and generate each distinct Lebedev table once. Custom atomic grid generators can supply their own tables.
+- **Share atomic grids by element.** Build radial coordinates, $4\pi r^2\,dr$ weights and angular point counts once per atomic symbol. Vectorize the Treutler–Ahlrichs radial rule with `numpy.float_power` to match PySCF's scalar rounding. Apply the requested radial pruning and generate each distinct Lebedev table once. Pass the element index of each atom directly to the native builder.
 - **Expand each radial and angular product once.** In `build_native_grid`, expand the unique tables into separate $x$, $y$, $z$ and volume arrays. Translate local coordinates by the atomic center as needed. Combine translated element bounds to obtain the molecular bounding box. A lookup table with one entry per 256 input points locates the owner atom, with a short adjustment at atom boundaries. Native radial and angular expansion reduced setup time by 3.69% across the four primary cases.
 - **Build 30-bit Hilbert keys.** Quantize each axis to 10 bits and vectorize the three-dimensional Hilbert transform. Only the ordering keys use quantized coordinates. The partition and AO kernels use the original double-precision coordinates. The standalone `hilbert_order` API preserves 16-bit resolution per axis with a stable sort of 48-bit keys.
 - **Use a stable parallel radix sort.** Distribute the high 12 bits into 4,096 buckets. Schedule the largest buckets first and sort each nontrivial bucket in two local 9-bit passes. Equal keys preserve input order. The three histograms require 20 KiB of counters per worker, plus bucket offsets and records proportional to the point count. Reuse the output buffers for temporary keys and the permutation. In single-thread Water47 profiles, the whole ordering stage fell from 1.60 s with a stable NumPy sort of 48-bit keys to 0.12 s with the native 30-bit sort.
@@ -122,7 +122,7 @@ This comparison covers the default radial rule. The nondefault `radi.becke` rule
 
 The native builder stores read-only coordinates in `_panels` with shape `(n_panels, 3, 64)`. Native NumInt uses these panels directly. `prune_by_density_()` returns the grid unchanged for every threshold. On first access, the `coords` property transposes and flattens the panels into a read-only `(size, 3)` array in weight order, excluding padding. It caches this array until coordinates change. Reading `coords` can therefore allocate a second copy. Assigning to `coords` raises `AttributeError` on native grids. Use `reset()` or `build()` to replace the grid.
 
-The builder asserts that the native grid configuration is supported. It requires sorted grids, the original Becke scheme and a supported radius adjustment. Subclasses and custom partition functions are unsupported.
+The builder asserts that the native grid configuration is supported. It requires sorted grids, the original Becke scheme and a supported radius adjustment. Subclasses inherit the native builder. It does not call overrides of `gen_atomic_grids` or `get_partition`.
 
 Native grids use 64-point shell labels even when built with `with_non0tab=True`. Calling `make_mask` on packed grids raises `NotImplementedError`. The fields `non0tab`, `screen_index`, `atm_idx` and `quadrature_weights` remain unset. The point list alone cannot supply the generating atom or its original quadrature volume for grid-response calculations.
 
@@ -148,7 +148,7 @@ Repeated comparisons of the same build differed by 0.49–0.79% overall. Treat s
 |---|---|
 | Apply an extra `1e-18` filter before packing | Restoring the original cutoff recovered 18,980 penicillin and 70,794 Water47 points. Test signed volumes, partial panels and the case where every weight falls below the cutoff. |
 | Use the tail estimate at the radial peak to discard an entire high-angular-momentum shell | The molecular cases passed, but 84 synthetic cases failed. A single $g$ shell at 5 bohr and cutoff 0.1 received label 0 instead of 255. Retain the inner region where the larger contraction coefficient applies. The corrected version matched all 400 synthetic screens. |
-| Change radial power rounding or bypass a custom partition | Keep `float_power` for the Treutler rule and reject instance-specific partition functions before building. Compare the radial tables and derivatives directly and test overridden grid methods as well as standard molecules. |
+| Change radial power rounding | Keep `float_power` for the Treutler rule. Compare the radial tables and derivatives directly. |
 
 ### Spatial ordering, packing and shell labels
 

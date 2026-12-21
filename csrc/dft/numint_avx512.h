@@ -8,6 +8,13 @@ constexpr int lanes=8, rows=3, cols=8;
 static inline Vec loadv(const double *a) { return _mm512_loadu_pd(a); }
 static inline void storev(double *a, Vec x) { _mm512_storeu_pd(a,x); }
 
+static inline bool any_negative(const double *field) {
+    __mmask8 mask = 0;
+    for (int i = 0; i < DFT_PANEL_SIZE; i += lanes)
+        mask |= _mm512_cmp_pd_mask(loadv(field + i), _mm512_setzero_pd(), _CMP_LT_OQ);
+    return mask != 0;
+}
+
 // Add prior partial sums when storing the completed tile.
 constexpr bool preload_reflected=false;
 constexpr bool clip_to_diagonal_first=false;

@@ -230,9 +230,22 @@ static void finish_v(int nbas, const int *ao_loc, const uint8_t *pairs, double *
     }
 }
 
+// Use LibXC's density floors for tails and nearly fully polarized panels.
+static bool use_local_gga(const double *rho, int ns) {
+    for (int i = 0; i < B * ns; ++i)
+        if (rho[i] <= 1e-8) return false;
+    if (ns == 2) {
+        for (int i = 0; i < B; ++i) {
+            const double a = rho[2*i], b = rho[2*i+1];
+            if (a < 1e-4 * b || b < 1e-4 * a) return false;
+        }
+    }
+    return true;
+}
+
 // Keep spin-interleaved LibXC inputs, component outputs and the
 // derivative chain rule in worker-local storage.
-static void eval_weights(int local_id, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
+static void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
                          const int *nvar, const double *fac, int ns, int nc, int size,
                          const double *rho, const double *weights, double *exc, double *wv) {
     alignas(64) double density[2 * B], sigma[3 * B], tau[2 * B], lapl[2 * B];
@@ -267,20 +280,15 @@ static void eval_weights(int local_id, LDA lda, GGA gga, MGGA mgga, int nfn, voi
     // RKS        1     1       1           1
     // UKS        1     a,b     aa,ab,bb    a,b
     alignas(64) double raw[8 * B] = {}, buf[8 * B];
-    // Python admits only unmodified system functionals for local evaluation.
-    // local_id is the first LibXC ID in the combination. A declined panel
-    // leaves raw zeroed so the component loop can supply the whole result.
-    //
-    // local_id    components    local path
-    // 0           any           none
-    // 101         101,130       PBE
-    // 406         406           semilocal PBE0
-    // 497         497,498       r²SCAN
-    if (local_id) {
-        const int done = (local_id == 497)
-            ? r2scan(B, density, sigma, tau, raw, ns)
-            : pbe(B, local_id == 406 ? 0.75 : 1.0, density, sigma, raw, ns);
-        if (done) nfn = 0;
+    // A declined panel uses LibXC for all its components.
+    if (local_xc == LocalXC::R2SCAN) {
+        if (r2scan(B, density, sigma, tau, raw, ns)) nfn = 0;
+    } else if (local_xc != LocalXC::LibXC && use_local_gga(density, ns)) {
+        if (local_xc == LocalXC::B3LYP)
+            b3lyp(B, density, sigma, raw, ns);
+        else
+            pbe(B, local_xc == LocalXC::PBE0 ? 0.75 : 1.0, density, sigma, raw, ns);
+        nfn = 0;
     }
     for (int i = 0; i < nfn; ++i) {
         double *vrho = buf + B;
@@ -417,16 +425,12 @@ static inline int shrink_limit(const uint8_t *ao_bins, int bins, int row, int j)
 }
 
 static bool has_negative_density(const double *den, int ns, int nc) {
-    double low = 0.0;
     for (int spin = 0; spin < ns; ++spin) {
-        const double *d = den + spin * nc * B;
-#pragma omp simd reduction(min:low)
-        for (int g = 0; g < B; ++g) {
-            low = std::min(low, d[g]);
-            if (nc == 5) low = std::min(low, d[4 * B + g]);
-        }
+        const double *rho = den + spin * nc * B;
+        if (any_negative(rho) || (nc == 5 && any_negative(rho + 4 * B)))
+            return true;
     }
-    return low < 0.0;
+    return false;
 }
 
 // Pack a horizontal band [i0, i0 + width) of the density matrix into tile,
@@ -807,7 +811,7 @@ static void eval_panel_matrix(int n, int nc, int nao, int base_bins, double scal
 //   ao_loc[nbas+1]      Shell offsets into the nao global AOs
 //   cart                Nonzero for Cartesian AOs, zero for real spherical AOs
 //   dms[ns][nao][nao]   Real symmetric matrices before shell-pair masking
-//   local_id            Local kernel selector, zero forces LibXC
+//   local_xc            Native functional or LibXC
 //   xc, nvar, fac       nfn LibXC handles, field counts and mixing factors
 //   lda, gga, mgga      LibXC callbacks selected by nvar (1, 4 or 5)
 //
@@ -823,7 +827,7 @@ void integrate(
         const double *env, const int *ao_loc, const double *dm, double *vs,
         int size, const double *coords, const double *weights, const uint8_t *mask,
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
-        double cutoff, int local_id,
+        double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, double *totals, const double *prev_wv, double *next_wv) {
     const int nb = (size + B - 1) / B;
@@ -901,14 +905,16 @@ void integrate(
                     // Retry the whole panel for both spins without the local
                     // pair cutoff or coefficient trimming. The AO list and
                     // the shell mask already applied to dms stay unchanged.
-                    // Zero scale disables coefficient trimming, but positive
-                    // dbins can still exclude AO pairs.
-                    if (!has_negative_density(den, ns, nc) || (scale == 0.0 && dbins <= 0))
+                    if (!has_negative_density(den, ns, nc))
                         break;
                     std::fill_n(den, ns * nc * B, 0.0);
                     base_bins = 0;
                 }
                 if (!n) continue;
+                // GGA (nc == 4) keeps D*phi for the whole panel because later
+                // bands add reflected terms to earlier rows. Process one spin
+                // at a time to reuse that buffer. LDA and meta-GGA reduce
+                // each tile immediately, so both UKS spins share one tile.
                 const int group = (nc == 4) ? 1 : ns;
                 for (int spin = 0; spin < ns; spin += group) {
                     eval_panel_density(n, nc, group, nao, base_bins, pass == 0, threshold,
@@ -920,7 +926,7 @@ void integrate(
 
             alignas(64) double exc[B];
             const int len = std::min(B, size - panel * B);
-            eval_weights(local_id, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, len,
+            eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, len,
                          den, weights + panel * B, exc, wv);
             // Accumulate electron counts and energy before the panel goes cold.
             for (int spin = 0; spin < ns; ++spin) {

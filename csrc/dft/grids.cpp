@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <omp.h>
@@ -540,11 +539,9 @@ static void becke_vec2_simd(int n, int ms,
 // mask[panel][shell] stores a logarithmic magnitude estimate. Zero skips
 // the shell. Positive scores use floor(score)+1 saturated at 255. Adding
 // two labels lets numint screen AO products without exponentiation.
-void screen_panels(int cart, int nbas, const int *atm,
-                   const int *bas, const double *env, int n_panels,
-                   const double *panels, int bins, double cutoff,
-                   uint8_t *mask) {
-    if (n_panels <= 0 || nbas <= 0) return;
+static void screen_panels(int cart, int nbas, const int *atm, const int *bas,
+                          const double *env, int n_panels, const double *panels,
+                          int bins, double cutoff, uint8_t *mask) {
     struct Shell {
         double alpha, half_l, peak, log_c, tail, peak_hl_log, rr_zero;
     };
@@ -682,7 +679,7 @@ void screen_panels(int cart, int nbas, const int *atm,
     }
 }
 
-// atom_template_offsets indexes reusable atom-centered templates. atom_grid_offsets
+// atom_element_ids indexes reusable atom-centered templates. atom_grid_offsets
 // indexes the concatenated molecular grid, where each atom owns a
 // distinct range even if it shares its template with another atom.
 //
@@ -693,133 +690,73 @@ int build_native_grid(
         const int *atm, const int *bas, const double *env,
         int bins, double grid_cutoff,
         int n, int ng,
-        const double *u_xyz, const double *u_vol,
         int n_elements, int n_angular_grids,
         const double *radial_coords, const double *radial_weights, const int *angular_grid_ids,
         const int *element_radial_offsets, const int *element_grid_offsets,
         const double *angular_coords_weights, const int *angular_offsets,
-        const int *atom_template_offsets, const int *atom_grid_offsets,
+        const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
         double *panels_out, double *weights_out, uint8_t *screen_out) {
-    if (ng <= 0) return 0;
-
-    // 1. Bound each template once. Positive n_elements selects radial and
-    // Lebedev tables. Otherwise u_xyz and u_vol supply expanded points.
-    struct FreeDel { void operator()(void *p) const { std::free(p); } };
-    int u_tot = (n_elements > 0) ? element_grid_offsets[n_elements] : 0;
-    if (n_elements <= 0) {
-        for (int o = 0; o < n; ++o) {
-            int end_u = atom_template_offsets[o] + (atom_grid_offsets[o + 1] - atom_grid_offsets[o]);
-            if (end_u > u_tot) u_tot = end_u;
-        }
-    }
-    std::unique_ptr<double[], FreeDel> u_soa(
-        static_cast<double *>(std::malloc(std::max<size_t>(1, size_t(3) * u_tot) * sizeof(double))));
-    std::unique_ptr<double[], FreeDel> u_vol_buf;
-    double *ux_all = u_soa.get();
+    // 1. Expand and bound each element's radial-angular grid once.
+    const size_t u_tot = element_grid_offsets[n_elements];
+    std::unique_ptr<double[]> storage(new double[4 * u_tot]);
+    double *ux_all = storage.get();
     double *uy_all = ux_all + u_tot;
-    double *uz_all = ux_all + 2 * size_t(u_tot);
-    const double *uvol_all = u_vol;
-
-    struct Box3 { int u0, len; double lo[3], hi[3]; };
-    vector<Box3> u_boxes;
-    vector<int> atom_box_id(n, 0);
-
-    if (n_elements > 0) {
-        double *uvol_dst = static_cast<double *>(std::malloc(std::max<size_t>(1, size_t(u_tot)) * sizeof(double)));
-        u_vol_buf.reset(uvol_dst);
-        uvol_all = uvol_dst;
-        u_boxes.resize(n_elements);
+    double *uz_all = uy_all + u_tot;
+    double *uvol_all = uz_all + u_tot;
+    struct Box3 { double lo[3], hi[3]; };
+    vector<Box3> u_boxes(n_elements);
 
 #pragma omp parallel for schedule(dynamic, 1) if (n_elements > 1)
-        for (int element_id = 0; element_id < n_elements; ++element_id) {
-            const int r0 = element_radial_offsets[element_id];
-            const int r1 = element_radial_offsets[element_id + 1];
-            const int n_rad = r1 - r0;
-            const int u0 = element_grid_offsets[element_id];
-            AtomicGrid grid{ux_all, uy_all, uz_all, uvol_dst, u0};
-            int idx_stack[256];
-            vector<int> idx_heap;
-            int *idx_buf = idx_stack;
-            if (n_rad > 256) {
-                idx_heap.resize(n_rad);
-                idx_buf = idx_heap.data();
-            }
+    for (int element_id = 0; element_id < n_elements; ++element_id) {
+        const int r0 = element_radial_offsets[element_id];
+        const int r1 = element_radial_offsets[element_id + 1];
+        const int n_rad = r1 - r0;
+        const int u0 = element_grid_offsets[element_id];
+        AtomicGrid grid{ux_all, uy_all, uz_all, uvol_all, u0};
+        int idx_stack[256];
+        vector<int> idx_heap;
+        int *idx_buf = idx_stack;
+        if (n_rad > 256) {
+            idx_heap.resize(n_rad);
+            idx_buf = idx_heap.data();
+        }
 
-            for (int aid = 0; aid < n_angular_grids; ++aid) {
-                int n_idx = 0;
-                for (int r = r0; r < r1; ++r)
-                    if (angular_grid_ids[r] == aid) idx_buf[n_idx++] = r;
-                if (n_idx == 0) continue;
+        for (int aid = 0; aid < n_angular_grids; ++aid) {
+            int n_idx = 0;
+            for (int r = r0; r < r1; ++r)
+                if (angular_grid_ids[r] == aid) idx_buf[n_idx++] = r;
+            if (n_idx == 0) continue;
 
-                const int a0 = angular_offsets[aid];
-                const int n_a = angular_offsets[aid + 1] - a0;
-                const double *ang = angular_coords_weights + 4 * size_t(a0);
+            const int a0 = angular_offsets[aid];
+            const int n_a = angular_offsets[aid + 1] - a0;
+            const double *ang = angular_coords_weights + 4 * size_t(a0);
 
-                for (int i0 = 0; i0 < n_idx; i0 += 12) {
-                    const int cnt = std::min(12, n_idx - i0);
-                    alignas(64) double rv_pad[16], rw_pad[16];
-                    for (int m = 0; m < cnt; ++m) {
-                        int ri = idx_buf[i0 + m];
-                        rv_pad[m] = radial_coords[ri];
-                        rw_pad[m] = radial_weights[ri];
-                    }
-                    for (int m = cnt; m < 16; ++m) {
-                        rv_pad[m] = rv_pad[cnt - 1];
-                        rw_pad[m] = rw_pad[cnt - 1];
-                    }
-                    grid.expand(cnt, rv_pad, rw_pad, n_a, ang);
+            for (int i0 = 0; i0 < n_idx; i0 += 12) {
+                const int cnt = std::min(12, n_idx - i0);
+                alignas(64) double rv_pad[16], rw_pad[16];
+                for (int m = 0; m < cnt; ++m) {
+                    int ri = idx_buf[i0 + m];
+                    rv_pad[m] = radial_coords[ri];
+                    rw_pad[m] = radial_weights[ri];
                 }
-            }
-            if (grid.out > u0) {
-                u_boxes[element_id] = {u0, grid.out - u0,
-                               {bhmin(grid.xmin), bhmin(grid.ymin), bhmin(grid.zmin)},
-                               {bhmax(grid.xmax), bhmax(grid.ymax), bhmax(grid.zmax)}};
-            } else {
-                u_boxes[element_id] = {u0, 0, {1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
-            }
-        }
-        for (int o = 0; o < n; ++o) {
-            int u0 = atom_template_offsets[o];
-            for (int element_id = 0; element_id < n_elements; ++element_id) {
-                if (u_boxes[element_id].u0 == u0) { atom_box_id[o] = element_id; break; }
-            }
-        }
-    } else {
-        for (int o = 0; o < n; ++o) {
-            int u0 = atom_template_offsets[o], len = atom_grid_offsets[o + 1] - atom_grid_offsets[o];
-            int bid = -1;
-            for (int j = 0; j < int(u_boxes.size()); ++j) {
-                if (u_boxes[j].u0 == u0 && u_boxes[j].len == len) { bid = j; break; }
-            }
-            if (bid < 0) {
-                bid = int(u_boxes.size());
-                Box3 bx{u0, len, {1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
-                const double *p = u_xyz + 3 * size_t(u0);
-                double *ux_dst = ux_all + u0, *uy_dst = uy_all + u0, *uz_dst = uz_all + u0;
-                for (int k = 0; k < len; ++k) {
-                    double x = p[3 * k], y = p[3 * k + 1], z = p[3 * k + 2];
-                    ux_dst[k] = x;
-                    uy_dst[k] = y;
-                    uz_dst[k] = z;
-                    if (x < bx.lo[0]) bx.lo[0] = x;
-                    if (y < bx.lo[1]) bx.lo[1] = y;
-                    if (z < bx.lo[2]) bx.lo[2] = z;
-                    if (x > bx.hi[0]) bx.hi[0] = x;
-                    if (y > bx.hi[1]) bx.hi[1] = y;
-                    if (z > bx.hi[2]) bx.hi[2] = z;
+                for (int m = cnt; m < 16; ++m) {
+                    rv_pad[m] = rv_pad[cnt - 1];
+                    rw_pad[m] = rw_pad[cnt - 1];
                 }
-                u_boxes.push_back(bx);
+                grid.expand(cnt, rv_pad, rw_pad, n_a, ang);
             }
-            atom_box_id[o] = bid;
         }
+        u_boxes[element_id] = {
+            {bhmin(grid.xmin), bhmin(grid.ymin), bhmin(grid.zmin)},
+            {bhmax(grid.xmax), bhmax(grid.ymax), bhmax(grid.zmax)}};
     }
     double origin[3] = {1e300, 1e300, 1e300};
     double max_c[3] = {-1e300, -1e300, -1e300};
     for (int o = 0; o < n; ++o) {
         int len = atom_grid_offsets[o + 1] - atom_grid_offsets[o];
         if (len <= 0) continue;
-        const auto &bx = u_boxes[atom_box_id[o]];
+        const auto &bx = u_boxes[atom_element_ids[o]];
         for (int d = 0; d < 3; ++d) {
             double lo = bx.lo[d] + atoms[3 * o + d];
             double hi = bx.hi[d] + atoms[3 * o + d];
@@ -876,7 +813,7 @@ int build_native_grid(
                 for (int o = o0; o < n && atom_grid_offsets[o] < i1; ++o) {
                     int g_start = std::max(i0, atom_grid_offsets[o]);
                     int g_end = std::min(i1, atom_grid_offsets[o + 1]);
-                    int u_base = atom_template_offsets[o] - atom_grid_offsets[o];
+                    int u_base = element_grid_offsets[atom_element_ids[o]] - atom_grid_offsets[o];
                     double ax = atoms[3 * o], ay = atoms[3 * o + 1], az = atoms[3 * o + 2];
                     BVec vax = bset1(ax), vay = bset1(ay), vaz = bset1(az);
                     int g = g_start;
@@ -1023,7 +960,7 @@ int build_native_grid(
                 std::memcpy(&src_i, order + g + k, sizeof(src_i));
                 int o = owner_lut[src_i >> 8];
                 while (src_i >= atom_grid_offsets[o + 1]) ++o;
-                int u_idx = atom_template_offsets[o] + (src_i - atom_grid_offsets[o]);
+                int u_idx = element_grid_offsets[atom_element_ids[o]] + (src_i - atom_grid_offsets[o]);
                 bx[k] = ux_all[u_idx] + atoms_x[o];
                 by[k] = uy_all[u_idx] + atoms_y[o];
                 bz[k] = uz_all[u_idx] + atoms_z[o];

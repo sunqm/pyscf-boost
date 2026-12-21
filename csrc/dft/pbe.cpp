@@ -124,25 +124,11 @@ void evaluate(int n, double xfrac, const double *rho, const double *sigma, doubl
 }
 } // namespace
 
-int pbe(int n, double xfrac, const double *rho,
-        const double *sigma, double *out, int ns) {
-    // Return 0 before writing any output so eval_weights can evaluate the
-    // entire panel with LibXC's tail floors. These guards select a backend
-    // without discarding points. The UKS ratio guard also protects dphi,
-    // which contains inverse cube roots of the spin fractions.
-    for (int i = 0; i < n * ns; ++i) {
-        if (rho[i] <= 1e-8) return 0;
-    }
-    if (ns == 1) {
+void pbe(int n, double xfrac, const double *rho, const double *sigma, double *out, int ns) {
+    if (ns == 1)
         evaluate<false>(n, xfrac, rho, sigma, out);
-    } else {
-        for (int i = 0; i < n; ++i) {
-            const double a = rho[2 * i], b = rho[2 * i + 1];
-            if (a < 1e-4 * b || b < 1e-4 * a) return 0;
-        }
+    else
         evaluate<true>(n, xfrac, rho, sigma, out);
-    }
-    return 1;
 }
 
 } // namespace DFT_SIMD

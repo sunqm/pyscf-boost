@@ -8,6 +8,15 @@ constexpr int lanes=4, rows=2, cols=6;
 static inline Vec loadv(const double *a) { return _mm256_loadu_pd(a); }
 static inline void storev(double *a, Vec x) { _mm256_storeu_pd(a,x); }
 
+static inline bool any_negative(const double *field) {
+    Vec mask = _mm256_setzero_pd();
+    for (int i = 0; i < DFT_PANEL_SIZE; i += lanes) {
+        Vec negative = _mm256_cmp_pd(loadv(field + i), _mm256_setzero_pd(), _CMP_LT_OQ);
+        mask = _mm256_or_pd(mask, negative);
+    }
+    return _mm256_movemask_pd(mask) != 0;
+}
+
 // Fold prior partial sums into the FMAs on AVX2.
 constexpr bool preload_reflected=true;
 constexpr bool clip_to_diagonal_first=true;

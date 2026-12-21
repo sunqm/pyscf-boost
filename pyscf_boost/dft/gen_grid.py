@@ -67,7 +67,7 @@ def _prepare_radial_angular_tables(grids, mol, n, **kwargs):
     prune = grids.prune
 
     symbol_to_element_id = {}
-    atom_element_ids = [0] * n
+    atom_element_ids = np.empty(n, dtype=np.int32)
     rad_list = []
     rw_list = []
     angs_list = []
@@ -100,130 +100,33 @@ def _prepare_radial_angular_tables(grids, mol, n, **kwargs):
                 rad, dr = _treutler_ahlrichs(n_rad, chg)
             else:
                 rad, dr = radi_method(n_rad, chg, ia, **kwargs)
-            rad_c = np.ascontiguousarray(rad, dtype=np.float64)
-            rw_c = np.ascontiguousarray(4 * np.pi * rad**2 * dr, dtype=np.float64)
+            rad_list.append(rad)
+            rw_list.append(4 * np.pi * rad**2 * dr)
             if callable(prune):
-                angs_c = np.ascontiguousarray(prune(chg, rad, n_ang), dtype=np.int32)
+                angs_list.append(prune(chg, rad, n_ang))
             else:
-                angs_c = np.full(n_rad, n_ang, dtype=np.int32)
-            rad_list.append(rad_c)
-            rw_list.append(rw_c)
-            angs_list.append(angs_c)
-            element_radial_offsets.append(element_radial_offsets[-1] + len(rad_c))
+                angs_list.append(np.full(n_rad, n_ang, dtype=np.int32))
+            element_radial_offsets.append(element_radial_offsets[-1] + len(rad))
         atom_element_ids[ia] = element_id
 
-    n_elements = len(rad_list)
-    if n_elements == 0 or element_radial_offsets[-1] == 0:
-        return 0, None, np.zeros(n, dtype=np.int32), np.zeros(n + 1, dtype=np.int32)
-
-    distinct_angs = sorted({x for a in angs_list for x in set(a.tolist())})
-    if not distinct_angs:
-        return 0, None, np.zeros(n, dtype=np.int32), np.zeros(n + 1, dtype=np.int32)
-
-    max_ang = distinct_angs[-1]
-    ang_lut = np.empty(max_ang + 1, dtype=np.int32)
-    ang_npts_lut = np.empty(max_ang + 1, dtype=np.int32)
-    angular_grids = []
-    angular_offsets = np.empty(len(distinct_angs) + 1, dtype=np.int32)
-    angular_offsets[0] = 0
-    for aid, n_a in enumerate(distinct_angs):
-        ang_lut[n_a] = aid
-        g_tab = np.ascontiguousarray(gg.MakeAngularGrid(n_a).reshape(-1, 4), dtype=np.float64)
-        angular_grids.append(g_tab)
-        npts = len(g_tab)
-        ang_npts_lut[n_a] = npts
-        angular_offsets[aid + 1] = angular_offsets[aid] + npts
-
-    if len(angular_grids) == 1:
-        angular_coords_weights = angular_grids[0]
-    else:
-        angular_coords_weights = np.ascontiguousarray(np.vstack(angular_grids), dtype=np.float64)
-
-    if n_elements == 1:
-        radial_coords = rad_list[0]
-        radial_weights = rw_list[0]
-        angs_cat = angs_list[0]
-    else:
-        radial_coords = np.ascontiguousarray(np.hstack(rad_list), dtype=np.float64)
-        radial_weights = np.ascontiguousarray(np.hstack(rw_list), dtype=np.float64)
-        angs_cat = np.hstack(angs_list)
-    angular_grid_ids = np.ascontiguousarray(ang_lut[angs_cat], dtype=np.int32)
+    radial_coords = np.concatenate(rad_list, dtype=np.float64)
+    radial_weights = np.concatenate(rw_list, dtype=np.float64)
     element_radial_offsets = np.asarray(element_radial_offsets, dtype=np.int32)
+    distinct_angs, angular_grid_ids = np.unique(np.concatenate(angs_list), return_inverse=True)
+    angular_grid_ids = angular_grid_ids.astype(np.int32)
+    angular_grids = [gg.MakeAngularGrid(int(n_ang)).reshape(-1, 4) for n_ang in distinct_angs]
+    angular_coords_weights = np.vstack(angular_grids)
+    angular_sizes = np.array([len(grid) for grid in angular_grids], dtype=np.int32)
+    angular_offsets = np.cumsum([0, *angular_sizes], dtype=np.int32)
 
-    element_grid_sizes = [int(ang_npts_lut[a].sum()) for a in angs_list]
-    element_grid_offsets = np.empty(n_elements + 1, dtype=np.int32)
-    element_grid_offsets[0] = 0
-    for element_id, grid_size in enumerate(element_grid_sizes):
-        element_grid_offsets[element_id + 1] = (
-            element_grid_offsets[element_id] + grid_size + 16
-        )
-
-    atom_template_offsets = np.empty(n, dtype=np.int32)
-    atom_grid_offsets = np.empty(n + 1, dtype=np.int32)
-    atom_grid_offsets[0] = 0
-    for ia in range(n):
-        element_id = atom_element_ids[ia]
-        atom_template_offsets[ia] = element_grid_offsets[element_id]
-        atom_grid_offsets[ia + 1] = atom_grid_offsets[ia] + element_grid_sizes[element_id]
-
-    ng = int(atom_grid_offsets[n])
-    if ng == 0:
-        return 0, None, atom_template_offsets, atom_grid_offsets
-
-    rad_args = (n_elements, len(distinct_angs), radial_coords, radial_weights, angular_grid_ids,
-                element_radial_offsets, element_grid_offsets,
-                angular_coords_weights, angular_offsets)
-    return ng, rad_args, atom_template_offsets, atom_grid_offsets
-
-
-def _prepare_grid_inputs(grids, mol, n, **kwargs):
-    if type(grids).gen_atomic_grids is Grids.gen_atomic_grids and 'gen_atomic_grids' not in vars(grids):
-        ng, rad_args, atom_template_offsets, atom_grid_offsets = _prepare_radial_angular_tables(
-            grids, mol, n, **kwargs)
-        return ng, None, None, rad_args, atom_template_offsets, atom_grid_offsets
-    tab = grids.gen_atomic_grids(mol, grids.atom_grid, grids.radi_method, grids.level, grids.prune, **kwargs)
-    ng, u_xyz, u_vol, atom_template_offsets, atom_grid_offsets = _pack_unique_atom_grids(mol, n, tab)
-    return ng, u_xyz, u_vol, None, atom_template_offsets, atom_grid_offsets
-
-
-def _native_source_ctypes(u_xyz, u_vol, rad_args):
-    if rad_args is not None:
-        n_elements, n_angular_grids, *arrs = rad_args
-        return (ctypes.c_void_p(0), ctypes.c_void_p(0), n_elements, n_angular_grids,
-                *(a.ctypes for a in arrs))
-    return (u_xyz.ctypes, u_vol.ctypes, 0, 0, *(ctypes.c_void_p(0),) * 7)
-
-
-def _pack_unique_atom_grids(mol, n, atom_grids_tab):
-    unique_map = {}
-    u_r_list = []
-    u_w_list = []
-    u_off_cur = 0
-    atom_template_offsets = np.empty(n, dtype=np.int32)
-    atom_grid_offsets = np.empty(n + 1, dtype=np.int32)
-    atom_grid_offsets[0] = 0
-    for i in range(n):
-        uid = mol.atom_symbol(i)
-        if uid not in unique_map:
-            r, w = atom_grids_tab[uid]
-            rc = np.ascontiguousarray(r, dtype=np.float64)
-            wc = np.ascontiguousarray(w, dtype=np.float64)
-            unique_map[uid] = u_off_cur, len(wc)
-            u_r_list.append(rc)
-            u_w_list.append(wc)
-            u_off_cur += len(wc)
-        atom_template_offsets[i], count = unique_map[uid]
-        atom_grid_offsets[i + 1] = atom_grid_offsets[i] + count
-    ng = int(atom_grid_offsets[n])
-    if ng == 0:
-        return 0, None, None, atom_template_offsets, atom_grid_offsets
-    if len(u_r_list) == 1:
-        u_xyz = u_r_list[0]
-        u_vol = u_w_list[0]
-    else:
-        u_xyz = np.ascontiguousarray(np.vstack(u_r_list), dtype=np.float64)
-        u_vol = np.ascontiguousarray(np.hstack(u_w_list), dtype=np.float64)
-    return ng, u_xyz, u_vol, atom_template_offsets, atom_grid_offsets
+    # SIMD expansion can write up to 16 lanes at the end of each template.
+    element_sizes = np.add.reduceat(angular_sizes[angular_grid_ids], element_radial_offsets[:-1])
+    element_grid_offsets = np.cumsum([0, *(element_sizes + 16)], dtype=np.int32)
+    atom_grid_offsets = np.cumsum([0, *element_sizes[atom_element_ids]], dtype=np.int32)
+    tables = (radial_coords, radial_weights, angular_grid_ids, element_radial_offsets,
+              element_grid_offsets, angular_coords_weights, angular_offsets,
+              atom_element_ids, atom_grid_offsets)
+    return int(atom_grid_offsets[-1]), len(rad_list), len(angular_grids), tables
 
 
 class Grids(gg.Grids):
@@ -270,9 +173,9 @@ class Grids(gg.Grids):
         self.reset(mol)
         if self.verbose >= lib.logger.WARN:
             self.check_sanity()
-        atoms = np.ascontiguousarray(mol.atom_coords(), dtype=np.float64)
+        atoms = mol.atom_coords()
         n = len(atoms)
-        ng, u_xyz, u_vol, rad_args, atom_template_offsets, atom_grid_offsets = _prepare_grid_inputs(
+        ng, n_elements, n_angular_grids, tables = _prepare_radial_angular_tables(
             self, mol, n, **kwargs)
         assert ng > 0
 
@@ -287,9 +190,8 @@ class Grids(gg.Grids):
             int(mol.cart), mol.nbas,
             mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
             ni.NBINS, ctypes.c_double(self.cutoff),
-            n, ng,
-            *_native_source_ctypes(u_xyz, u_vol, rad_args),
-            atom_template_offsets.ctypes, atom_grid_offsets.ctypes, atoms.ctypes, adjust.ctypes,
+            n, ng, n_elements, n_angular_grids, *(table.ctypes for table in tables),
+            atoms.ctypes, adjust.ctypes,
             panels_buf.ctypes, weights_buf.ctypes, screen_buf.ctypes,
         )
         n_panels_act = (ng_act + PANEL_SIZE - 1) // PANEL_SIZE
@@ -298,7 +200,7 @@ class Grids(gg.Grids):
         self._screen = screen_buf[:n_panels_act]
         self.weights = weights_buf[:ng_act]
         overlap_raw = mol.get_overlap_cond()
-        self._vpairs = np.ascontiguousarray(overlap_raw < -np.log(ni.NumInt.cutoff))
-        self._overlap = np.ascontiguousarray(np.exp(-overlap_raw))
+        self._vpairs = overlap_raw < -np.log(ni.NumInt.cutoff)
+        self._overlap = np.exp(-overlap_raw)
         lib.logger.info(self, 'tot grids = %d', ng_act)
         return self

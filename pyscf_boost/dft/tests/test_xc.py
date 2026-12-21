@@ -1,4 +1,4 @@
-import ctypes
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -36,18 +36,25 @@ def isa(request):
         misc.set_isa(previous)
 
 
+def build_test_grid(g, tab):
+    # A unit radial shell lets the angular table specify exact points and weights.
+    g.radi_method = lambda n, z, ia: (np.ones(1), np.array([1 / (4 * np.pi)]))
+    g.prune = None
+    tables = {}
+    g.atom_grid = {}
+    for tag, (symbol, (xyz, weights)) in zip(dft.gen_grid.LEBEDEV_NGRID, tab.items()):
+        g.atom_grid[symbol] = (1, tag)
+        tables[tag] = np.column_stack((xyz, weights))
+    with patch.object(dft.gen_grid, 'MakeAngularGrid', tables.__getitem__):
+        return g.build()
+
+
 def single_point_grid(mol, point):
-    g = native_grids(mol)
-    # Repeat the point across the panel so padding does not change shell screening.
-    g._panels = np.empty((1, 3, gen_grid.PANEL_SIZE))
-    g._panels[0] = np.asarray(point)[:, None]
-    g._panels.flags.writeable = False
-    g.weights = np.ones(1)
-    g._screen = np.empty((1, mol.nbas), dtype=np.uint8)
-    screen = gen_grid.libdft.dft_screen_panels
-    screen.restype = None
-    screen(int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
-           1, g._panels.ctypes, dft.numint.NBINS, ctypes.c_double(g.cutoff), g._screen.ctypes)
+    tab = {mol.atom_symbol(i): (np.array([point - center]), np.ones(1))
+           for i, center in enumerate(mol.atom_coords())}
+    g = build_test_grid(gen_grid.Grids(mol), tab)
+    np.testing.assert_allclose(g.coords, np.broadcast_to(point, g.coords.shape))
+    np.testing.assert_allclose(g.weights.sum(), 1.)
     return g
 
 
@@ -92,8 +99,7 @@ def test_screened_partition(isa, adjust):
            for i, r in enumerate(mol.atom_coords())}
     g = gen_grid.Grids(mol)
     g.radii_adjust = adjust
-    g.gen_atomic_grids = lambda *args: tab
-    g.build()
+    build_test_grid(g, tab)
     ref, expected = dft.gen_grid.get_partition(mol, tab, adjust)
     keep = np.abs(expected) > min(1e-20, g.cutoff / len(expected))
     # Sort ties by weight because multiple owners contribute at the center.
@@ -128,8 +134,7 @@ def test_panel_compaction(isa):
     xyz = np.random.default_rng(42).random((160*gen_grid.PANEL_SIZE + 7, 3))
     weights = np.arange(len(xyz), dtype=float)
     weights[::2] = 0.
-    g.gen_atomic_grids = lambda *args: {'He': (xyz, weights)}
-    g.build()
+    build_test_grid(g, {'He': (xyz, weights)})
     order = g.weights.argsort()
     np.testing.assert_array_equal(g.weights[order], weights[1::2])
     np.testing.assert_array_equal(g.coords[order], xyz[1::2])
@@ -156,8 +161,8 @@ def test_atom_grid_dict(mol):
     g = gen_grid.Grids(mol)
     g.prune = None
     g.atom_grid = {'O': (12, 110), 'H': (5, 50)}
-    _, _, _, offsets = gen_grid._prepare_radial_angular_tables(g, mol, mol.natm)
-    np.testing.assert_array_equal(np.diff(offsets), [12*110, 5*50, 5*50])
+    _, _, _, tables = gen_grid._prepare_radial_angular_tables(g, mol, mol.natm)
+    np.testing.assert_array_equal(np.diff(tables[-1]), [12*110, 5*50, 5*50])
 
 
 def test_native_coords(mol):
@@ -186,8 +191,8 @@ def test_grid_subclass(mol):
     class CustomGrids(gen_grid.Grids):
         pass
 
-    with pytest.raises(AssertionError):
-        CustomGrids(mol).build()
+    g = CustomGrids(mol).build()
+    assert g._panels is not None
 
 
 def test_density_pruning_is_noop(mol):
@@ -213,11 +218,14 @@ def test_grid_pair_screen(mol):
     np.testing.assert_array_equal(g._overlap, np.exp(-raw))
 
 
-def test_custom_partition(mol):
+def test_native_builder_ignores_overrides(mol):
     g = gen_grid.Grids(mol)
-    g.get_partition = lambda *args: None
-    with pytest.raises(AssertionError):
-        g.build()
+    def unused(*args):
+        pytest.fail('Native grid construction should use the built-in partition')
+
+    g.get_partition = unused
+    g.gen_atomic_grids = unused
+    g.build()
 
 
 def test_native_screen_inside_peak():
@@ -227,8 +235,7 @@ def test_native_screen_inside_peak():
     mol = gto.M(atom='He 0 0 0', basis=basis, verbose=0)
     g = gen_grid.Grids(mol)
     g.cutoff = .1
-    g.gen_atomic_grids = lambda *args: {'He': (np.array([[5., 0., 0.]]), np.ones(1))}
-    g.build()
+    build_test_grid(g, {'He': (np.array([[5., 0., 0.]]), np.ones(1))})
     assert g._screen[0, 0] == 255
 
 
@@ -237,16 +244,14 @@ def test_native_weight_cutoff():
     # per-grid weight filter should remove points, even for tiny volumes.
     mol = gto.M(atom=[('He', (0, 0, 2*i)) for i in range(17)], basis='sto3g', verbose=0)
     g = gen_grid.Grids(mol)
-    g.gen_atomic_grids = lambda *args, **kwargs: {
-        'He': (np.zeros((2, 3)), np.array([5e-19, 5e-22]))}
-    g.build()
+    build_test_grid(g, {
+        'He': (np.zeros((2, 3)), np.array([5e-19, 5e-22]))})
     assert g.size == mol.natm
     np.testing.assert_allclose(g.weights, 5e-19, atol=0, rtol=1e-13)
 
     # With no survivor, even the screened path must keep every weight.
-    g.gen_atomic_grids = lambda *args, **kwargs: {
-        'He': (np.zeros((1, 3)), np.array([-5e-22]))}
-    g.build()
+    build_test_grid(g, {
+        'He': (np.zeros((1, 3)), np.array([-5e-22]))})
     assert g.size == mol.natm
     np.testing.assert_allclose(g.weights, -5e-22, atol=0, rtol=1e-13)
 
@@ -257,8 +262,7 @@ def test_native_all_weights_below_cutoff():
     # If all weights are tiny, keep both full and partial panels.
     xyz = np.arange(3 * (gen_grid.PANEL_SIZE + 7), dtype=float).reshape(-1, 3) * .01
     weights = np.linspace(-5e-22, 5e-22, len(xyz))
-    g.gen_atomic_grids = lambda *args: {'He': (xyz, weights)}
-    g.build()
+    build_test_grid(g, {'He': (xyz, weights)})
     coords = g.coords
     order = np.argsort(coords[:, 0])
     np.testing.assert_array_equal(coords[order], xyz)
@@ -391,7 +395,7 @@ def test_numint(mol, cart, isa):
     dm = scf.hf.init_guess_by_minao(mol)
     ni = dft.numint.NumInt()
     g = native_grids(mol)
-    for xc in ('LDA', 'LDA,VWN', 'PBE', 'PBE0', 'B3LYP', 'WB97X', 'R2SCAN', 'WB97M_V'):
+    for xc in ('LDA', 'LDA,VWN', 'pbe,pbe', 'PBE0', 'B3LYP', 'WB97X', 'r2scan,r2scan', 'WB97M_V'):
         for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm),
                            (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             expected = ref(ni, mol, g, xc, d)
@@ -412,7 +416,7 @@ def test_angular_shells(isa, cart):
     c = np.random.default_rng(197).normal(size=(2, mol.nao, 3)) * .08
     c[1, :mol.nao//3] = 0
     dm = c @ c.transpose(0, 2, 1)
-    for xc in ('LDA,VWN', 'PBE', 'R2SCAN'):
+    for xc in ('LDA,VWN', 'PBE', 'pbe0', 'b3lyp', 'R2SCAN'):
         expected = dft.numint.nr_uks(ni, mol, g, xc, dm)
         actual = numint.nr_uks(ni, mol, g, xc, dm)
         for x, y in zip(expected, actual):
@@ -444,7 +448,7 @@ def test_spin_tail():
     # In the diffuse 2s subspace, occupy both alpha orbitals and the
     # antibonding beta orbital. Dropping one diagonal term makes beta
     # negative at this point despite a positive semidefinite density.
-    mol = gto.M(atom='H 0 0 0; H 0 0 .74', basis='cc-pvdz', charge=-1, spin=1, verbose=0)
+    mol = gto.M(atom='H1 0 0 0; H2 0 0 .74', basis='cc-pvdz', charge=-1, spin=1, verbose=0)
     pair = np.ix_([1, 6], [1, 6])
     s = mol.intor('int1e_ovlp')[pair]
     c = np.array([1., -1.])
