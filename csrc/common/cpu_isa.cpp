@@ -10,7 +10,8 @@ int detect_host_isa() {
         !__builtin_cpu_supports("bmi") || !__builtin_cpu_supports("bmi2"))
         return 0;
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
-        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw"))
+        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512cd"))
         return 2;
     return 1;
 }

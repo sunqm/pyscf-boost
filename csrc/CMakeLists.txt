@@ -23,7 +23,10 @@ if(NOT SKBUILD)
 endif()
 
 set(ISA_AVX2 -mavx2 -mfma -mbmi -mbmi2)
-set(ISA_AVX512 -mavx512f -mavx512dq -mavx512vl -mavx512bw -mfma -mbmi -mbmi2)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  list(APPEND ISA_AVX2 -mno-avx256-split-unaligned-load -mno-avx256-split-unaligned-store)
+endif()
+set(ISA_AVX512 ${ISA_AVX2} -mavx512f -mavx512dq -mavx512vl -mavx512bw -mavx512cd)
 
 add_library(common_boost SHARED common/cpu_isa.cpp)
 add_subdirectory(vhf)

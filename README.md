@@ -6,7 +6,7 @@ A performance plugin for [PySCF](https://pyscf.org/) that accelerates direct Cou
 
 - Python >= 3.9
 - `numpy`, `pyscf`
-- x86-64 CPU with AVX2, FMA3, BMI and BMI2. AVX-512 is selected automatically when AVX-512F, DQ, VL and BW are available.
+- x86-64 CPU with AVX2, FMA3, BMI and BMI2. AVX-512 is selected automatically when AVX-512F, DQ, VL, BW and CD are available.
 - Building from source requires a C++17 compiler with OpenMP support and CMake >= 3.15
 
 ## Installation

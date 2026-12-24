@@ -9,15 +9,6 @@ All notable changes to this project will be documented in this file.
 - Native molecular DFT grids and numerical integration for RKS and UKS, with optimized PBE, PBE0, B3LYP and r²SCAN kernels.
 - Incremental updates to the exchange-correlation matrix across SCF iterations while recomputing the full density.
 
-### Changed
-- J/K and DFT share one process-wide ISA setting. Importing `pyscf_boost` selects the best supported ISA automatically.
-- Improved screening and parallel execution for direct J/K builds.
-
-### Direct API changes
-- `pyscf_boost.scf.vhf.get_jk` now computes both J and K by default. For exchange alone, use `get_k` or pass `with_j=False`.
-- `get_k` now defaults to statistical screening. Pass `screening='certified'` to retain the previous default.
-- Use `VHFOpt(mol)` in place of `DirectJKOpt` or `build_vhfopt`. Recreate it after geometry or basis changes. The `regime_override` and `return_stats` arguments have been removed.
-
 ## [0.1.0]
 
 ### Added
