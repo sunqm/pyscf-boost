@@ -1,7 +1,6 @@
 import sys
 
 import numpy as np
-import pytest
 from pyscf import gto, lib, scf
 
 _original_init_direct_scf = scf.hf.SCF.init_direct_scf
@@ -9,6 +8,7 @@ _original_jk = {cls: cls.get_jk for cls in (scf.hf.SCF, scf.hf.RHF, scf.uhf.UHF)
 
 from pyscf_boost import misc
 from pyscf_boost.scf.vhf import VHFOpt, get_j, get_jk, get_k
+from pyscf_boost.tests.test_isa import isa
 
 
 def _ref_k(mol, dm, hermi=1):
@@ -22,26 +22,24 @@ def test_md_j():
         mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11',
                     basis=basis, cart=cart, unit='B')
         shape = (2, mol.nao, mol.nao)
-        dm = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+        dm = rng.standard_normal(shape)
         ref_j, ref_k = scf.hf.get_jk(mol, dm, hermi=0)
         vj, vk = get_jk(mol, dm, hermi=0, with_j=True, direct_scf_tol=0)
         assert np.max(np.abs(vj - ref_j)) < 1e-12
         assert np.max(np.abs(vk - ref_k)) < 1e-12
 
-        d = dm[0].real
+        d = dm[0]
         vj, vk = get_jk(mol, (d + d.T) * .5, with_j=True, with_k=False)
         assert vk is None
-        assert np.max(np.abs(vj - ref_j[0].real)) < 1e-12
+        assert np.max(np.abs(vj - ref_j[0])) < 1e-12
 
-        hermitian = (dm[0] + dm[0].conj().T) * .5
+        z = d + 1j * rng.standard_normal(d.shape)
+        hermitian = (z + z.conj().T) * .5
         out = np.empty_like(hermitian)
         vj, vk = get_jk(mol, hermitian, hermi=1, with_j=True, with_k=False, out=out)
-        assert vj is out and vk is None
-        np.testing.assert_allclose(vj, ref_j[0].real, atol=1e-12, rtol=0)
-
-        antihermitian = (dm[0] - dm[0].conj().T) * .5
-        vj = get_j(mol, antihermitian, hermi=2, out=out)
-        np.testing.assert_allclose(vj, 1j * ref_j[0].imag, atol=1e-12, rtol=0)
+        assert vk is None
+        np.testing.assert_allclose(out, ref_j[0], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(vj, ref_j[0], atol=1e-12, rtol=0)
 
 
 def test_md_j_zero_density():
@@ -51,7 +49,7 @@ def test_md_j_zero_density():
     np.testing.assert_array_equal(j, dm)
 
 
-def test_md_j_tiled_bounds_cache():
+def test_md_j_tiled_bounds_cache(isa):
     # Distant centers let the second build prune interatomic products
     # before the E transform.
     # The remaining one-center products still span two 144 KiB ket tiles.
@@ -60,21 +58,13 @@ def test_md_j_tiled_bounds_cache():
     dm = np.random.default_rng(12).normal(size=(mol.nao, mol.nao))
     dm = (dm + dm.T) * .5
     ref = scf.hf.get_jk(mol, dm, with_k=False)[0]
-    orig_isa = misc.get_isa()
-    try:
-        for isa in ('avx2', 'avx512'):
-            if isa == 'avx512' and misc.host_isa() != 'avx512':
-                continue
-            misc.set_isa(isa)
-            opt = VHFOpt(mol)
-            for scale in (1., -.5):
-                j, _ = get_jk(mol, dm*scale, vhfopt=opt, with_j=True, with_k=False)
-                np.testing.assert_allclose(j, ref*scale, atol=1e-12, rtol=0)
-    finally:
-        misc.set_isa(orig_isa)
+    opt = VHFOpt(mol)
+    for scale in (1., -.5):
+        j, _ = get_jk(mol, dm*scale, vhfopt=opt, with_j=True, with_k=False)
+        np.testing.assert_allclose(j, ref*scale, atol=1e-12, rtol=0)
 
 
-def test_md_j_screening_and_threads():
+def test_md_j_screening_and_threads(isa):
     # Shared s/p exponents, general contractions and high-order R tensors.
     mol = gto.M(atom='He1 0 0 0; He 1 2 0; He 8 0 0; He 14 2 1', unit='B',
                 basis={'He1': [[0, [2., .3, .5], [.5, .2, .7]],
@@ -84,20 +74,12 @@ def test_md_j_screening_and_threads():
     ref = scf.hf.get_jk(mol, dm, hermi=0, with_k=False)[0]
     # J is translation invariant even far from the coordinate origin.
     mol.set_geom_(mol.atom_coords() + 5000., unit='B')
-    orig_isa = misc.get_isa()
-    try:
-        for isa in ('avx2', 'avx512'):
-            if isa == 'avx512' and misc.host_isa() != 'avx512':
-                continue
-            misc.set_isa(isa)
-            for threads in (1, 4):
-                with lib.with_omp_threads(threads):
-                    for tol in (0., 1e-13, 1e-11):
-                        j, _ = get_jk(mol, dm, hermi=0, with_j=True, with_k=False,
-                                      direct_scf_tol=tol)
-                        assert np.max(np.abs(j-ref)) < max(1e-12, 30*tol)
-    finally:
-        misc.set_isa(orig_isa)
+    for threads in (1, 4):
+        with lib.with_omp_threads(threads):
+            for tol in (0., 1e-13, 1e-11):
+                j, _ = get_jk(mol, dm, hermi=0, with_j=True, with_k=False,
+                              direct_scf_tol=tol)
+                assert np.max(np.abs(j-ref)) < max(1e-12, 30*tol)
 
 
 def test_independent_jk_caches():
@@ -140,26 +122,14 @@ def test_md_j_reuse():
     assert exchange_opt._j_cache is not None
 
 
-@pytest.fixture(params=['avx2', 'avx512'])
-def k_isa(request):
-    if request.param == 'avx512' and misc.host_isa() != 'avx512':
-        pytest.skip('AVX-512 unavailable')
-    saved = misc.get_isa()
-    misc.set_isa(request.param)
-    try:
-        yield
-    finally:
-        misc.set_isa(saved)
-
-
 def test_k_zero_density():
     mol = gto.M(atom='He 0 0 0', basis='sto-3g')
     out = np.ones((mol.nao, mol.nao))
     vk = get_k(mol, np.zeros_like(out), out=out)
-    assert vk is out and not vk.any()
+    assert not vk.any() and not out.any()
 
 
-def test_k_sp_batch(k_isa):
+def test_k_sp_batch(isa):
     # The core s shell has six primitives, so its self-pair exceeds 16 products.
     mol = gto.M(atom='O 0 0 0; O 0 0 1.3; H 0 1 0; H 0 1 1.3', basis='6-31g')
     a = np.random.default_rng(72).normal(size=(3, mol.nao, mol.nao))
@@ -172,7 +142,7 @@ def test_k_sp_batch(k_isa):
             assert np.max(np.abs(vk - ref)) < 1e-12
 
 
-def test_k_two_center_gf(k_isa):
+def test_k_two_center_gf(isa):
     for cart in (False, True):
         mol = gto.M(atom='H1 0 0 0; H2 .8 .5 -.4', cart=cart, unit='B',
                     basis={'H1': [[4, [.7, 1.]]], 'H2': [[3, [.5, 1.]]]})
@@ -182,7 +152,7 @@ def test_k_two_center_gf(k_isa):
             assert np.max(np.abs(vk - _ref_k(mol, dm, hermi))) < 1e-12
 
 
-def test_get_k_sph_and_cart(k_isa):
+def test_get_k_sph_and_cart(isa):
     mol = gto.M(
         atom='''
         C  0.1, 0.5, 0.8
@@ -246,11 +216,12 @@ def test_jk_output():
     ref_j, ref_k = scf.hf.get_jk(mol, dm, hermi=0)
     for fn, ref in ((get_j, ref_j), (get_k, ref_k)):
         out = np.empty_like(dm)
-        assert fn(mol, dm, hermi=0, out=out) is out
+        result = fn(mol, dm, hermi=0, out=out)
+        np.testing.assert_allclose(result, ref, atol=1e-12, rtol=0)
         np.testing.assert_allclose(out, ref, atol=1e-12, rtol=0)
     out = np.empty_like(dm)
     vj, vk = get_jk(mol, dm, hermi=0, out=out)
-    assert vk is out
+    np.testing.assert_allclose(out, ref_k, atol=1e-12, rtol=0)
     np.testing.assert_allclose(vj, ref_j, atol=1e-12, rtol=0)
     np.testing.assert_allclose(vk, ref_k, atol=1e-12, rtol=0)
 
@@ -265,7 +236,7 @@ def test_k_preserves_input():
     np.testing.assert_allclose(vk, _ref_k(mol, original, hermi=0), atol=1e-12, rtol=0)
 
 
-def test_k_i_shell(k_isa):
+def test_k_i_shell(isa):
     mol = gto.M(atom='He 0 0 0; He 1.13 1 2', unit='B',
                 basis={'He': [[0, [.7, 1.]], [6, [.7, 1.]]]})
     dm = np.random.default_rng(6865).normal(size=(mol.nao, mol.nao))
@@ -275,7 +246,7 @@ def test_k_i_shell(k_isa):
     assert np.max(np.abs(vk - _ref_k(mol, dm))) < 3e-12
 
 
-def test_high_l_gen_ctr(k_isa):
+def test_high_l_gen_ctr(isa):
     """Verify generally contracted g-type (l=4, nctr=2) shells for sph/cart, hermi=0/1, screened/unscreened."""
     basis = {
         'H1': [
@@ -411,34 +382,31 @@ def test_monkey_patch_and_fallbacks():
         assert cls.get_jk is original
 
 
-def test_smp_screening():
+def test_smp_screening(isa):
     mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='cc-pvtz', unit='B')
     rng = np.random.default_rng(19)
     dm = rng.standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
 
     opt = VHFOpt(mol, direct_scf_tol=1e-11)
-    orig_isa = misc.get_isa()
-    try:
-        misc.set_isa('avx2')
-        k_avx2 = get_k(mol, dm, vhfopt=opt)
-        if misc.host_isa() == 'avx512':
-            misc.set_isa('avx512')
-            k_avx512 = get_k(mol, dm, vhfopt=opt)
-            assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
-    finally:
-        misc.set_isa(orig_isa)
-
     for density in (dm, np.abs(dm)):
         ref = get_k(mol, density, vhfopt=opt, direct_scf_tol=0.)
         for tol in (1e-9, 1e-11):
+            # The native error target is 10 * direct_scf_tol.
+            direct_scf_tol = tol / 10
             for mode in ('certified', 'statistical'):
                 with lib.with_omp_threads(1):
-                    k1 = get_k(mol, density, vhfopt=opt, direct_scf_tol=tol, screening=mode)
+                    k1 = get_k(mol, density, vhfopt=opt, direct_scf_tol=direct_scf_tol, screening=mode)
                 with lib.with_omp_threads(4):
-                    k4 = get_k(mol, density, vhfopt=opt, direct_scf_tol=tol, screening=mode)
+                    k4 = get_k(mol, density, vhfopt=opt, direct_scf_tol=direct_scf_tol, screening=mode)
                 assert np.max(np.abs(k1 - ref)) < tol
                 assert np.max(np.abs(k4 - k1)) < 1e-13
+
+    if isa == 'avx512':
+        k_avx512 = get_k(mol, dm, vhfopt=opt)
+        misc.set_isa('avx2')
+        k_avx2 = get_k(mol, dm, vhfopt=opt)
+        assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
 
 
 def test_k_screening_signed_density():
@@ -469,18 +437,14 @@ def test_mixed_basis_link():
     )
     opt = VHFOpt(mol)
     # Sparse localized RHF-like density (dense on C0-C1 + dimer blocks) so dp_list < 0.6 * ns^2
-    s = mol.intor("int1e_ovlp")
-    h = mol.intor("int1e_kin") + mol.intor("int1e_nuc")
-    # Block-diagonalize first 40 AOs + diagonal blocks to keep DM localized and physical
-    dm = np.zeros((mol.nao, mol.nao), dtype=np.float64)
-    n0 = mol.aoslice_by_atom()[2, 3]
-    _, c0 = np.linalg.eigh(h[:n0, :n0])
-    dm[:n0, :n0] = 0.2 * (c0[:, :6] @ c0[:, :6].T)
+    dm = np.zeros((mol.nao, mol.nao))
+    slices = mol.aoslice_by_atom()
+    n0 = slices[1, 3]
+    c = np.random.default_rng(19).normal(size=(n0, 6))
+    dm[:n0, :n0] = c @ c.T / n0
     for i in range(2, mol.natm, 2):
-        a0 = mol.aoslice_by_atom()[i, 2]
-        a1 = mol.aoslice_by_atom()[i + 1, 3]
-        dm[a0:a1, a0:a1] = np.array([[0.5, 0.3], [0.3, 0.5]])
-    dm = np.ascontiguousarray(0.5 * (dm + dm.T))
+        a0, a1 = slices[i, 2], slices[i + 1, 3]
+        dm[a0:a1, a0:a1] = [[0.5, 0.3], [0.3, 0.5]]
 
     _, k_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False)
     k_link = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-13)

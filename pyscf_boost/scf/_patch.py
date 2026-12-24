@@ -29,9 +29,9 @@ def _patch_get_jk(original):
             dm = self.make_rdm1()
 
         cpu0 = (logger.process_clock(), logger.perf_counter())
-        if omega not in self.opt:
+        if self.opt is None:
             with mol.with_range_coulomb(omega):
-                self.opt[omega] = self.init_direct_scf(mol)
+                self.opt = self.init_direct_scf(mol)
         result = vhf.get_jk(mol, dm, hermi, self.opt, with_j, with_k, omega)
         logger.timer(self, 'vj and vk', *cpu0)
         return result

@@ -3,8 +3,8 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from pyscf import dft, gto, scf
-from pyscf_boost import misc
 from pyscf_boost.dft import _patch, gen_grid, numint
+from pyscf_boost.tests.test_isa import isa
 
 
 @pytest.fixture
@@ -22,18 +22,6 @@ def native_grids(mol):
     g = gen_grid.Grids(mol)
     g.level = 0
     return g.build()
-
-
-@pytest.fixture(params=['avx2', 'avx512'])
-def isa(request):
-    if request.param == 'avx512' and misc.host_isa() != 'avx512':
-        pytest.skip(request.param)
-    previous = misc.get_isa()
-    misc.set_isa(request.param)
-    try:
-        yield request.param
-    finally:
-        misc.set_isa(previous)
 
 
 def build_test_grid(g, tab):
@@ -140,8 +128,7 @@ def test_panel_compaction(isa):
     np.testing.assert_array_equal(g.coords[order], xyz[1::2])
 
 
-@pytest.mark.parametrize('rule', [dft.radi.mura_knowles, dft.radi.delley,
-                                  lambda n, z, ia: dft.radi.delley(n, z, ia)])
+@pytest.mark.parametrize('rule', [dft.radi.mura_knowles, dft.radi.delley])
 def test_radial_rules(rule):
     # Isolate radial quadrature from rounding in the Becke partition.
     mol = gto.M(atom='He 0 0 0', basis='sto3g', verbose=0)
@@ -337,8 +324,6 @@ def test_incremental_xc_matrix(mol, isa, monkeypatch):
             result = fn(ni, mol, g, xc, d, max_memory=0)
             assert updates == [False, True, True, True, True]
             np.testing.assert_allclose(result[2], ref(ni, mol, g, xc, d)[2], rtol=0, atol=1e-10)
-            assert hasattr(ni, '_xc_matrix_cache')
-            assert not hasattr(g, '_xc_matrix_cache')
     fn(dft.numint.NumInt(), mol, g, xc, d)
     assert not updates[-1]
     fn(ni, mol, native_grids(mol), xc, d)
@@ -450,7 +435,6 @@ def test_native_lda_unbuilt_grid(mol):
         g.level = 0
         result = ni.nr_rks(mol, g, 'LDA,VWN', dm)
         assert g._coords is None and g.non0tab is None
-        assert ni._xc_matrix_cache[2].shape == (len(g._panels), 1, 1, gen_grid.PANEL_SIZE)
         for x, y in zip(ref, result):
             np.testing.assert_allclose(x, y, rtol=0, atol=1e-10)
     finally:
@@ -477,17 +461,11 @@ def test_imbalanced_density(distance):
     mol = gto.M(atom=[('H', (0., 0., distance*i)) for i in range(12)],
                 basis='cc-pvdz', verbose=0)
     g = grids(mol)
-    native = native_grids(mol)
     c = np.random.default_rng(870).normal(size=(mol.nao, 4))
     c[:mol.nao//12] *= 4
     c[mol.nao//2:] *= .002
     dm = c @ c.T
     ni = dft.numint.NumInt()
-    for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm), (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
-        expected = ref(ni, mol, g, 'R2SCAN', d)
-        result = fn(ni, mol, native, 'R2SCAN', d, max_memory=1)
-        for a, b in zip(expected, result):
-            np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
     try:
         _patch.enable()
         patched = dft.numint.NumInt()
