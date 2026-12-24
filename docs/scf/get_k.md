@@ -8,8 +8,8 @@ A summary of the algorithmic, data-layout, SIMD, and parallelization techniques 
 
 - **Pre-absorbed normalization, exponent-family grouping, and Morton ordering**:
   Absorb $s/p$ shell normalization and $\sqrt{(2l+1)/(4\pi)}$ spherical factors once during setup. Reunite shared-exponent shell families (e.g., `cc-pVXZ`, `ANO`, `MOLOPT`) via union-find without padding disjoint diffuse primitives, reorder shells in 3D Morton Z-order for spatial locality, and fold identical on-atom same-family primitive pairs ($R_{AB} = 0$) from $K^2$ to $K(K+1)/2$.
-- **Build screening data once per geometry.** In Morton order, each radial family occupies a contiguous interval. Enumerate products of these intervals in the original angular, atom and family order. Each worker evaluates primitive bounds and refines contracted bounds for its own groups using a reusable diagonal integral workspace. Sort compact keys containing the class, bound and optional spatial indices, then pack the groups in that order. Sort the two shell screening lists in parallel.
-- **Reuse shell indices for shared exponents.** Deduplicate each group's shell indices in place. Read the resulting shell-to-group lists for the $s$ and $p$ siblings. Only two rows are needed to find their common partners. Store the paired primitive information once on the head group. The screening index also supplies the maximum Schwarz bound for inspection.
+- **Build screening data once per geometry.** Reuse the optimizer while the atom list, basis array and Cartesian flag match. PySCF replaces the atom list in `set_geom_` even when it updates coordinates in place. This lets the wrapper detect geometry changes without copying the molecular arrays. Rebuild the optimizer after editing private arrays in place. In Morton order, each radial family occupies a contiguous interval. Enumerate products of these intervals in the original angular, atom and family order. Each worker evaluates primitive bounds and refines contracted bounds for its own groups using a reusable diagonal integral workspace. Sort compact keys containing the class, bound and optional spatial indices, then pack the groups in that order. Sort the two shell screening lists in parallel.
+- **Reuse shell indices for shared exponents.** Deduplicate each group's shell indices in place. Read the resulting shell-to-group lists for the $s$ and $p$ siblings. Only two rows are needed to find their common partners. Store the paired primitive information once on the head group. The screening index also supplies the maximum Schwarz bound for cutoff calibration.
 - **Canonical $l_a \ge l_b$ orientation and cache-line-aligned primitive structs**:
   Orient every shell pair to $l_a \ge l_b$ at setup so $P - A$, $A - B$, and angular class indices require no runtime swaps. Pack per-primitive pair parameters $\{p, g/p, P_x, P_y, P_z, PA_x, PA_y, PA_z\}$ into 64-byte aligned structs so SIMD lane packing takes one cache-line load per lane followed by an in-register $4 \times 4$ (AVX2) or $8 \times 8$ (AVX-512) transpose. On AVX-512, broadcast a shared bra primitive directly when all lanes have the same index.
 - **Angular pair-class outer blocking and L1d-resident primitive-count buckets**:
@@ -18,7 +18,7 @@ A summary of the algorithmic, data-layout, SIMD, and parallelization techniques 
   Before entering the per-primitive trimming loop, check the smallest-bound primitive pair against the quartet budget to skip trimming entirely when no primitives can be pruned. For quartets with $m > 16$ surviving primitive pairs, stream contiguous `W`-wide ket primitive blocks with a broadcast bra primitive and precomputed $1/(2p)$ (bypassing lane-packing transposes and reciprocals), accumulate directly in SIMD registers, and perform a single horizontal reduction and post-VRR pass instead of repeated HRR/C2S/K chunks.
 - **Dense symmetric shell-pair density norms with row-hoisted pointers**:
   Gather symmetric and antisymmetric densities in $32 \times 32$ blocks to reuse transposed rows. Parallelize the gather from 256 AOs and the row-wise norm calculation from 128 shells. For a general density use the larger norm of each block and its transpose. Share the resulting symmetric $N_{\text{sh}} \times N_{\text{sh}}$ table between cutoff calibration and quartet screening. Hoist bra row pointers outside the inner ket loop.
-- **Reuse the output buffer.** Hold the permuted density in the K result array until the final reduction overwrites it. This saves one full matrix per density. Native calls with overlapping inputs and outputs use separate space.
+- **Reuse the output buffer.** Hold the permuted density in the K result array until the final reduction overwrites it. This saves one full matrix per density. The native kernel requires disjoint input and output buffers. The Python wrapper uses the supplied `out` buffer directly, so it must be disjoint from `dm`.
 - **Persistent thread-local scratch arenas**:
   Retain thread-local scratch buffers, reduction buffers, and contraction-weight pools across calls to avoid repeated `mmap`/`munmap` and page-fault overhead.
 
@@ -44,7 +44,7 @@ A summary of the algorithmic, data-layout, SIMD, and parallelization techniques 
 - **Per-ISA hybrid HGP/Rys code generation and divide/sqrt-free VRR ($l \le 3$)**:
   Emit only the empirically faster kernel (HGP or Rys) for each angular class, entry point, and ISA. Keep HGP OS-VRR intermediates in SSA registers (chunked to fit 16 YMM registers on AVX2), hoist negated $-R_P$ per primitive, vectorize remainder unpacks, precompute $e B_{00}$ and incremental $e B_{10}$ / $f B_{01}$ in 1D Rys VRR, and factor 3D Rys assembly $I_y I_z$ over sparse $(e_y, e_z)$ pairs. Route large angular classes ($n_{ab} n_{cd} \ge 900$) through $[e,0|f,0]$ + 3D HRR to avoid oversized stack frames, and replace hardware `vdivpd`/`vsqrtpd` with 2-step Newton–Raphson `v_rsqrt`/`v_rcp` plus precomputed $1/(2p)$.
 - **Fused analytical Boys + OS-VRR `sp` sibling kernels**:
-  Pair same-center shared-exponent $(s, X)$ and $(p, X)$ shell pairs into fused `W`-wide kernels that share prefactors, Boys values, and lower-order VRR intermediates. Precompute $1/(2p)$, stream directly into $s$/$p$ accumulators without intermediate stack arrays, fully unroll fixed-bound loops so index/multiplier tables constant-fold into registers (cutting stack loads on $(sp, pd)$ classes from `58–68` to `4`), and stream full `W`-wide ket blocks.
+  Pair same-center shared-exponent $(s, X)$ and $(p, X)$ shell pairs into fused `W`-wide kernels that share prefactors, Boys values, and lower-order VRR intermediates. Precompute $1/(2p)$, stream directly into $s$/$p$ accumulators without intermediate stack arrays, fully unroll fixed-bound loops so index/multiplier tables constant-fold into registers (cutting stack loads on $(sp, pd)$ classes from `58–68` to `4`), and stream full `W`-wide ket blocks. Only ket classes below the higher sibling's pair class can fuse. This leaves three combinations of $(X, \mathrm{ket})$ — $(s, ss)$, $(p, ss)$ and $(p, ps)$. Removing the unused kernels and the unreachable spherical contraction table together reduced the shared library by 232 KiB.
 - **Vectorized hybrid high-$l$ Rys engine ($4 \le l \le 6$)**:
   Run `W`-wide SIMD 1D Rys VRR (sliding-window register recurrences, peeled $f = 0$, `v_rsqrt`, precomputed $1/(2p)$) across 32-element bra strips (bounding $(ii|ii)$ scratch to `196 KiB`) with flat solid-harmonic tables and deferred C2S outside primitive loops. Dispatch dynamically between:
   - Sparse $(e_y, e_z)$-factored $[e,0|f,0]$ assembly + deferred 3D HRR/C2S when $(l_b \le 2 \lor A = B)$ and $(l_d \le 2 \lor C = D)$ (faster for >95% of high-$l$ quartets).
@@ -67,6 +67,17 @@ A summary of the algorithmic, data-layout, SIMD, and parallelization techniques 
 
 ## 5. Post-VRR HRR/C2S, Exchange Contraction, and Parallel Reduction
 
+- **Complex Hermitian and anti-Hermitian densities.** For spherical bases with
+  f or higher shells, build K separately for the real and imaginary parts.
+  A Hermitian density has symmetric real and antisymmetric imaginary parts.
+  An anti-Hermitian density reverses these symmetries. Both calls can therefore
+  use the vectorized spherical contraction. Other cases share one integral traversal.
+  On water/cc-pVTZ with a random complex Hermitian density and a reused optimizer,
+  the median of five single-thread builds fell from 49.5 to 25.3 ms on AVX2 and
+  from 47.0 to 18.8 ms on AVX-512. Across both symmetries and ISAs the maximum
+  absolute difference from a combined general build was below 2.4e-14.
+  Separate calls cost more on water/6-31G (0.89 vs 0.67 ms on AVX-512, best of
+  four) and gave mixed results on cc-pVDZ. The f-shell cutoff is a heuristic.
 - **Entry symmetrization and unified diagonal weights**:
   Symmetrize $\frac{1}{2}(D + D^T)$ once during the $O(N_{\text{AO}}^2)$ setup pass for Hermitian densities (`hermi == 1`) so every quartet uses a uniform 4-block scatter followed by a single global $K = M + M^T$. Pre-fold exact $0.5$ diagonal symmetry factors ($i=j$, $k=l$, $ab=cd$) into quartet prefactors so diagonal, off-diagonal, and anti-Hermitian quartets all execute the same branchless `W`-wide SIMD finisher.
 - **End-to-end `W`-wide spherical HRR/C2S and AoS batching**:
@@ -90,7 +101,7 @@ Before repeating a trial, identify what changed in the algorithm, compiler, inpu
 | Prototype | Failure and required check |
 |---|---|
 | Assume a shell block intersects at most two tiles per axis | The first $8\times8$ tile implementation saved 12.43% on 47 waters but failed a forced tiled test with an error of **0.0995**. A misaligned $13\times13$ spherical $i$-shell block can touch three tiles per axis. Keep the smaller tiles and visit every intersection. Force tiled execution on high-order shells even when automatic selection would use private matrices. |
-| Always reuse the output for the permuted density | Python tests passed, including `out=dm`. A native call with two densities and identical input and output pointers corrupted unread elements during permutation, giving an error of **9.14**. Keep separate storage for overlapping buffers and exercise the native entry point. |
+| Always reuse the output for the permuted density | A native call with two densities and identical input and output pointers corrupted unread elements during permutation, giving an error of **9.14**. Keep the native buffers separate and verify that the input density is unchanged. |
 | Use a more aggressive mixed-sign screening coefficient | At `direct_scf_tol = 1e-13`, $c=0.025$ in $c\sqrt{M_{cert}}$ gave a maximum error of `9.00e-13` on 15 cases but `1.31e-12` on additional densities. The faster $0.04$ setting was superseded by $0.10$ for margin. Compare full, small-update and sign-coherent densities at the same API tolerance. |
 | Use the old J upward recurrence for all shared Boys orders | Eight matrix tests passed, but $F_{12}$ at $t=57.3916015625$ missed a high-precision reference by 15.59 ULP, exceeding the four-ULP target. Check individual function values at grid and tail transitions as well as complete matrices. |
 

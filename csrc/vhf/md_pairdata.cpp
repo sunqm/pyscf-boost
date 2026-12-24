@@ -265,15 +265,14 @@ static inline double low_norm2(const double *e, int n, int l, double p)
 // A low-order dense tensor and all three high-order factors fit here.
 constexpr int max_e = e_size(jk::kMaxL, jk::kMaxL);
 
-void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jvec, double *dm,
-                     MDRow *rows, int *ao_loc,
-                     int *bas, int nbas, double *env, int nthreads, const Geometry *cached, double *new_coeff, double pre_cutoff)
+void Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jvec, double *dm,
+               MDRow *rows, int *ao_loc,
+               int *bas, int nbas, double *env, int nthreads, const PairBounds *cached, double pre_cutoff)
 {
         size_t nao = ao_loc[nbas];
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
         for (int ish = nbas-1; ish >= 0; --ish) {
-                double tmp[max_e], buf[hermite_count(2*jk::kMaxL)];
-                size_t off = rows[ish].coeff;
+                double Et[max_e], buf[hermite_count(2*jk::kMaxL)];
                 double max_b = 0., sum_d = 0.;
                 MDPair *row = pairs + rows[ish].pair;
                 double *rho = Et_dm + rows[ish].loc;
@@ -304,12 +303,7 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jve
                                         rho += Et_len;
                                         continue;
                                 }
-                                double *Et = new_coeff ? new_coeff + off : tmp;
-                                if (cached && cached->coefficients)
-                                        Et = cached->coefficients.get() + off;
-                                else
-                                        get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
-                                off += e_size(li,lj);
+                                get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
                                 // Contract the AO density once per primitive pair, then
                                 // apply E to a contiguous Cartesian block.
                                 double block[jk::kMaxNcart*jk::kMaxNcart];
@@ -335,6 +329,10 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jve
                                 const double f = (ri >= rj ? aj[jp] : ai[ip]) / p;
                                 for (int k = 0; k < 3; k++)
                                         pair->r[k] = ra[k] + (rb[k]-ra[k]) * f;
+                                // Each shell pair occurs once but a diagonal block
+                                // already contains both AO orientations. Apply sym
+                                // on both sides via scale, before Python forms
+                                // 2*(J + J.T) to restore the two triangles.
                                 double sym = ish == jsh ? .5 : 1.;
                                 // 1/(p*q*sqrt(p+q)) = (p*q)^(-3/2)/sqrt(1/p+1/q).
                                 pair->scale = sym / (p*sqrt(p));
@@ -369,6 +367,9 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jve
                                                 b = *std::max_element(block, block+nc);
                                         }
                                 }
+                                // Source norms include both density orientations.
+                                // An output must allow for every primitive product
+                                // accumulating into the same contracted AO entry.
                                 pair->density = 2 * sym * d;
                                 pair->bound = cached ? cached->bounds[pair-pairs] : b * max_cc * c2s_norm[li] * c2s_norm[lj] * iprim * jprim;
                                 max_b = std::max(max_b, pair->bound);
@@ -384,13 +385,12 @@ void cache_Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jve
 
 void jengine_dot_Et(double *vj, double *jvec,
                     MDRow *rows, int *ao_loc,
-                    int *bas, int nbas, double *env, int nthreads, const double *coeff)
+                    int *bas, int nbas, double *env, int nthreads)
 {
         size_t nao = ao_loc[nbas];
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
         for (int ish = nbas-1; ish >= 0; --ish) {
-                double tmp[max_e], buf[hermite_count(2*jk::kMaxL)];
-                size_t off = rows[ish].coeff;
+                double Et[max_e], buf[hermite_count(2*jk::kMaxL)];
                 double *jvec_ij = jvec + rows[ish].loc;
                 int li = bas[ish*BAS_SLOTS+ANG_OF];
                 int iprim = bas[ish*BAS_SLOTS+NPRIM_OF];
@@ -414,8 +414,6 @@ void jengine_dot_Et(double *vj, double *jvec,
                         int Et_len = (lij + 1) * (lij + 2) * (lij + 3) / 6;
                         for (int ip = 0; ip < iprim; ip++) {
                         for (int jp = 0; jp < jprim; jp++) {
-                                const double *Et = coeff ? coeff + off : tmp;
-                                off += e_size(li,lj);
                                 // The screened-out primitive products have no potential.
                                 int k = 0;
                                 while (k < Et_len && jvec_ij[k] == 0.) ++k;
@@ -423,7 +421,7 @@ void jengine_dot_Et(double *vj, double *jvec,
                                         jvec_ij += Et_len;
                                         continue;
                                 }
-                                if (!coeff) get_E_tensor(tmp, li, lj, ai[ip], aj[jp], ri, rj, buf);
+                                get_E_tensor(Et, li, lj, ai[ip], aj[jp], ri, rj, buf);
                                 // Transform the potential once per primitive pair.
                                 // All contraction pairs share this Cartesian block.
                                 int nc = nfi*nfj;

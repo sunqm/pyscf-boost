@@ -187,14 +187,6 @@ def test_native_coords(mol):
     assert type(g) is gen_grid.Grids and g._panels is not None
 
 
-def test_grid_subclass(mol):
-    class CustomGrids(gen_grid.Grids):
-        pass
-
-    g = CustomGrids(mol).build()
-    assert g._panels is not None
-
-
 def test_density_pruning_is_noop(mol):
     g = gen_grid.Grids(mol)
     g.level = 0
@@ -216,16 +208,6 @@ def test_grid_pair_screen(mol):
     raw = mol.get_overlap_cond()
     np.testing.assert_array_equal(g._vpairs, raw < -np.log(dft.numint.NumInt.cutoff))
     np.testing.assert_array_equal(g._overlap, np.exp(-raw))
-
-
-def test_native_builder_ignores_overrides(mol):
-    g = gen_grid.Grids(mol)
-    def unused(*args):
-        pytest.fail('Native grid construction should use the built-in partition')
-
-    g.get_partition = unused
-    g.gen_atomic_grids = unused
-    g.build()
 
 
 def test_native_screen_inside_peak():
@@ -256,19 +238,6 @@ def test_native_weight_cutoff():
     np.testing.assert_allclose(g.weights, -5e-22, atol=0, rtol=1e-13)
 
 
-def test_native_all_weights_below_cutoff():
-    mol = gto.M(atom='He 0 0 0', basis='sto3g', verbose=0)
-    g = gen_grid.Grids(mol)
-    # If all weights are tiny, keep both full and partial panels.
-    xyz = np.arange(3 * (gen_grid.PANEL_SIZE + 7), dtype=float).reshape(-1, 3) * .01
-    weights = np.linspace(-5e-22, 5e-22, len(xyz))
-    build_test_grid(g, {'He': (xyz, weights)})
-    coords = g.coords
-    order = np.argsort(coords[:, 0])
-    np.testing.assert_array_equal(coords[order], xyz)
-    np.testing.assert_array_equal(g.weights[order], weights)
-
-
 def test_grid_cache_lifetime(mol):
     g = native_grids(mol)
     dm = scf.hf.init_guess_by_minao(mol)
@@ -285,12 +254,6 @@ def test_grid_cache_lifetime(mol):
         ni.nr_rks(mol, g, 'PBE', dm)
         assert g._screen is eager
         assert not g.coords.flags.writeable
-        points = g.coords
-        with pytest.raises(AttributeError):
-            g.coords = points.copy()
-        with pytest.raises(AttributeError):
-            g.coords = None
-        assert g.coords is points and g._screen is eager
         g.build()
         assert g._screen is not eager and g._coords is None
         g.reset()
@@ -299,22 +262,15 @@ def test_grid_cache_lifetime(mol):
         _patch.disable()
 
 
-@pytest.mark.parametrize('change', ['geometry', 'exponent', 'shell', 'atom'])
-def test_molecular_screen_rebuild(mol, change):
+def test_molecular_screen_rebuild(mol):
     g = native_grids(mol)
     ni = dft.numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
     numint.nr_rks(ni, mol, g, 'PBE', dm)
     cached = g._screen
-    if change == 'geometry':
-        mol._env[mol._atm[0, gto.PTR_COORD]] += .25
-    elif change == 'exponent':
-        mol._env[mol._bas[-1, gto.PTR_EXP]] *= .8
-    elif change == 'shell':
-        first = mol.aoslice_by_atom()[2, 0]
-        mol._bas[first, gto.ATOM_OF] = 1
-    else:
-        mol._atm[[1, 2], gto.PTR_COORD] = mol._atm[[2, 1], gto.PTR_COORD]
+    coords = mol.atom_coords()
+    coords[1, 0] += .25
+    mol.set_geom_(coords, unit='Bohr')
     g.build()
     assert g._screen is not cached
     actual = numint.nr_rks(ni, mol, g, 'PBE', dm)

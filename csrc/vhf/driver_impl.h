@@ -3,10 +3,10 @@
 
 #include <omp.h>
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <vector>
 
@@ -199,6 +199,7 @@ static inline void vec_fma4_pd(double* __restrict__ dst,
 }
 
 #if JK_SIMD_WIDTH == 8
+// Callers pad contraction rows and their final chunk to a multiple of four.
 template <bool ZeroInit>
 static inline void vec_fma8_pd(double* __restrict__ dst,
                                const double* __restrict__ l0, const double* __restrict__ l1,
@@ -207,6 +208,7 @@ static inline void vec_fma8_pd(double* __restrict__ dst,
                                const double* __restrict__ l6, const double* __restrict__ l7,
                                double w0, double w1, double w2, double w3,
                                double w4, double w5, double w6, double w7, int n) {
+    assert(n % 4 == 0);
     int i = 0;
     if (n >= 8) {
         const __m512d zw0 = _mm512_set1_pd(w0), zw1 = _mm512_set1_pd(w1);
@@ -426,7 +428,7 @@ static void contract_k_strip_cart_tile_cached(const double* __restrict__ strip_e
     }
 }
 
-static inline void pack_prim_lanes(const jk::DirectJKOpt& opt,
+static inline void pack_prim_lanes(const jk::KCache& opt,
                                    bool need_h2p, bool need_h2q,
                                    const uint32_t idx_p[kSimdW],
                                    const uint32_t idx_q[kSimdW],
@@ -514,7 +516,7 @@ struct SegBucketM {
 };
 
 struct Sp1Item {
-    double p, q, h2p, h2q;
+    double p, q, h2p;
     double pa[3], qc[3], pq[3], ab[3], cd[3];
     double raw_ps, raw_pp;
     int32_t a_s, b_s, a_p, b_p, c_k, d_k;
@@ -538,10 +540,13 @@ struct ThreadScratch {
     SegBucketM sbs[kSegMaxM];
     // Secondary bucket set for rare s_ok && !p_ok singletons in sp HEAD rows (cid_s in {0,1,2})
     SegBucketM sbs_aux[kSegMaxM];
-    Sp1Bucket sp1[6];
+    Sp1Bucket sp1[3];
     std::unique_ptr<PostVrrWork> pvw;
     PostVrrBatch pvb;
-    static constexpr int kPvbStride = 5488; // skewed multiple of 8 >= 5476
+    // (ff|ff) needs orders 3..6 on each side of [e,0|f,0].
+    // (10+15+21+28)^2 = 5476 entries. A stride of 5488 doubles
+    // separates lanes by 686 cache lines and preserves base alignment.
+    static constexpr int kPvbStride = 5488;
     std::vector<Vec> pvb_e0f0;          // 5488 Vecs (SoA across kSimdW quartets)
     std::vector<double> pvb_aos;        // kSimdW * kPvbStride doubles (contiguous AoS staging)
     std::vector<double> zero_e0f0;      // kPvbStride zeros for padded lanes
@@ -582,20 +587,11 @@ struct ThreadScratch {
     bool allocated = false;
     uint64_t cached_opt_id = 0;
 
-    // Stats
-    uint64_t surviving_quartets = 0;
-    uint64_t q1_flushes = 0;
-    uint64_t seg_flushes = 0;
-    uint64_t tail_flushes = 0;
-    uint64_t sp_flushes = 0;
-    uint64_t high_l_calls = 0;
-    uint64_t gen_ctr_calls = 0;
-
     void prepare(uint64_t opt_id, int n_groups, bool has_gen_ctr, bool use_regime2,
                  int nao, int n_dm, double* K_global, jk::PaddedLock* locks) {
         if (!allocated) {
             lane_arena.assign(size_t(kSimdW) * skewed_stride(10000), 0.0);
-            lane_arena_p.assign(size_t(kSimdW) * skewed_stride(81), 0.0);
+            lane_arena_p.assign(size_t(kSimdW) * skewed_stride(27), 0.0);
             hrr_scratch.resize(16384);
             eri_out.resize(10000);
             cart_tmp.resize(10000);
@@ -612,7 +608,7 @@ struct ThreadScratch {
             sbs[m].count = 0;
             sbs_aux[m].count = 0;
         }
-        for (int k = 0; k < 6; ++k) sp1[k].count = 0;
+        for (auto& bucket : sp1) bucket.count = 0;
         pvb.cid = -1; pvb.count = 0;
 
         if (has_gen_ctr) {
@@ -635,14 +631,6 @@ struct ThreadScratch {
             if (!tile_cache) tile_cache = new KTileCache();
             tile_cache->init(nao, n_dm, K_global, locks);
         }
-
-        surviving_quartets = 0;
-        q1_flushes = 0;
-        seg_flushes = 0;
-        tail_flushes = 0;
-        sp_flushes = 0;
-        high_l_calls = 0;
-        gen_ctr_calls = 0;
     }
 
     ~ThreadScratch() {
@@ -651,18 +639,19 @@ struct ThreadScratch {
 };
 
 // Main backend driver
-static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double* vk,
-                            int n_dm, int nao, int hermi, double tol, int screening_mode,
-                            int nthreads_req, int regime_override, jk::JKStats* stats) {
+void build_k(const jk::KCache& opt, const double* dm, double* vk,
+             int n_dm, int hermi, double tol, int use_statistical_screening) {
+    const int nao = opt.nao;
     const int n_groups = opt.n_groups;
     const int ns = opt.nshells;
-    if (nao == 0 || n_groups == 0) {
+    if (n_groups == 0) {
         std::memset(vk, 0, size_t(n_dm) * size_t(nao) * size_t(nao) * sizeof(double));
-        if (stats) std::memset(stats, 0, sizeof(*stats));
-        return 0;
+        return;
     }
 
-    int nthreads = (nthreads_req > 0) ? nthreads_req : omp_get_max_threads();
+    // Avoid parallel setup and full-matrix reduction on small jobs.
+    // Above the serial cutoff budget at least eight groups per worker.
+    int nthreads = omp_get_max_threads();
     if (n_groups < 24) {
         nthreads = 1;
     } else {
@@ -671,12 +660,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
 
     const size_t mat_elems = size_t(n_dm) * size_t(nao) * size_t(nao);
     // Hold the permuted density in the K output until the final reduction.
-    // Native callers can pass overlapping input and output arrays.
-    const std::less<const double*> before;
-    std::unique_ptr<double[]> inplace;
-    if (before(dm, vk + mat_elems) && before(vk, dm + mat_elems))
-        inplace.reset(new double[mat_elems]);
-    double* D_int = inplace ? inplace.get() : vk;
+    double* D_int = vk;
     std::vector<double> d_frob_sym;
     double max_norm = 0.0;
     double rho_pos = 0.0;
@@ -686,11 +670,14 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
     // (mode 0 = calibrated root-N with sign-coherence fallback, mode 1 = pure statistical)
     double group_quota = 0.0;
     double prim_quota = 0.0;
-    jk::calibrate_screening_quotas(opt, d_frob_sym, max_norm, tol, screening_mode, rho_pos, nthreads,
+    jk::calibrate_screening_quotas(opt, d_frob_sym, max_norm, tol, use_statistical_screening, rho_pos, nthreads,
                                    group_quota, prim_quota);
+    // Private K matrices avoid synchronization during scatter. When
+    // replicas would exceed 512 MiB, flush thread-local tiles into one
+    // shared K under striped locks. The threshold counts K replicas
+    // alone, so it places no limit on the full working set.
     const size_t replicated_bytes = size_t(nthreads) * mat_elems * sizeof(double);
-    const bool use_regime2 = (regime_override == 2) ||
-                             (regime_override != 1 && nthreads > 1 && replicated_bytes > (512ull << 20));
+    const bool use_regime2 = nthreads > 1 && replicated_bytes > (512ull << 20);
 
     // Reuse main-thread K buffer across calls to avoid mmap/munmap churn
     static thread_local std::vector<double> tls_K_main;
@@ -708,6 +695,8 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
 
     const double* __restrict__ d_frob_sym_ptr = d_frob_sym.data();
 
+    // Slots 0..6 bound all partners of a given l. Pair class 10 mixes
+    // angular orders, so it needs the all-partner maximum in slot 7.
     std::vector<double> dm_max_by_l(size_t(ns) * 8, 0.0);
     auto get_d_frob = [&](int u, int v) -> double {
         return d_frob_sym_ptr[size_t(u) * ns + v];
@@ -759,6 +748,17 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
     };
     std::vector<uint32_t> dp_off;
     std::vector<DPartner> dp_list;
+    // LinK saves quartet scans only if the density partner lists are
+    // sparse enough to repay building and deduplicating candidates.
+    //
+    // Stage          Condition for continuing with LinK
+    // Build lists    tol > 0, ns >= 128 and n_groups >= 4096
+    // Keep lists     entries < floor(3*ns^2/5)
+    // Schedule       cls_p in 0..9 (cls_q = -1 enumerates candidates)
+    // Individual ig  sib.role != 1 and act_dp <= floor(ns/2)
+    //
+    // Other rows use the dense traversal with normal screening. A skipped
+    // sp sibling still needs its own diagonal there.
     bool use_link = false;
     if (tol > 0.0 && ns >= 128 && n_groups >= 4096) {
         dp_off.assign(ns + 1, 0);
@@ -773,7 +773,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     const double q_v = opt.q_shell_max[v];
                     if (q_v <= 0.0) continue;
                     double dv = get_d_frob(u, v);
-                    if (hermi != 1) dv = std::max(dv, get_d_frob(v, u));
                     const double ds = d_scale_fac * dv;
                     const double dqv = ds * q_v;
                     if (q_u * dqv > group_quota) {
@@ -861,7 +860,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     const int v = opt.group_sh_ids[b];
                     if (u == v) overlap = true;
                     mx = std::max(mx, get_d_frob(u, v));
-                    if (hermi != 1) mx = std::max(mx, get_d_frob(v, u));
                 }
             }
             return (overlap ? 2.0 : 1.0) * mx * (1.0 + 1e-11);
@@ -877,10 +875,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         }
         return df;
     };
-
-    // Per-thread stats; ThreadScratch & K_tls are persistent thread_local arenas (zero warm mmap/munmap!)
-    std::vector<jk::JKStats> t_stats(nthreads);
-    for (auto& st : t_stats) std::memset(&st, 0, sizeof(st));
 
     #pragma omp parallel if(nthreads > 1) num_threads(nthreads)
     {
@@ -956,23 +950,17 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 contract_k_tile_cached(eri, D_int, *sc.tile_cache,
                                        nao, n_dm, hermi, oi, oj, ok, ol,
                                        ni, nj, nk, nl, diag_ab, diag_cd, diag_abcd);
-            } else if (!opt.cart && cid >= 0) {
-                if (cid <= 2 && hermi != 0) {
-                    const double w = (diag_ab ? .5 : 1.) * (diag_cd ? .5 : 1.) * (diag_abcd ? .5 : 1.);
-                    auto load = [&](int i) { return w*eri[i]; };
-                    for (int h = 0; h < n_dm; ++h) {
-                        const size_t off = size_t(h)*nao*nao;
-                        const double* d = D_int + off;
-                        double* k = K_local + off;
-                        if (cid == 0) contract_lane<1,1,1>(oi, oj, ok, ol, load, d, k, nao);
-                        if (cid == 1) contract_lane<3,1,1>(oi, oj, ok, ol, load, d, k, nao);
-                        if (cid == 2) contract_lane<3,1,3>(oi, oj, ok, ol, load, d, k, nao);
-                    }
-                    return;
+            } else if (!opt.cart && cid >= 0 && cid <= 2 && hermi != 0) {
+                const double w = (diag_ab ? .5 : 1.) * (diag_cd ? .5 : 1.) * (diag_abcd ? .5 : 1.);
+                auto load = [&](int i) { return w*eri[i]; };
+                for (int h = 0; h < n_dm; ++h) {
+                    const size_t off = size_t(h)*nao*nao;
+                    const double* d = D_int + off;
+                    double* k = K_local + off;
+                    if (cid == 0) contract_lane<1,1,1>(oi, oj, ok, ol, load, d, k, nao);
+                    if (cid == 1) contract_lane<3,1,1>(oi, oj, ok, ol, load, d, k, nao);
+                    if (cid == 2) contract_lane<3,1,3>(oi, oj, ok, ol, load, d, k, nao);
                 }
-                jk::kContractKSphTable[cid](eri, D_int, K_local,
-                                            nao, n_dm, hermi, oi, oj, ok, ol,
-                                            diag_ab, diag_cd, diag_abcd);
             } else {
                 jk::contract_k_general(eri, D_int, K_local,
                                        nao, n_dm, hermi, oi, oj, ok, ol,
@@ -1098,7 +1086,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             if (!opt.cart) {
                 const int nsa = jk::nsph(la), nsb = jk::nsph(lb), nsc = jk::nsph(lc), nsd = jk::nsph(ld);
                 if (cid <= 2) {
-                    // Noop HRR pass-through on 0000, 1000, 1010 (§9.3)
+                    // Noop HRR pass-through on 0000, 1000, 1010
                     contract_k_dispatch(cid, e0f0, si, sj, sk, sl,
                                         nsa, nsb, nsc, nsd, diag_ab, diag_cd, diag_abcd);
                 } else {
@@ -1126,50 +1114,18 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
         };
 
+        // Fused siblings require cls_q < cls_p, leaving (s,ss), (p,ss), (p,ps).
+        static constexpr int kSpSize[3] = {1, 3, 9};
         auto emit_sp_results = [&](int sp_cls,
                                    const double* __restrict__ es_src,
                                    const double* __restrict__ ep_src,
                                    const double* AB, const double* CD,
                                    int a_s, int b_s, int a_p, int b_p,
                                    int c_k, int d_k) {
-            static constexpr int kCidS[6] = {0, 1, 3, 1, 2, 4};
-            static constexpr int kCidP[6] = {1, 2, 4, 3, 4, 5};
-            static constexpr bool kSwapS[6] = {false, true, true, false, false, true};
-            static constexpr bool kSwapP[6] = {false, false, true, false, false, false};
-            double tbuf[27];
-
-            // 1. Emit s-sibling quartet
-            {
-                const int cid_s = kCidS[sp_cls];
-                const double* src = es_src;
-                if (sp_cls == 5) {
-                    for (int e = 0; e < 3; ++e)
-                        for (int f = 0; f < 9; ++f)
-                            tbuf[f * 3 + e] = es_src[e * 9 + f];
-                    src = tbuf;
-                }
-                if (kSwapS[sp_cls]) {
-                    finish_e0f0_quartet(cid_s, src, CD, AB, c_k, d_k, a_s, b_s, false);
-                } else {
-                    finish_e0f0_quartet(cid_s, src, AB, CD, a_s, b_s, c_k, d_k, false);
-                }
-            }
-            // 2. Emit p-sibling quartet
-            {
-                const int cid_p = kCidP[sp_cls];
-                const double* src = ep_src;
-                if (sp_cls == 2) {
-                    for (int e = 0; e < 3; ++e)
-                        for (int f = 0; f < 9; ++f)
-                            tbuf[f * 3 + e] = ep_src[e * 9 + f];
-                    src = tbuf;
-                }
-                if (kSwapP[sp_cls]) {
-                    finish_e0f0_quartet(cid_p, src, CD, AB, c_k, d_k, a_p, b_p, false);
-                } else {
-                    finish_e0f0_quartet(cid_p, src, AB, CD, a_p, b_p, c_k, d_k, false);
-                }
-            }
+            static constexpr int kCidS[3] = {0, 1, 2};
+            static constexpr int kCidP[3] = {1, 3, 4};
+            finish_e0f0_quartet(kCidS[sp_cls], es_src, AB, CD, a_s, b_s, c_k, d_k, false);
+            finish_e0f0_quartet(kCidP[sp_cls], ep_src, AB, CD, a_p, b_p, c_k, d_k, false);
         };
 
         auto flush_seg_m = [&](int cid, int m, SegBucketM* sbs_arr) {
@@ -1181,9 +1137,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             const bool need_h2p = (la + lb) >= 2, need_h2q = (lc + ld) >= 2;
 
             if (use_vec_k4) {
-                if (m == 1) sc.q1_flushes++;
-                else sc.seg_flushes++;
-
                 alignas(64) double w_sc[kSimdW];
                 for (int l = 0; l < kSimdW; ++l) w_sc[l] = (l < cnt) ? sb.w_q[l] : 0.0;
                 if (cnt < kSimdW) {
@@ -1228,7 +1181,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
 
             if (m == 1) {
-                sc.q1_flushes++;
                 uint32_t idx_p[kSimdW], idx_q[kSimdW];
                 alignas(64) double w_sc[kSimdW];
                 alignas(64) double abx[kSimdW], aby[kSimdW], abz[kSimdW];
@@ -1285,7 +1237,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 return;
             }
 
-            sc.seg_flushes++;
             const int ne_nf = jk::kClassNeNf[cid];
 
             alignas(64) double w_sc[kSimdW];
@@ -1334,20 +1285,17 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         auto flush_sp1 = [&](int sp_cls) {
             auto& b = sc.sp1[sp_cls];
             if (b.count == 0) return;
-            sc.sp_flushes++;
             const int cnt = b.count;
-            static constexpr int kNs[6] = {1, 3, 9, 3, 9, 27};
-            static constexpr int kNp[6] = {3, 9, 27, 9, 27, 81};
-            const int ns_c = kNs[sp_cls], np_c = kNp[sp_cls];
+            const int ns_c = kSpSize[sp_cls], np_c = 3 * ns_c;
 
-            alignas(64) double p[kSimdW], q[kSimdW], h2p[kSimdW], h2q[kSimdW], ps[kSimdW], pp[kSimdW];
+            alignas(64) double p[kSimdW], q[kSimdW], h2p[kSimdW], ps[kSimdW], pp[kSimdW];
             alignas(64) double pax[kSimdW], pay[kSimdW], paz[kSimdW];
             alignas(64) double qcx[kSimdW], qcy[kSimdW], qcz[kSimdW];
             alignas(64) double pqx[kSimdW], pqy[kSimdW], pqz[kSimdW];
             for (int l = 0; l < kSimdW; ++l) {
                 const auto& it = b.items[l < cnt ? l : 0];
                 p[l] = it.p; q[l] = it.q;
-                h2p[l] = it.h2p; h2q[l] = it.h2q;
+                h2p[l] = it.h2p;
                 pax[l] = it.pa[0]; pay[l] = it.pa[1]; paz[l] = it.pa[2];
                 qcx[l] = it.qc[0]; qcy[l] = it.qc[1]; qcz[l] = it.qc[2];
                 pqx[l] = it.pq[0]; pqy[l] = it.pq[1]; pqz[l] = it.pq[2];
@@ -1356,13 +1304,13 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
             PrimLaneBatch in;
             in.p = v_loadu(p); in.q = v_loadu(q);
-            in.h2p = v_loadu(h2p); in.h2q = v_loadu(h2q);
+            in.h2p = v_loadu(h2p);
             in.pa_x = v_loadu(pax); in.pa_y = v_loadu(pay); in.pa_z = v_loadu(paz);
             in.qc_x = v_loadu(qcx); in.qc_y = v_loadu(qcy); in.qc_z = v_loadu(qcz);
             in.pq_x = v_loadu(pqx); in.pq_y = v_loadu(pqy); in.pq_z = v_loadu(pqz);
             in.pref = v_loadu(ps);
 
-            alignas(64) Vec acc_s[27], acc_p[81];
+            alignas(64) Vec acc_s[9], acc_p[27];
             for (int i = 0; i < ns_c; ++i) acc_s[i] = v_zero();
             for (int i = 0; i < np_c; ++i) acc_p[i] = v_zero();
             kSpAccumKernels[sp_cls](in, v_loadu(pp), acc_s, acc_p);
@@ -1446,6 +1394,9 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
             if (total_m == 0) return;
 
+            // Bucket by surviving primitive quartet count so independent
+            // contracted quartets fill SIMD lanes with equal loop lengths.
+            // Limit the buckets to 16 to bound per-thread staging space.
             if (total_m <= kSegMaxM) {
                 auto& sb = sbs_arr[total_m - 1];
                 const int l = sb.count++;
@@ -1482,7 +1433,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             // total_m > 16: self-SIMD accumulation into acc_e0f0 (contiguous pb streaming for
             // full kSimdW blocks to bypass pack_prim_lanes transposes + v_rcp), single v_hsum,
             // then single HRR/C2S/K contraction via finish_e0f0_quartet (pvb).
-            sc.tail_flushes++;
             const int ne_nf = jk::kClassNeNf[cid];
             const bool need_h2p = (jk::kClassL[cid][0] + jk::kClassL[cid][1]) >= 2;
             const bool need_h2q = (jk::kClassL[cid][2] + jk::kClassL[cid][3]) >= 2;
@@ -1592,7 +1542,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         };
 
         auto process_gen_ctr_pair = [&](int cid, int g_bra, int g_ket, double d_factor) {
-            sc.gen_ctr_calls++;
             const auto& gb = opt.groups_hot[g_bra];
             const auto& gk = opt.groups_hot[g_ket];
             const int nm = gb.nm, nn = gk.nm;
@@ -2243,7 +2192,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             if (qW_cnt > 0) flush_gen_qW();
             if (!any_eval) return;
 
-            // Contract nonzero (im, jm) blocks (§9.3)
+            // Contract nonzero (im, jm) blocks
             const uint32_t moff_b = opt.group_mem_off[g_bra];
             const uint32_t moff_k = opt.group_mem_off[g_ket];
             for (int im = 0; im < nm; ++im) {
@@ -2270,15 +2219,13 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
 
             const int lk = (ghj.flags >> 12) & 0xF, ll = (ghj.flags >> 8) & 0xF;
             const bool sw_cd = (lk < ll);
-            const int lc = sw_cd ? ll : lk, ld = sw_cd ? lk : ll;
             const int c_k = sw_cd ? ghj.sj : ghj.si;
             const int d_k = sw_cd ? ghj.si : ghj.sj;
             const double* cC = sw_cd ? &opt.group_coord_b[jg * 3] : &opt.group_coord_a[jg * 3];
             const double* cD = sw_cd ? &opt.group_coord_a[jg * 3] : &opt.group_coord_b[jg * 3];
 
             const int lx = sib.sp_type;
-            const int ket_type = (lc == 0 && ld == 0) ? 0 : ((ld == 0) ? 1 : 2);
-            const int sp_cls = lx * 3 + ket_type;
+            const int sp_cls = lx + lk + ll;
 
             const int a_s = (lx == 0) ? sib.sh_s : sib.sh_x;
             const int b_s = (lx == 0) ? sib.sh_x : sib.sh_s;
@@ -2302,7 +2249,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             const double* lsufp = opt.sp_sufp.data() + sib.sp_suf_off;
 
             const double* rp = opt.flat_p.data() + ghj.prim_off;
-            const double* rh2p = opt.flat_h2p.data() + ghj.prim_off;
             const double* rpx = opt.flat_px.data() + ghj.prim_off;
             const double* rpy = opt.flat_py.data() + ghj.prim_off;
             const double* rpz = opt.flat_pz.data() + ghj.prim_off;
@@ -2313,7 +2259,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 auto& b = sc.sp1[sp_cls];
                 auto& it = b.items[b.count++];
                 it.p = lp[0]; it.q = rp[0];
-                it.h2p = lh2p[0]; it.h2q = rh2p[0];
+                it.h2p = lh2p[0];
                 it.pa[0] = lpx[0] - cA[0]; it.pa[1] = lpy[0] - cA[1]; it.pa[2] = lpz[0] - cA[2];
                 it.qc[0] = rpx[0] - cC[0]; it.qc[1] = rpy[0] - cC[1]; it.qc[2] = rpz[0] - cC[2];
                 it.pq[0] = lpx[0] - rpx[0]; it.pq[1] = lpy[0] - rpy[0]; it.pq[2] = lpz[0] - rpz[0];
@@ -2326,17 +2272,15 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 return;
             }
 
-            static constexpr int kNs[6] = {1, 3, 9, 3, 9, 27};
-            static constexpr int kNp[6] = {3, 9, 27, 9, 27, 81};
-            const int ns_c = kNs[sp_cls], np_c = kNp[sp_cls];
-            alignas(64) Vec acc_s[27], acc_p[81];
+            const int ns_c = kSpSize[sp_cls], np_c = 3 * ns_c;
+            alignas(64) Vec acc_s[9], acc_p[27];
             bool acc_on = false;
 
-            alignas(64) double p_a[kSimdW], q_a[kSimdW], h2p_a[kSimdW], h2q_a[kSimdW], ps_a[kSimdW], pp_a[kSimdW];
+            alignas(64) double p_a[kSimdW], q_a[kSimdW], h2p_a[kSimdW], ps_a[kSimdW], pp_a[kSimdW];
             alignas(64) double px_a[kSimdW], py_a[kSimdW], pz_a[kSimdW];
             alignas(64) double qx_a[kSimdW], qy_a[kSimdW], qz_a[kSimdW];
             int cnt = 0;
-            const bool sp_need_h2 = (sp_cls >= 2);
+            const bool sp_need_h2 = lx == 1;
 
             const double mb_s = (tol > 0.0 && df_s > 0.0) ? ((prim_quota / df_s) * (1.0 - 1e-7)) : -1.0;
             const double mb_p = (tol > 0.0 && df_p > 0.0) ? ((prim_quota / df_p) * (1.0 - 1e-7)) : -1.0;
@@ -2407,7 +2351,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         const int cp = std::min(kSimdW, std::max(0, pb_p - pb));
                         PrimLaneBatch in;
                         in.p = vp; in.q = vq;
-                        if (sp_need_h2) { in.h2p = vh2p; in.h2q = v_loadu(rh2p + pb); }
+                        if (sp_need_h2) in.h2p = vh2p;
                         in.pa_x = vpax; in.pa_y = vpay; in.pa_z = vpaz;
                         in.qc_x = v_sub(vqx, vCx); in.qc_y = v_sub(vqy, vCy); in.qc_z = v_sub(vqz, vCz);
                         in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
@@ -2416,12 +2360,11 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         const Vec pref_p = (cp == kSimdW) ? v_mul(vgp, vrg)
                                                           : ((cp == 0) ? v_zero() : load_masked_g(rg + pb, vgp, cp));
                         kSpAccumKernels[sp_cls](in, pref_p, acc_s, acc_p);
-                        sc.sp_flushes++;
                     }
                 }
                 for (; pb < pb_max; ++pb) {
                     p_a[cnt] = lp_v; q_a[cnt] = rp[pb];
-                    if (sp_need_h2) { h2p_a[cnt] = lh2p_v; h2q_a[cnt] = rh2p[pb]; }
+                    if (sp_need_h2) h2p_a[cnt] = lh2p_v;
                     px_a[cnt] = lpx_v; py_a[cnt] = lpy_v; pz_a[cnt] = lpz_v;
                     qx_a[cnt] = rpx[pb]; qy_a[cnt] = rpy[pb]; qz_a[cnt] = rpz[pb];
                     const double rg_v = rg[pb];
@@ -2437,13 +2380,12 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         const Vec vqx = v_loadu(qx_a), vqy = v_loadu(qy_a), vqz = v_loadu(qz_a);
                         PrimLaneBatch in;
                         in.p = v_loadu(p_a); in.q = v_loadu(q_a);
-                        if (sp_need_h2) { in.h2p = v_loadu(h2p_a); in.h2q = v_loadu(h2q_a); }
+                        if (sp_need_h2) in.h2p = v_loadu(h2p_a);
                         in.pa_x = v_sub(vpx, vAx); in.pa_y = v_sub(vpy, vAy); in.pa_z = v_sub(vpz, vAz);
                         in.qc_x = v_sub(vqx, vCx); in.qc_y = v_sub(vqy, vCy); in.qc_z = v_sub(vqz, vCz);
                         in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
                         in.pref = v_loadu(ps_a);
                         kSpAccumKernels[sp_cls](in, v_loadu(pp_a), acc_s, acc_p);
-                        sc.sp_flushes++;
                         cnt = 0;
                     }
                 }
@@ -2454,7 +2396,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 auto& it = b.items[b.count++];
                 it.p = p_a[0]; it.q = q_a[0];
                 it.h2p = sp_need_h2 ? h2p_a[0] : 0.5;
-                it.h2q = sp_need_h2 ? h2q_a[0] : 0.5;
                 it.pa[0] = px_a[0] - cA[0]; it.pa[1] = py_a[0] - cA[1]; it.pa[2] = pz_a[0] - cA[2];
                 it.qc[0] = qx_a[0] - cC[0]; it.qc[1] = qy_a[0] - cC[1]; it.qc[2] = qz_a[0] - cC[2];
                 it.pq[0] = px_a[0] - qx_a[0]; it.pq[1] = py_a[0] - qy_a[0]; it.pq[2] = pz_a[0] - qz_a[0];
@@ -2472,7 +2413,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 }
                 for (int l = cnt; l < kSimdW; ++l) {
                     p_a[l] = p_a[0]; q_a[l] = q_a[0];
-                    if (sp_need_h2) { h2p_a[l] = h2p_a[0]; h2q_a[l] = h2q_a[0]; }
+                    if (sp_need_h2) h2p_a[l] = h2p_a[0];
                     px_a[l] = px_a[0]; py_a[l] = py_a[0]; pz_a[l] = pz_a[0];
                     qx_a[l] = qx_a[0]; qy_a[l] = qy_a[0]; qz_a[l] = qz_a[0];
                     ps_a[l] = 0.0; pp_a[l] = 0.0;
@@ -2481,15 +2422,14 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                 const Vec vqx = v_loadu(qx_a), vqy = v_loadu(qy_a), vqz = v_loadu(qz_a);
                 PrimLaneBatch in;
                 in.p = v_loadu(p_a); in.q = v_loadu(q_a);
-                if (sp_need_h2) { in.h2p = v_loadu(h2p_a); in.h2q = v_loadu(h2q_a); }
+                if (sp_need_h2) in.h2p = v_loadu(h2p_a);
                 in.pa_x = v_sub(vpx, vAx); in.pa_y = v_sub(vpy, vAy); in.pa_z = v_sub(vpz, vAz);
                 in.qc_x = v_sub(vqx, vCx); in.qc_y = v_sub(vqy, vCy); in.qc_z = v_sub(vqz, vCz);
                 in.pq_x = v_sub(vpx, vqx); in.pq_y = v_sub(vpy, vqy); in.pq_z = v_sub(vpz, vqz);
                 in.pref = v_loadu(ps_a);
                 kSpAccumKernels[sp_cls](in, v_loadu(pp_a), acc_s, acc_p);
-                sc.sp_flushes++;
             }
-            double es_sum[27], ep_sum[81];
+            double es_sum[9], ep_sum[27];
             for (int i = 0; i < ns_c; ++i) es_sum[i] = v_hsum(acc_s[i]);
             for (int i = 0; i < np_c; ++i) ep_sum[i] = v_hsum(acc_p[i]);
             emit_sp_results(sp_cls, es_sum, ep_sum, AB, CD, a_s, b_s, a_p, b_p, c_k, d_k);
@@ -2499,9 +2439,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                                     SegBucketM* sbs_arr) {
             const auto& ge_i = opt.groups_hot[ig_eval];
             const auto& ge_j = opt.groups_hot[jg_eval];
-            sc.surviving_quartets++;
             if (((ge_i.flags | ge_j.flags) & 2u) != 0) {
-                sc.high_l_calls++;
                 const double rem_m = (tol > 0.0 && df_eval > 0.0) ? ((prim_quota / df_eval) * (1.0 - 1e-7)) : 0.0;
                 rys_eval_high_l(
                     opt, ig_eval, jg_eval, rem_m, sc.hl,
@@ -2560,7 +2498,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             const double B_ig = ghi.shell_bound;
             const int nm = ghi.nm;
 
-            if (opt.sp_fusion_enabled && sib.role == 1) {
+            if (sib.role == 1) {
                 if (cls_q == cls_p) {
                     const double df = group_d_factor(ig, ig, nm, nm);
                     if (tol == 0.0 || B_ig * B_ig * df > group_quota) {
@@ -2571,7 +2509,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
             }
 
             const int q_end = (cls_q == cls_p) ? (ig + 1) : q_end_cls;
-            const bool is_sp_head = (opt.sp_fusion_enabled && sib.role == 2 && cls_q <= cls_p - 1);
+            const bool is_sp_head = (sib.role == 2 && cls_q <= cls_p - 1);
             const int gs_sib = is_sp_head ? sib.g1 : -1;
             const double B_max_row = is_sp_head
                                      ? std::max(B_ig, opt.groups_hot[gs_sib].shell_bound)
@@ -2630,7 +2568,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                         const bool s_ok = (tol == 0.0) || (B_gs * ghj.shell_bound * df_s > group_quota);
                         const bool p_ok = (tol == 0.0) || (B_ig * ghj.shell_bound * df_p > group_quota);
                         if (s_ok && p_ok) {
-                            sc.surviving_quartets += 2;
                             eval_sp_pair(sib, jg, df_s, df_p);
                         } else if (s_ok) {
                             eval_single_pair(aux_cid, gs_sib, jg, df_s, sc.sbs_aux);
@@ -2689,12 +2626,12 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
 
             for (int ig = tile.p_beg; ig < tile.p_end; ++ig) {
                 const auto& sib = opt.sp_sib[ig];
-                if (opt.sp_fusion_enabled && sib.role == 1) {
+                if (sib.role == 1) {
                     sc.dense_igs.push_back(ig); // handles diagonal (ig, ig) when cls_q == cls_p
                     continue;
                 }
                 const auto& ghi = opt.groups_hot[ig];
-                const bool has_sp = (opt.sp_fusion_enabled && sib.role == 2);
+                const bool has_sp = sib.role == 2;
                 const double B_row = has_sp
                                      ? std::max(ghi.shell_bound, opt.groups_hot[sib.g1].shell_bound)
                                      : ghi.shell_bound;
@@ -2763,7 +2700,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                     const auto& ghi = opt.groups_hot[ig];
                     const auto& ghj = opt.groups_hot[jg];
                     const auto& sib = opt.sp_sib[ig];
-                    const bool is_sp_head = (opt.sp_fusion_enabled && sib.role == 2 && cls_q <= cls_p - 1);
+                    const bool is_sp_head = (sib.role == 2 && cls_q <= cls_p - 1);
                     if (is_sp_head && jg < sib.g1) {
                         const int gs_sib = sib.g1;
                         const auto& ghs = opt.groups_hot[gs_sib];
@@ -2773,7 +2710,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
                             const bool s_ok = (ghs.shell_bound * ghj.shell_bound * df_s > group_quota);
                             const bool p_ok = (ghi.shell_bound * ghj.shell_bound * df_p > group_quota);
                             if (s_ok && p_ok) {
-                                sc.surviving_quartets += 2;
                                 eval_sp_pair(sib, jg, df_s, df_p);
                             } else if (s_ok) {
                                 eval_single_pair(aux_cid, gs_sib, jg, df_s, sc.sbs_aux);
@@ -2815,7 +2751,7 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         // Drain active class buckets, sp1, and batched m==1 high-L quartets before barrier
         drain_class_buckets(cur_cid, sc.sbs);
         drain_class_buckets(cur_aux_cid, sc.sbs_aux);
-        for (int k = 0; k < 6; ++k) flush_sp1(k);
+        for (int k = 0; k < 3; ++k) flush_sp1(k);
         if (opt.has_high_l && !sc.hl.q1_nonempty.empty()) {
             hl_drain_q1_buckets(
                 opt.cart, sc.hl,
@@ -2843,14 +2779,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
         }
         flush_pvb();
         if (use_regime2) sc.tile_cache->flush_all();
-
-        t_stats[tid].surviving_quartets = sc.surviving_quartets;
-        t_stats[tid].q1_flushes = sc.q1_flushes;
-        t_stats[tid].seg_flushes = sc.seg_flushes;
-        t_stats[tid].tail_flushes = sc.tail_flushes;
-        t_stats[tid].sp_flushes = sc.sp_flushes;
-        t_stats[tid].high_l_calls = sc.high_l_calls;
-        t_stats[tid].gen_ctr_calls = sc.gen_ctr_calls;
     } // end omp parallel
 
     if (use_regime2) {
@@ -2858,22 +2786,6 @@ static int run_build_k_impl(const jk::DirectJKOpt& opt, const double* dm, double
     } else {
         jk::finalize_k_regime1(opt, n_dm, hermi, nthreads, K_tls_ptrs, vk);
     }
-
-    if (stats) {
-        std::memset(stats, 0, sizeof(*stats));
-        for (int t = 0; t < nthreads; ++t) {
-            stats->surviving_quartets += t_stats[t].surviving_quartets;
-            stats->q1_flushes += t_stats[t].q1_flushes;
-            stats->seg_flushes += t_stats[t].seg_flushes;
-            stats->tail_flushes += t_stats[t].tail_flushes;
-            stats->sp_flushes += t_stats[t].sp_flushes;
-            stats->high_l_calls += t_stats[t].high_l_calls;
-            stats->gen_ctr_calls += t_stats[t].gen_ctr_calls;
-        }
-        stats->regime_used = use_regime2 ? 2 : 1;
-        stats->isa_used = (kSimdW == 8) ? 2 : 1;
-    }
-    return 0;
 }
 
 #if JK_SIMD_WIDTH == 4

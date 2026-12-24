@@ -22,7 +22,7 @@ struct PostVrrWork {
     alignas(64) Vec V_ad[49], V_ac[49], V_bd[49], V_bc[49];
 };
 
-// Boost's exact solid-harmonic C2S (sph_fac(l) already folded into c_rad in prepare_vhfopt!)
+// Boost's exact solid-harmonic C2S (sph_fac(l) already folded into c_rad in prepare_k_cache!)
 static inline void c2s_d_vec(const Vec* __restrict__ c, Vec* __restrict__ s,
                              int stride_in, int stride_out) {
     const Vec c0 = c[0 * stride_in], c1 = c[1 * stride_in], c2 = c[2 * stride_in];

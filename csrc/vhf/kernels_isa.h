@@ -34,7 +34,7 @@ struct ClassKernels {
     bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]
 };
 extern const ClassKernels kKernels[55];
-extern const SpAccumFn kSpAccumKernels[6];
+extern const SpAccumFn kSpAccumKernels[3];
 } // namespace jk_avx2
 
 namespace jk_avx512 {
@@ -66,5 +66,5 @@ struct ClassKernels {
     bool q1_out_abcd; // true => q1_fn outputs (a,b,c,d) (1D-HRR fused), false => outputs [e,0|f,0]
 };
 extern const ClassKernels kKernels[55];
-extern const SpAccumFn kSpAccumKernels[6];
+extern const SpAccumFn kSpAccumKernels[3];
 } // namespace jk_avx512

@@ -29,7 +29,7 @@ def _cached_functional(xc_code, spin):
 
 
 def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
-    assert mol._bas[:, ANG_OF].max() <= 6
+    assert mol._bas[:, ANG_OF].max(initial=0) <= 6
     assert isinstance(grids, Grids), 'NumInt requires a native pyscf_boost grid'
     if grids.weights is None:
         grids.build()

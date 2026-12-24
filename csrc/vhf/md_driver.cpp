@@ -91,25 +91,22 @@ static void make_index(uint16_t *idx, int a, int b)
 #endif
 extern "C"
 int md_build_j(double *vj, double *dm, int *ao_loc,
-               double *c2s_norm, double tol, int *bas, int nbas, double *env, int nthreads, jk::DirectJKOpt *opt) try
+               double *c2s_norm, double tol, int *bas, int nbas, double *env, md::JCache *cache) try
 {
+        int nthreads = omp_get_max_threads();
         // Both E transformations traverse each shell row contiguously.
         // Prefix counts by order suffice to locate all row starts.
         std::vector<MDRow> rows(nbas);
-        size_t size = 0, ne = 0, n = 0, prim[jk::kMaxL+1] = {0};
+        size_t size = 0, n = 0, prim[jk::kMaxL+1] = {0};
         int npair = 0, lmax = 0;
         for (int i = 0; i < nbas; ++i) {
                 rows[i].pair = npair;
                 rows[i].loc = size;
-                rows[i].coeff = ne;
                 int li = bas[i*BAS_SLOTS+ANG_OF];
                 int ni = bas[i*BAS_SLOTS+NPRIM_OF];
                 prim[li] += ni;
-                for (int l = 0; l <= jk::kMaxL; ++l) {
-                        size_t len = ni * prim[l] * hermite_count(li+l);
-                        size += len;
-                        ne += ni * prim[l] * e_size(li,l);
-                }
+                for (int l = 0; l <= jk::kMaxL; ++l)
+                        size += ni * prim[l] * hermite_count(li+l);
                 if (size > INT32_MAX) {
                         return -2;
                 }
@@ -126,13 +123,13 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         double *rho = jvec + size;
         MDPair *pairs = records.get(npair);
         MergedPair *merged = merges.get(npair);
-        auto cached = opt ? std::atomic_load(&opt->j_geometry) : nullptr;
-        std::unique_ptr<double[]> new_coeff;
-        if (opt && !cached && ne <= (32u << 20) / sizeof(double))
-                new_coeff.reset(new double[ne]);
-        double cutoff = tol / npair;
+        auto cached = std::atomic_load(cache);
+        // Reserve 10% of the overall screening target for pair pruning.
+        // The remaining 90% covers cumulative source-bin screening.
+        const double pair_budget = 0.1 * tol;
+        const double cutoff = pair_budget / npair;
         double pre_cutoff = 0.;
-        if (cached && !cached->coefficients && tol > 0.) {
+        if (cached && tol > 0.) {
                 // For any product, the density norm is bounded by twice the
                 // Cartesian density L1 norm times its untransformed AO bound.
                 // Apply the same per-source cutoff to both directions.
@@ -143,43 +140,27 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 double c = *std::min_element(c2s_norm, c2s_norm + lmax/2 + 1);
                 pre_cutoff = cutoff * c*c / (2*d * cached->max_bound);
         }
-        cache_Et_dot_dm(pairs, c2s_norm, rho, jvec, dm, rows.data(), ao_loc, bas, nbas, env, nthreads,
-                        cached.get(), new_coeff.get(), pre_cutoff);
-        if (opt && !cached) {
+        Et_dot_dm(pairs, c2s_norm, rho, jvec, dm, rows.data(), ao_loc, bas, nbas, env, nthreads,
+                  cached.get(), pre_cutoff);
+        if (!cached) {
                 // Publish only complete data. Concurrent builds can share
-                // the optimizer even when they first see it simultaneously.
-                auto geo = std::make_shared<Geometry>();
-                geo->coefficients = std::move(new_coeff);
+                // the cache even when they first see it simultaneously.
+                auto geo = std::make_shared<PairBounds>();
                 geo->bounds.resize(npair);
                 for (int i = 0; i < npair; ++i) geo->bounds[i] = pairs[i].bound;
                 geo->max_bound = *std::max_element(geo->bounds.begin(), geo->bounds.end());
-                if (geo->coefficients) {
-                        // Identify identical products before any density-dependent
-                        // screening. The representative may itself be pruned later.
-                        size_t cap = 1;
-                        while (cap < 2*size_t(npair)) cap *= 2;
-                        int *table = integers.get(cap);
-                        std::fill_n(table, cap, 0);
-                        geo->product.resize(npair);
-                        for (int i = 0; i < npair; ++i) {
-                                size_t slot = product_slot(pairs+i, pairs, table, cap-1);
-                                if (!table[slot]) table[slot] = i+1;
-                                geo->product[i] = table[slot]-1;
-                        }
-                }
                 cached = geo;
-                std::atomic_store(&opt->j_geometry, cached);
+                std::atomic_store(cache, cached);
         }
 
         // Charge a removed output against the sum of all source norms.
-        // For a retained output, allow tol/npair per removed source.
+        // For a retained output, allow pair_budget/npair per removed source.
         // Each bound already contains the output shell's primitive count.
         double max_b = 0., sum_d = 0.;
         for (const MDRow &row : rows) {
                 max_b = std::max(max_b, row.max_b);
                 sum_d += row.sum_d;
         }
-        int *ids = cached && !cached->product.empty() ? integers.get(2*size_t(npair)) + npair : nullptr;
         int keep = 0;
         for (int ish = 0; ish < nbas; ++ish) {
                 int i = rows[ish].pair;
@@ -190,8 +171,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         for (; i < last; ++i) {
                                 // Products pruned before the E transform have no pair record.
                                 if (pre_cutoff > 0. && cached->bounds[i] < pre_cutoff) continue;
-                                if (pairs[i].bound * sum_d >= tol || pairs[i].density * max_b >= cutoff) {
-                                        if (ids) ids[keep] = cached->product[i];
+                                if (pairs[i].bound * sum_d >= pair_budget || pairs[i].density * max_b >= cutoff) {
                                         pairs[keep++] = pairs[i];
                                 }
                         }
@@ -207,14 +187,17 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
         npair = keep;
         size_t capacity = 1;
-        if (ids) capacity = cached->product.size();
-        else while (capacity < 2*(size_t)npair) capacity *= 2;
+        while (capacity < 2*(size_t)npair) capacity *= 2;
         int *table = integers.get(capacity);
         std::fill_n(table, capacity, 0);
+        // Equal exponents and centers give the same Coulomb derivatives.
+        // Keep the highest order so every member's derivatives fit. rho
+        // already includes each member's scale. Save the ratio to undo
+        // the parent's output scaling when distributing the potential.
         int nmerged = 0, unique = 0;
         for (int i = 0; i < npair; ++i) {
                 MDPair *p = pairs+i;
-                size_t slot = ids ? ids[i] : product_slot(p, pairs, table, capacity-1);
+                size_t slot = product_slot(p, pairs, table, capacity-1);
                 if (table[slot]) {
                         MDPair *q = pairs + table[slot]-1;
                         if (p->l > q->l) {
@@ -232,8 +215,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
         npair = unique;
 
-        // Initial pair pruning uses one tol of the 10 * tol screening budget.
-        const double budget = 9 * tol;
+        const double budget = 0.9 * tol;
         // For each output primitive find the smallest source density that
         // cannot be dropped within its share of the AO error budget.
         // Positive doubles sort by their bit pattern. Take the exponent and
@@ -279,6 +261,9 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 grid[k] = upper[k] > lower[k] ? 4. / (upper[k]-lower[k]) : 0.;
         // Balance source and output priorities in log space. The density
         // scale can change by many octaves between successive SCF steps.
+        // Eight bins per factor of two give sources one extra octave.
+        // Discarding four low bits below leaves two-octave bands with
+        // 4 exponent classes * 4^3 spatial cells per band.
         int shift = sources ? int(gap / sources) + 8 : 0;
         int first = high+1, key_lo = INT32_MAX, key_hi = 0;
         for (int i = 0; i < npair; ++i) {
@@ -338,8 +323,11 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 int blocks = (g->count + kSimdW-1) / kSimdW;
                 nblock += blocks;
                 nvec += (size_t)blocks * g->nf;
-                // Record the final admissible pair in each direction. These
-                // two limits depend only on the true bins, never the priority.
+                // Exclusive stops relative to g->start for a bra pair p.
+                // end_at[p.bin-first] covers ket sources with dbin >= p.bin.
+                // target[p.dbin-first] covers ket targets with bin <= p.dbin.
+                // Prefix and suffix maxima are needed because priority
+                // sorting does not make either test monotone.
                 int *end_at = ends + 2*l*width;
                 int *target = end_at + width;
                 for (int i = g->start; i < end; ++i) {
@@ -370,6 +358,8 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         // C++17 new honors the vector type's alignment. Only the thread-local
         // ket accumulators must be zeroed before entering the row kernels.
         static thread_local Buffer<Vec> packed, ket_work, row_work;
+        // Tile only the per-thread ket potentials (144 KiB per worker).
+        // All workers share the complete packed input across tiles.
         constexpr size_t tile = 144 * 1024 / sizeof(Vec);
         Vec *ket_j = ket_work.get(std::min(nvec, tile)*nthreads);
         Vec *buf = row_work.get(scratch*nthreads);
@@ -467,7 +457,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
         // A higher-order product can become the new parent of an earlier group.
         for (int i = nmerged-1; i >= 0; --i) transfer_pair(merged[i], jvec, 0);
-        jengine_dot_Et(vj, jvec, rows.data(), ao_loc, bas, nbas, env, nthreads, cached ? cached->coefficients.get() : nullptr);
+        jengine_dot_Et(vj, jvec, rows.data(), ao_loc, bas, nbas, env, nthreads);
         return 0;
 } catch (const std::bad_alloc&) {
         return -1;

@@ -1,7 +1,7 @@
 // Shared ISA-independent + AVX2 helper TU:
-// - prepare_vhfopt (env_work deduplicated s/p scaling, union-find splitting, 3D Morton order,
+// - prepare_k_cache (per-shell normalization, union-find splitting, 3D Morton order,
 //   T=0 self-ERI Schwarz bounds, 32B GroupHot, 40B hot SoA streams, suffix arrays, M_contrib)
-// - Solid harmonics C^(l) (l = 0..6 in long double), cart_to_sph_general, pair_hrr_general
+// - Solid harmonics C^(l) (l = 0..6 in long double), pair_hrr_general
 // - contract_k_general, contract_k_strip_cart
 // - Entry dm gather + shell-block Frobenius norms + sign-coherence metric, exit Regime 1 & Regime 2 reductions.
 
@@ -17,7 +17,6 @@
 #include <cstring>
 #include <map>
 #include <numeric>
-#include <set>
 #include <tuple>
 #include <vector>
 
@@ -79,7 +78,6 @@ static constexpr uint16_t pair_ne(int la, int lb) {
 #define C_NENF(i) uint16_t(C_NE(i) * C_NF(i))
 #define C_NABCD(i) uint16_t(ncart(kClassL[i][0]) * ncart(kClassL[i][1]) * ncart(kClassL[i][2]) * ncart(kClassL[i][3]))
 
-const uint16_t kClassNe[55] = { CLASS_PROP(C_NE) };
 const uint16_t kClassNf[55] = { CLASS_PROP(C_NF) };
 const uint16_t kClassNeNf[55] = { CLASS_PROP(C_NENF) };
 const uint16_t kClassNabcd[55] = { CLASS_PROP(C_NABCD) };
@@ -90,14 +88,7 @@ const uint16_t kClassNabcd[55] = { CLASS_PROP(C_NABCD) };
 #undef C_NENF
 #undef C_NABCD
 
-// Cartesian component (lx, ly, lz) tables for l = 0..12
-struct CartList {
-    uint8_t lx[91], ly[91], lz[91];
-    int8_t idx[13][13]; // idx[lx][ly] for fixed l
-    int count;
-};
-
-static const std::array<CartList, 13>& get_cart_lists() {
+const std::array<CartList, 13>& get_cart_lists() {
     static const std::array<CartList, 13> lists = []() {
         std::array<CartList, 13> arr{};
         for (int l = 0; l <= 12; ++l) {
@@ -115,7 +106,6 @@ static const std::array<CartList, 13>& get_cart_lists() {
                     ++cnt;
                 }
             }
-            arr[l].count = cnt;
         }
         return arr;
     }();
@@ -136,14 +126,9 @@ static long double binom_ld(int n, int k) {
 const SolidHarmonicsTable& get_solid_harmonics() {
     static const SolidHarmonicsTable tbl = []() {
         SolidHarmonicsTable t{};
-        std::memset(t.mat, 0, sizeof(t.mat));
         const auto& carts = get_cart_lists();
-        t.mat[0][0][0] = 1.0;
-        t.nz[0].push_back({0, 0, 1.0});
         t.by_sph[0][0].push_back({0, 1.0});
         for (int i = 0; i < 3; ++i) {
-            t.mat[1][i][i] = 1.0;
-            t.nz[1].push_back({uint8_t(i), uint8_t(i), 1.0});
             t.by_sph[1][i].push_back({uint8_t(i), 1.0});
         }
         for (int l = 2; l <= 6; ++l) {
@@ -174,8 +159,6 @@ const SolidHarmonicsTable& get_solid_harmonics() {
                 for (int ci = 0; ci < ncart(l); ++ci) {
                     double v = (double)acc[ci];
                     if (std::abs(v) > 1e-15) {
-                        t.mat[l][ci][col] = v;
-                        t.nz[l].push_back({uint8_t(ci), uint8_t(col), v});
                         t.by_sph[l][col].push_back({uint8_t(ci), v});
                     }
                 }
@@ -225,7 +208,6 @@ void pair_hrr_general(int la, int lb, int n_cols, const double* AB,
 
         for (int L = la; L <= Lmax - b_next; ++L) {
             const int na = ncart(L);
-            const int na1 = ncart(L + 1);
             const double* src_L = buf0.data() + size_t(cur_off[L]) * n_cols;
             const double* src_L1 = buf0.data() + size_t(cur_off[L + 1]) * n_cols;
             double* dst = buf1.data() + size_t(next_off[L]) * n_cols;
@@ -233,7 +215,6 @@ void pair_hrr_general(int la, int lb, int n_cols, const double* AB,
             for (int ib = 0; ib < nb_next; ++ib) {
                 int bx = carts[b_next].lx[ib];
                 int by = carts[b_next].ly[ib];
-                int bz = carts[b_next].lz[ib];
                 int axis = (bx > 0) ? 0 : ((by > 0) ? 1 : 2);
                 int bpx = bx - (axis == 0);
                 int bpy = by - (axis == 1);
@@ -264,53 +245,6 @@ void pair_hrr_general(int la, int lb, int n_cols, const double* AB,
         for (int L = la; L <= Lmax - b_next; ++L) cur_off[L] = next_off[L];
     }
     std::memcpy(out_ab, buf0.data(), size_t(ncart(la) * ncart(lb)) * n_cols * sizeof(double));
-}
-
-// General cart->sph transformation along axis of length ncart(l) -> nsph(l)
-// Input shape: [n_outer, ncart(l), n_inner], Output shape: [n_outer, nsph(l), n_inner]
-void cart_to_sph_general(int l, int n_outer, int n_inner,
-                         const double* in_cart, double* out_sph) {
-    const int nc = ncart(l);
-    const int ns = nsph(l);
-    if (l <= 1) {
-        std::memcpy(out_sph, in_cart, size_t(n_outer) * nc * n_inner * sizeof(double));
-        return;
-    }
-    const auto& sh = get_solid_harmonics();
-    for (int o = 0; o < n_outer; ++o) {
-        const double* src_o = in_cart + size_t(o) * nc * n_inner;
-        double* dst_o = out_sph + size_t(o) * ns * n_inner;
-        for (int s = 0; s < ns; ++s) {
-            double* dst_s = dst_o + size_t(s) * n_inner;
-            const auto& terms = sh.by_sph[l][s];
-            const int nterms = (int)terms.size();
-            if (nterms == 0) {
-                std::memset(dst_s, 0, size_t(n_inner) * sizeof(double));
-                continue;
-            }
-            const double* src0 = src_o + size_t(terms[0].first) * n_inner;
-            const double c0 = terms[0].second;
-            int k = 0;
-            __m256d vc0 = _mm256_set1_pd(c0);
-            for (; k + 4 <= n_inner; k += 4) {
-                _mm256_storeu_pd(dst_s + k, _mm256_mul_pd(vc0, _mm256_loadu_pd(src0 + k)));
-            }
-            for (; k < n_inner; ++k) dst_s[k] = c0 * src0[k];
-
-            for (int t = 1; t < nterms; ++t) {
-                const double* srct = src_o + size_t(terms[t].first) * n_inner;
-                const double ct = terms[t].second;
-                __m256d vct = _mm256_set1_pd(ct);
-                k = 0;
-                for (; k + 4 <= n_inner; k += 4) {
-                    __m256d vd = _mm256_loadu_pd(dst_s + k);
-                    __m256d vs = _mm256_loadu_pd(srct + k);
-                    _mm256_storeu_pd(dst_s + k, _mm256_fmadd_pd(vct, vs, vd));
-                }
-                for (; k < n_inner; ++k) dst_s[k] += ct * srct[k];
-            }
-        }
-    }
 }
 
 // Reusable scratch for pair diagonal self-ERI evaluation (zero heap churn inside OpenMP loop)
@@ -531,31 +465,12 @@ static uint32_t morton3d(uint32_t x, uint32_t y, uint32_t z) {
     return (part1by2(x) << 2) | (part1by2(y) << 1) | part1by2(z);
 }
 
-DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
-                            int nenv, const double* env, bool cart,
-                            size_t l2_bytes, bool enable_sp_fusion, bool enable_spatial_sort) {
-    auto* opt = new DirectJKOpt();
-    opt->natm = natm;
+KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
+                            const double* env, bool cart, size_t l2_bytes) {
+    auto* opt = new KCache();
     opt->cart = cart;
-    opt->sp_fusion_enabled = enable_sp_fusion && !cart;
-    opt->spatial_sort_enabled = enable_spatial_sort;
 
-    // 1. Copy env_work and deduplicate shared PTR_COEFF slices for s/p normalization
-    std::vector<double> env_work(env, env + nenv);
-    std::set<std::pair<int, int>> scaled_slices;
-    for (int ib = 0; ib < nbas; ++ib) {
-        int l = bas[ib * 8 + 1];
-        if (l > 1) continue;
-        int nprim = bas[ib * 8 + 2];
-        int nctr = bas[ib * 8 + 3];
-        int pcoeff = bas[ib * 8 + 6];
-        int len = nprim * nctr;
-        if (scaled_slices.insert({pcoeff, len}).second) {
-            double fac = (l == 0) ? kSpFac0 : kSpFac1;
-            for (int k = 0; k < len; ++k) env_work[pcoeff + k] *= fac;
-        }
-    }
-
+    // 1. Apply normalization per shell since coefficient slices can overlap.
     // 2. Unroll bas rows into logical shells and group by (atom_id, l, exps)
     struct RawShell {
         int atom_id;
@@ -581,23 +496,24 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         int pcoord = atm[atom_id * 6 + 1];
         int nao_s = cart ? ncart(l) : nsph(l);
         if (l >= 4) opt->has_high_l = true;
-        double sph_fac = (cart || l <= 1) ? 1.0 : std::sqrt(double(2 * l + 1) / (4.0 * M_PI));
+        const double cfac = l == 0 ? kSpFac0 : l == 1 ? kSpFac1 :
+                            cart ? 1.0 : std::sqrt(double(2 * l + 1) / (4.0 * M_PI));
 
-        std::vector<double> exps(env_work.begin() + pexp, env_work.begin() + pexp + nprim);
+        std::vector<double> exps(env + pexp, env + pexp + nprim);
         for (int ic = 0; ic < nctr; ++ic) {
             RawShell rs;
             rs.atom_id = atom_id;
             rs.l = l;
             rs.orig_ao_off = cur_ao;
             rs.nao = nao_s;
-            rs.coord[0] = env_work[pcoord + 0];
-            rs.coord[1] = env_work[pcoord + 1];
-            rs.coord[2] = env_work[pcoord + 2];
+            rs.coord[0] = env[pcoord + 0];
+            rs.coord[1] = env[pcoord + 1];
+            rs.coord[2] = env[pcoord + 2];
             rs.exps = exps;
             rs.coeffs.resize(nprim);
             // Fortran column-major: c(p, c) = env[pcoeff + p + c * nprim]
             for (int ip = 0; ip < nprim; ++ip) {
-                rs.coeffs[ip] = env_work[pcoeff + ip + ic * nprim] * sph_fac;
+                rs.coeffs[ip] = env[pcoeff + ip + ic * nprim] * cfac;
             }
             rs.family_id = -1;
             rs.member_idx = 0;
@@ -695,12 +611,12 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     }
 
     // 3. 3D Morton spatial shell permutation
-    double cmin[3] = {1e30, 1e30, 1e30}, cmax[3] = {-1e30, -1e30, -1e30};
+    double cmin[3] = {INFINITY, INFINITY, INFINITY}, cmax[3] = {-INFINITY, -INFINITY, -INFINITY};
     for (int ia = 0; ia < natm; ++ia) {
         int pc = atm[ia * 6 + 1];
         for (int d = 0; d < 3; ++d) {
-            cmin[d] = std::min(cmin[d], env_work[pc + d]);
-            cmax[d] = std::max(cmax[d], env_work[pc + d]);
+            cmin[d] = std::min(cmin[d], env[pc + d]);
+            cmax[d] = std::max(cmax[d], env[pc + d]);
         }
     }
     std::vector<uint32_t> atom_morton(natm, 0);
@@ -711,7 +627,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
             double span = cmax[d] - cmin[d];
             if (span <= 1e-12) q[d] = 0;
             else {
-                double f = (env_work[pc + d] - cmin[d]) / span;
+                double f = (env[pc + d] - cmin[d]) / span;
                 int v = (int)std::floor(f * 1023.0 + 0.5);
                 q[d] = uint32_t(std::clamp(v, 0, 1023));
             }
@@ -741,11 +657,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     int int_ao = 0;
     for (int s = 0; s < opt->nshells; ++s) {
         int_shells[s] = std::move(raw_shells[shell_order[s]]);
-        opt->shells[s].atom_id = int_shells[s].atom_id;
         opt->shells[s].l = int_shells[s].l;
-        opt->shells[s].orig_ao_off = int_shells[s].orig_ao_off;
-        opt->shells[s].int_ao_off = int_ao;
-        opt->shells[s].nao = int_shells[s].nao;
         for (int d = 0; d < 3; ++d) opt->shells[s].coord[d] = int_shells[s].coord[d];
         opt->shell_ao_off[s] = int_ao;
         opt->shell_nao[s] = int_shells[s].nao;
@@ -877,10 +789,10 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
                         }
                     }
                     if (max_abs_w == 0.) continue;
-                    // Exact IEEE-754 underflow pruning (§2.4 item 1)
+                    // Exact IEEE-754 underflow pruning
                     if (kab == 0.0 && max_abs_w < 1e100) continue;
 
-                    // Target-basis T=0 self-ERI Schwarz bound (§2.4 item 2)
+                    // Target-basis T=0 self-ERI Schwarz bound
                     eval_self_eri_diag_t0(bg.la, bg.lb, p, P, bg.coord_a, bg.coord_b, cart, psc, d_j.data());
                     const int na_t = cart ? ncart(bg.la) : nsph(bg.la);
                     const int nb_t = cart ? ncart(bg.lb) : nsph(bg.lb);
@@ -998,7 +910,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         int cls, band, si, sj;
         double bound;
     };
-    const bool spatial = enable_spatial_sort && size_t(opt->nao) * opt->nao * 8 > l2_bytes;
+    const bool spatial = size_t(opt->nao) * opt->nao * 8 > l2_bytes;
     std::vector<GroupKey> order;
     order.reserve(built_groups.size());
     for (const auto& bg : built_groups) {
@@ -1026,12 +938,10 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     const int n_groups = (int)order.size();
     opt->n_groups = n_groups;
     opt->groups_hot.resize(n_groups);
-    opt->group_cls.resize(n_groups);
     opt->cls_suf_max_b.resize(n_groups, 0.0);
     for (int c = 0; c <= kNumPairClasses; ++c) opt->cls_off[c] = 0;
     for (int g = 0; g < n_groups; ++g) {
         int c = order[g].cls;
-        opt->group_cls[g] = uint8_t(c);
         opt->cls_off[c + 1]++;
     }
     for (int c = 0; c < kNumPairClasses; ++c) opt->cls_off[c + 1] += opt->cls_off[c];
@@ -1186,7 +1096,7 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         std::vector<uint32_t> cur(opt->qp_off.begin(), opt->qp_off.end());
         for (int g = 0; g < n_groups; ++g) {
             const double qg = opt->groups_hot[g].shell_bound;
-            const int32_t cls = int32_t(opt->group_cls[g]);
+            const int32_t cls = order[g].cls;
             const uint32_t s0 = opt->group_sh_off[g], s1 = opt->group_sh_off[g + 1];
             for (uint32_t a = s0; a < s1; ++a) {
                 const int u = opt->group_sh_ids[a];
@@ -1244,9 +1154,9 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
         opt->inv_int_inward[n] = (1.0 - 1e-11) / double(n);
     }
 
-    // 7. Stage F §9.1 shared-exponent sp sibling pairing (when enabled and !cart)
+    // 7. Shared-exponent sp sibling pairing for spherical shells
     opt->sp_sib.resize(n_groups);
-    if (opt->sp_fusion_enabled && n_groups > 1) {
+    if (!cart && n_groups > 1) {
         // Find same-center (sh_s, sh_p) sharing identical effective exponents
         struct ExpKey {
             int atom_id;
@@ -1375,10 +1285,6 @@ DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
     }
 
     return opt;
-}
-
-void destroy_vhfopt(DirectJKOpt* opt) {
-    delete opt;
 }
 
 // General K contraction (handles cart, l >= 4, diag coincidences, hermi != 1, n_dm > 2)
@@ -1547,7 +1453,7 @@ void contract_k_strip_cart(const double* __restrict__ strip_eri,
     }
 }
 
-void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi, int nthreads,
+void gather_dm_and_norms(const KCache& opt, const double* dm, int n_dm, int hermi, int nthreads,
                          double* D_int, std::vector<double>& d_frob,
                          double& max_norm, double& rho_pos) {
     const int nao = opt.nao;
@@ -1590,6 +1496,9 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
     }
 
     // Off-diagonal sign-coherence ratio rho_pos = max_h |sum_{i!=j} D_ij| / sum_{i!=j} |D_ij|
+    // One screening decision serves the entire batch. Use its most
+    // coherent member, counting either common sign. A diagonal density
+    // contributes zero since it has no off-diagonal terms to compare.
     double rho_pos_max = 0.0;
     for (int h = 0; h < n_dm; ++h) {
         const double* Dh = D_int + size_t(h) * mat_sz;
@@ -1622,7 +1531,8 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
     #pragma omp parallel for schedule(static,16) num_threads(nthreads) reduction(max:max_norm) if(nthreads > 1 && ns >= 128)
     for (int u = 0; u < ns; ++u) {
         const int ou = opt.shell_ao_off[u], nu = opt.shell_nao[u];
-        const int end = hermi == 1 ? u + 1 : ns;
+        // Symmetric and antisymmetric blocks have equal transposed norms.
+        const int end = hermi == 0 ? ns : u + 1;
         for (int v = 0; v < end; ++v) {
             const int ov = opt.shell_ao_off[v], nv = opt.shell_nao[v];
             double mx = 0.0;
@@ -1635,6 +1545,8 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
                 }
                 mx = std::max(mx, std::sqrt(s2));
             }
+            // Pad the largest batch norm for rounding in the sum of
+            // squares. This relative margin is independent of the SCF tol.
             const double norm = mx * (1.0 + 1e-11);
             d_frob[size_t(u) * ns + v] = norm;
             max_norm = std::max(max_norm, norm);
@@ -1644,14 +1556,14 @@ void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int
         for (int v = 0; v < u; ++v) {
             double& lower = d_frob[size_t(u) * ns + v];
             double& upper = d_frob[size_t(v) * ns + u];
-            if (hermi != 1) lower = std::max(lower, upper);
+            if (hermi == 0) lower = std::max(lower, upper);
             upper = lower;
         }
     }
 }
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_sym,
-                                double max_d, double tol, int screening_mode, double rho_pos,
+void calibrate_screening_quotas(const KCache& opt, const std::vector<double>& d_sym,
+                                double max_d, double tol, int use_statistical_screening, double rho_pos,
                                 int nthreads, double& group_quota_out, double& prim_quota_out) {
     if (tol <= 0.0) {
         group_quota_out = 0.0;
@@ -1672,12 +1584,17 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         return;
     }
 
-    // Budget split: 0.03 * tol_safe for ultra-tiny Q/D edges, 0.82 * tol_safe for quartet skipping.
+    // Calibrate a reference quartet cutoff using 3% for tiny edges and
+    // 82% for skipped quartets. Primitive trimming below uses a fraction
+    // of the resulting group quota, independent of the residual 15%.
     const double tol_tiny = 0.03 * tol_safe;
     const double tol_q = 0.82 * tol_safe;
     const double ns2 = double(ns) * double(ns);
     const double tiny_q_cut = (0.5 * tol_tiny) / std::max(1e-300, 2.0 * ns2 * max_d * opt.q_global_max);
 
+    // Clamp both tails into the end bins. Including the entire bin
+    // containing mid/Q overcounts products near the trial cutoff but
+    // lets every trial reuse the same cumulative D*Q sums.
     static constexpr int kCalBins = 84;
     static constexpr int kCalExpBase = -70; // 2^-70 .. 2^+13
     auto exp2_bin = [](double val) -> int {
@@ -1744,6 +1661,9 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
         }
     }
 
+    // Bisect in log space since the trial cutoffs span orders of
+    // magnitude. After 28 steps the log interval shrinks by 2^-28.
+    // The row test pads its factor of two by a relative 1e-6.
     double lo = tol_q / opt.M_contrib;
     double hi = tol_q;
     if (lo < hi) {
@@ -1771,9 +1691,24 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
     }
     const double tau_q_cert = lo;
     const double M_cert = std::max(1.0, tol_safe / std::max(tau_q_cert, 1e-300));
+    // M_cert converts the reference cutoff into a contribution count.
+    // Empirical cancellation models relax that count for mixed signs.
+    // With C = max(1, 0.10*sqrt(M_cert)), the group quota is tol_safe
+    // divided by the count below. Fractions multiply that group quota.
+    //
+    // mode          rho_pos       count                       segmented/general
+    // statistical   any           max(1, 0.45*sqrt(M_cert))   0.28 / 0.10
+    // certified     <= 0.65       C                           0.22 / 0.08
+    //               (0.65,0.95)   geometric C to M_cert       linear to 0.05
+    //               >= 0.95       M_cert                      0.05 / 0.05
+    //
+    // When M_cert == C the certified branch keeps its initial fractions.
+    // Its name does not guarantee an absolute error bound. In the tests
+    // in docs/scf/get_k.md, reducing 0.10 to 0.025 let the maximum error
+    // reach 1.31e-12 at tol = 1e-13, above the empirical 10*tol target.
     const double prim_frac = opt.has_gen_ctr ? 0.08 : 0.22;
 
-    if (screening_mode == 1) {
+    if (use_statistical_screening == 1) {
         // Pure statistical mode
         const double M_stat = std::max(1.0, 0.45 * std::sqrt(M_cert));
         group_quota_out = tol_safe / M_stat;
@@ -1793,7 +1728,7 @@ void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double
     }
 }
 
-void finalize_k_regime1(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,
+void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
                         std::vector<double*>& K_tls_ptrs, double* vk_out) {
     const int nao = opt.nao;
     const size_t mat_sz = size_t(nao) * size_t(nao);
@@ -1843,7 +1778,7 @@ void finalize_k_regime1(const DirectJKOpt& opt, int n_dm, int hermi, int nthread
     }
 }
 
-void finalize_k_regime2(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,
+void finalize_k_regime2(const KCache& opt, int n_dm, int hermi, int nthreads,
                         double* K_global, double* vk_out) {
     const int nao = opt.nao;
     const size_t mat_sz = size_t(nao) * size_t(nao);

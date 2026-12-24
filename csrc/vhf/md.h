@@ -13,6 +13,9 @@ enum { ANG_OF = 1, NPRIM_OF, NCTR_OF, PTR_EXP = 5, PTR_COEFF, PTR_BAS_COORD, BAS
 
 constexpr int hermite_count(int l) { return (l+1)*(l+2)*(l+3)/6; }
 
+// For low orders store E[Hermite component][Cartesian AO pair] for
+// contiguous dot products. At higher orders keep three 1D tables to
+// avoid the product of both Cartesian dimensions and the Hermite count.
 constexpr int factorized_order = 4;
 
 constexpr int e_size(int a, int b)
@@ -42,30 +45,37 @@ struct Buffer {
         }
 };
 
-struct Geometry {
+struct PairBounds {
         double max_bound;
-        std::unique_ptr<double[]> coefficients;
         std::vector<double> bounds;
-        std::vector<int> product;
 };
 
+// Publish the immutable bounds after the first successful J build.
+using JCache = std::shared_ptr<const PairBounds>;
+
+// Start of shell row i (all j <= i). pair counts primitive pair records,
+// loc counts doubles in rho and jvec.
 struct MDRow {
         int pair, loc;
-        size_t coeff;
         double max_b, sum_d;
 };
 
 struct MDPair {
+        // a is the exponent sum during product matching and its reciprocal
+        // in the Coulomb kernel. r is the product center in the shifted frame.
         double a, r[3], scale;
-        // After calibration only the sort priority and bin indices are needed.
+        // A pair acts as both source and target. density times another
+        // pair's bound estimates the contribution to that target. After
+        // calibration dbin is this source's bin and bin is the first
+        // source bin required by this target. priority only affects order.
         union { double density; int priority; };
         union { double bound; int dbin; };
-        int loc;
+        int loc;  // Original rho/jvec offset, unchanged by sorting and pruning.
         uint16_t l, bin;
 };
 
-void cache_Et_dot_dm(MDPair *, double *, double *, double *, double *, MDRow *, int *,
-                     int *, int, double *, int, const Geometry *, double *, double);
-void jengine_dot_Et(double *, double *, MDRow *, int *, int *, int, double *, int, const double *);
+void Et_dot_dm(MDPair *, double *, double *, double *, double *, MDRow *, int *,
+               int *, int, double *, int, const PairBounds *, double);
+void jengine_dot_Et(double *, double *, MDRow *, int *, int *, int, double *, int);
 
 } // namespace md

@@ -9,7 +9,6 @@ set(VHF_SHARED_AVX2_SRCS
   md_pairdata.cpp
   generated/special_tables.cpp
   hrr_sph.cpp
-  k_contract_sph.cpp
   driver_common.cpp
 )
 

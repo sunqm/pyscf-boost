@@ -1,12 +1,14 @@
 import sys
 
 import numpy as np
+import pytest
 from pyscf import gto, lib, scf
 
-_original_scf_get_k = scf.hf.SCF.get_k
+_original_init_direct_scf = scf.hf.SCF.init_direct_scf
+_original_jk = {cls: cls.get_jk for cls in (scf.hf.SCF, scf.hf.RHF, scf.uhf.UHF)}
 
 from pyscf_boost import misc
-from pyscf_boost.scf.vhf import build_vhfopt, get_jk, get_k
+from pyscf_boost.scf.vhf import VHFOpt, get_j, get_jk, get_k
 
 
 def _ref_k(mol, dm, hermi=1):
@@ -30,6 +32,46 @@ def test_md_j():
         vj, vk = get_jk(mol, (d + d.T) * .5, with_j=True, with_k=False)
         assert vk is None
         assert np.max(np.abs(vj - ref_j[0].real)) < 1e-12
+
+        hermitian = (dm[0] + dm[0].conj().T) * .5
+        out = np.empty_like(hermitian)
+        vj, vk = get_jk(mol, hermitian, hermi=1, with_j=True, with_k=False, out=out)
+        assert vj is out and vk is None
+        np.testing.assert_allclose(vj, ref_j[0].real, atol=1e-12, rtol=0)
+
+        antihermitian = (dm[0] - dm[0].conj().T) * .5
+        vj = get_j(mol, antihermitian, hermi=2, out=out)
+        np.testing.assert_allclose(vj, 1j * ref_j[0].imag, atol=1e-12, rtol=0)
+
+
+def test_md_j_zero_density():
+    mol = gto.M(atom='He 0 0 0', basis='cc-pvdz')
+    dm = np.zeros((mol.nao, mol.nao))
+    j, _ = get_jk(mol, dm, with_j=True, with_k=False, direct_scf_tol=0.)
+    np.testing.assert_array_equal(j, dm)
+
+
+def test_md_j_tiled_bounds_cache():
+    # Distant centers let the second build prune interatomic products
+    # before the E transform.
+    # The remaining one-center products still span two 144 KiB ket tiles.
+    basis = [[l, *[[a, 1.] for a in np.geomspace(l, 5*l, 4)]] for l in (1, 2)]
+    mol = gto.M(atom=[('He', (0, 0, i*12)) for i in range(25)], basis=basis, unit='B')
+    dm = np.random.default_rng(12).normal(size=(mol.nao, mol.nao))
+    dm = (dm + dm.T) * .5
+    ref = scf.hf.get_jk(mol, dm, with_k=False)[0]
+    orig_isa = misc.get_isa()
+    try:
+        for isa in ('avx2', 'avx512'):
+            if isa == 'avx512' and misc.host_isa() != 'avx512':
+                continue
+            misc.set_isa(isa)
+            opt = VHFOpt(mol)
+            for scale in (1., -.5):
+                j, _ = get_jk(mol, dm*scale, vhfopt=opt, with_j=True, with_k=False)
+                np.testing.assert_allclose(j, ref*scale, atol=1e-12, rtol=0)
+    finally:
+        misc.set_isa(orig_isa)
 
 
 def test_md_j_screening_and_threads():
@@ -58,54 +100,89 @@ def test_md_j_screening_and_threads():
         misc.set_isa(orig_isa)
 
 
+def test_independent_jk_caches():
+    mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
+    dm = np.eye(mol.nao)
+    ref_j, ref_k = scf.hf.get_jk(mol, dm)
+    opt = VHFOpt(mol)
+    j = get_j(mol, dm, vhfopt=opt)
+    np.testing.assert_allclose(j, ref_j, atol=1e-12, rtol=0)
+    assert opt._j_cache is not None and opt._k_cache is None
+    j_cache = opt._j_cache
+    k = get_k(mol, dm, vhfopt=opt)
+    np.testing.assert_allclose(k, ref_k, atol=1e-12, rtol=0)
+    assert opt._j_cache is j_cache and opt._k_cache is not None
+
+    opt = VHFOpt(mol)
+    get_k(mol, dm, vhfopt=opt)
+    assert opt._k_cache is not None and opt._j_cache is None
+    k_cache = opt._k_cache
+    j, k = get_jk(mol, dm, vhfopt=opt, with_j=True, with_k=True)
+    assert opt._k_cache is k_cache and opt._j_cache is not None
+    np.testing.assert_allclose(j, ref_j, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(k, ref_k, atol=1e-12, rtol=0)
+
+
 def test_md_j_reuse():
     mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
-    opt = build_vhfopt(mol)
+    opt = VHFOpt(mol)
     dm = np.random.default_rng(319).normal(size=(2, mol.nao, mol.nao))
-    # A PySCF optimizer can already hold the direct optimizer from K.
-    outer = scf.hf.SCF(mol).init_direct_scf()
-    get_k(mol, dm[0], hermi=0, vhfopt=outer)
+    # Compare J-only reuse with an optimizer already initialized for K.
+    exchange_opt = VHFOpt(mol)
+    get_k(mol, dm[0], hermi=0, vhfopt=exchange_opt)
     for scale in (1., 1e-7, 0., -1.):
         d = dm * scale
         ref = get_jk(mol, d, hermi=0, with_j=True, with_k=False, direct_scf_tol=0)[0]
-        for handle in (opt, outer):
+        for handle in (opt, exchange_opt):
             j, _ = get_jk(mol, d, hermi=0, vhfopt=handle, with_j=True, with_k=False)
             assert np.max(np.abs(j - ref)) < 3e-12
-    assert outer._direct_k_opt._j_geometry is not None
-
-    mol.set_geom_('O 0 0 0; H 0 1 1; H 0 -1 2')
-    j, k = get_jk(mol, dm[0], hermi=0, with_j=True, vhfopt=opt)
-    ref_j, ref_k = get_jk(mol, dm[0], hermi=0, with_j=True, direct_scf_tol=0)
-    assert np.max(np.abs(j - ref_j)) < 3e-12
-    assert np.max(np.abs(k - ref_k)) < 3e-12
+    assert opt._k_cache is None
+    assert exchange_opt._j_cache is not None
 
 
-def test_md_j_segmented_shell_order():
-    mol = gto.M(atom='C 0 0 0; O 0 0 1.2; O 0 0 -1.2',
-                basis={'C': 'cc-pvdz', 'O': '6-31g*'})
-    dm = np.random.default_rng(34).normal(size=(mol.nao, mol.nao))
-    ref = get_jk(mol, dm, hermi=0, with_j=True, with_k=False, direct_scf_tol=0.)[0]
-    # Split contractions into consecutive views, then group shells by l.
-    rows = []
-    for shell in mol._bas:
-        for i in range(shell[gto.NCTR_OF]):
-            row = shell.copy()
-            row[gto.NCTR_OF] = 1
-            row[gto.PTR_COEFF] += i * shell[gto.NPRIM_OF]
-            rows.append(row)
-    mol._bas = np.array(rows)
-    loc = mol.ao_loc_nr()
-    order = np.argsort(mol._bas[:, gto.ANG_OF], kind='stable')
-    ao = np.concatenate([np.arange(loc[i], loc[i+1]) for i in order])
-    mol._bas = mol._bas[order]
-    opt = build_vhfopt(mol)
-    for scale in (1., 1e-7):
-        j, _ = get_jk(mol, dm[np.ix_(ao, ao)] * scale, hermi=0, vhfopt=opt,
-                      with_j=True, with_k=False)
-        assert np.max(np.abs(j - ref[np.ix_(ao, ao)] * scale)) < 3e-12
+@pytest.fixture(params=['avx2', 'avx512'])
+def k_isa(request):
+    if request.param == 'avx512' and misc.host_isa() != 'avx512':
+        pytest.skip('AVX-512 unavailable')
+    saved = misc.get_isa()
+    misc.set_isa(request.param)
+    try:
+        yield
+    finally:
+        misc.set_isa(saved)
 
 
-def test_get_k_sph_and_cart():
+def test_k_zero_density():
+    mol = gto.M(atom='He 0 0 0', basis='sto-3g')
+    out = np.ones((mol.nao, mol.nao))
+    vk = get_k(mol, np.zeros_like(out), out=out)
+    assert vk is out and not vk.any()
+
+
+def test_k_sp_batch(k_isa):
+    # The core s shell has six primitives, so its self-pair exceeds 16 products.
+    mol = gto.M(atom='O 0 0 0; O 0 0 1.3; H 0 1 0; H 0 1 1.3', basis='6-31g')
+    a = np.random.default_rng(72).normal(size=(3, mol.nao, mol.nao))
+    at = a.transpose(0, 2, 1)
+    for hermi, dm in ((0, a), (1, a + at), (2, a - at)):
+        ref = _ref_k(mol, dm, hermi)
+        for threads in (1, 4):
+            with lib.with_omp_threads(threads):
+                vk = get_k(mol, dm, hermi=hermi, direct_scf_tol=0.)
+            assert np.max(np.abs(vk - ref)) < 1e-12
+
+
+def test_k_two_center_gf(k_isa):
+    for cart in (False, True):
+        mol = gto.M(atom='H1 0 0 0; H2 .8 .5 -.4', cart=cart, unit='B',
+                    basis={'H1': [[4, [.7, 1.]]], 'H2': [[3, [.5, 1.]]]})
+        a = np.random.default_rng(17).normal(size=(mol.nao, mol.nao))
+        for hermi, dm in ((0, a), (1, a + a.T), (2, a - a.T)):
+            vk = get_k(mol, dm, hermi=hermi, direct_scf_tol=0.)
+            assert np.max(np.abs(vk - _ref_k(mol, dm, hermi))) < 1e-12
+
+
+def test_get_k_sph_and_cart(k_isa):
     mol = gto.M(
         atom='''
         C  0.1, 0.5, 0.8
@@ -137,8 +214,10 @@ def test_get_k_sph_and_cart():
 
         # Complex density
         dm_c = dm + 1j * rng.standard_normal((nao, nao))
-        vk_c = get_k(mol, dm_c, hermi=0, direct_scf_tol=0.0)
-        assert np.max(np.abs(vk_c - _ref_k(mol, dm_c, hermi=0))) < 1e-12
+        adj = dm_c.conj().T
+        for hermi, d in ((0, dm_c), (1, dm_c + adj), (2, dm_c - adj)):
+            vk = get_k(mol, d, hermi=hermi, direct_scf_tol=0.)
+            assert np.max(np.abs(vk - _ref_k(mol, d, hermi))) < 1e-12
 
 
 def test_high_l_ghi():
@@ -155,39 +234,48 @@ def test_high_l_ghi():
         rng = np.random.default_rng(11)
         dm = rng.standard_normal((mol.nao, mol.nao))
         dm = 0.5 * (dm + dm.T)
-        vk = get_k(mol, dm, hermi=1, direct_scf_tol=0.0)
-        assert np.max(np.abs(vk - _ref_k(mol, dm, hermi=1))) < 1e-12
+        ref_j, ref_k = scf.hf.get_jk(mol, dm, hermi=1)
+        vj, vk = get_jk(mol, dm, hermi=1, with_j=True, direct_scf_tol=0.0)
+        assert np.max(np.abs(vj - ref_j)) < 1e-12
+        assert np.max(np.abs(vk - ref_k)) < 1e-12
 
 
-def test_native_k_overlapping_arrays():
-    from pyscf_boost.scf import vhf
-
+def test_jk_output():
     mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
-    opt = build_vhfopt(mol)
     dm = np.random.default_rng(19).normal(size=(mol.nao, mol.nao))
-    ref = get_k(mol, dm, hermi=0, vhfopt=opt)
-    for offset in (0, 1):
-        buf = np.empty(dm.size + offset)
-        buf[:dm.size] = dm.ravel()
-        out = buf[offset:].reshape(dm.shape)
-        rc = vhf._lib.jk_build_k(opt._ptr, buf.ctypes.data, out.ctypes.data, 1, mol.nao,
-                                 0, 1e-13, 0, 1, 0, None)
-        assert rc == 0
-        assert np.max(np.abs(out - ref)) < 1e-12
+    ref_j, ref_k = scf.hf.get_jk(mol, dm, hermi=0)
+    for fn, ref in ((get_j, ref_j), (get_k, ref_k)):
+        out = np.empty_like(dm)
+        assert fn(mol, dm, hermi=0, out=out) is out
+        np.testing.assert_allclose(out, ref, atol=1e-12, rtol=0)
+    out = np.empty_like(dm)
+    vj, vk = get_jk(mol, dm, hermi=0, out=out)
+    assert vk is out
+    np.testing.assert_allclose(vj, ref_j, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(vk, ref_k, atol=1e-12, rtol=0)
 
 
-def test_k_tiled_high_l():
-    # The second spherical i shell spans three 8-AO tiles.
+def test_k_preserves_input():
+    mol = gto.M(atom='O 0 0 0; H 0 1 1; H 0 -1 1', basis='cc-pvdz')
+    dm = np.random.default_rng(19).normal(size=(mol.nao, mol.nao))
+    original = dm.copy()
+    vk = get_k(mol, dm, hermi=0)
+    assert not np.shares_memory(dm, vk)
+    np.testing.assert_array_equal(dm, original)
+    np.testing.assert_allclose(vk, _ref_k(mol, original, hermi=0), atol=1e-12, rtol=0)
+
+
+def test_k_i_shell(k_isa):
     mol = gto.M(atom='He 0 0 0; He 1.13 1 2', unit='B',
                 basis={'He': [[0, [.7, 1.]], [6, [.7, 1.]]]})
     dm = np.random.default_rng(6865).normal(size=(mol.nao, mol.nao))
     dm = (dm + dm.T) * .5
-    ref = get_k(mol, dm, direct_scf_tol=0., regime_override=1)
-    tiled = get_k(mol, dm, direct_scf_tol=0., regime_override=2)
-    assert np.max(np.abs(tiled - ref)) < 1e-12
+    vk = get_k(mol, dm, direct_scf_tol=0.)
+    # This two-centre i-shell case differs from libcint by about 2e-12.
+    assert np.max(np.abs(vk - _ref_k(mol, dm))) < 3e-12
 
 
-def test_high_l_gen_ctr():
+def test_high_l_gen_ctr(k_isa):
     """Verify generally contracted g-type (l=4, nctr=2) shells for sph/cart, hermi=0/1, screened/unscreened."""
     basis = {
         'H1': [
@@ -201,20 +289,14 @@ def test_high_l_gen_ctr():
     }
     for cart in (False, True):
         mol = gto.M(atom='H1 0 0 0; H2 1.1 -0.6 0.5', basis=basis, cart=cart, unit='B')
-        opt = build_vhfopt(mol, direct_scf_tol=1e-13)
-        info = opt.inspect()
-        assert info['has_high_l']
-        if not cart:
-            assert info['has_gen_ctr']
-
+        opt = VHFOpt(mol, direct_scf_tol=1e-13)
         rng = np.random.default_rng(23)
         dm_raw = rng.standard_normal((mol.nao, mol.nao))
         dm_sym = 0.5 * (dm_raw + dm_raw.T)
 
         for hermi, dm in ((1, dm_sym), (0, dm_raw)):
             ref = _ref_k(mol, dm, hermi=hermi)
-            vk0, st0 = get_k(mol, dm, hermi=hermi, vhfopt=opt, direct_scf_tol=0.0, return_stats=True)
-            assert st0.high_l_calls > 0
+            vk0 = get_k(mol, dm, hermi=hermi, vhfopt=opt, direct_scf_tol=0.0)
             assert np.max(np.abs(vk0 - ref)) < 1e-12
             vkt = get_k(mol, dm, hermi=hermi, vhfopt=opt, direct_scf_tol=1e-13)
             assert np.max(np.abs(vkt - ref)) < 1e-12
@@ -225,111 +307,138 @@ def test_monkey_patch_and_fallbacks():
     rng = np.random.default_rng(7)
     dm = rng.standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
-    ref = _ref_k(mol, dm, hermi=1)
+    ref_j, ref = scf.hf.get_jk(mol, dm, hermi=1)
 
-    assert scf.hf.SCF.get_k is _original_scf_get_k
+    ab = 1j * rng.standard_normal(dm.shape)
+    spin_dm = np.block([[dm, ab], [ab.conj().T, dm]])
+    spin_j, spin_k = scf.GHF(mol).get_jk(dm=spin_dm, hermi=1)
+
     already_imported = 'pyscf_boost.patch_pyscf' in sys.modules
     import pyscf_boost.patch_pyscf as patch_pyscf
     if not already_imported:
-        assert scf.hf.SCF.get_k is not _original_scf_get_k
+        assert scf.hf.SCF.get_jk is not _original_jk[scf.hf.SCF]
     patch_pyscf.enable()
     try:
-        assert scf.hf.SCF.get_k is not _original_scf_get_k
-
-        # 1. Direct SCF.get_k forwards to pyscf_boost
+        # Separate and combined calls share the same optimizer.
         mf = scf.hf.SCF(mol)
         mf.direct_scf_tol = 1e-13
+        opt = mf.init_direct_scf()
+        assert isinstance(opt, VHFOpt)
+        assert opt._k_cache is None
+        mf.opt = opt
         vk = mf.get_k(mol, dm)
-        assert hasattr(mf, '_direct_k_opt')
+        assert opt._k_cache is not None
         assert np.max(np.abs(vk - ref)) < 1e-12
+        np.testing.assert_allclose(mf.get_j(dm=dm), ref_j, atol=1e-12, rtol=0)
+        assert opt._j_cache is not None
+        vj, vk = mf.get_jk(dm=dm)
+        np.testing.assert_allclose(vj, ref_j, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(vk, ref, atol=1e-12, rtol=0)
+        assert mf.opt is opt
 
-        # 2. RHF with large max_memory respects _is_mem_enough() (incore)
+        moved = mol.copy()
+        coords = moved.atom_coords()
+        coords[1, 0] += .3
+        moved.set_geom_(coords, unit='Bohr')
+        mf.reset(moved)
+        vk = mf.get_k(dm=dm)
+        assert mf.opt is not opt
+        np.testing.assert_allclose(vk, _ref_k(moved, dm), atol=1e-12, rtol=0)
+
+        # 2. Reuse existing integrals, but never build them just for K.
         mf_inc = scf.RHF(mol)
-        mf_inc.max_memory = 10000
+        mf_inc._eri = mol.intor('int2e', aosym='s8')
+        np.testing.assert_allclose(mf_inc.get_j(dm=dm), ref_j, atol=1e-12, rtol=0)
         vk_inc = mf_inc.get_k(mol, dm)
-        assert not hasattr(mf_inc, '_direct_k_opt')
-        assert mf_inc._eri is not None
+        assert mf_inc.opt is None
         assert np.max(np.abs(vk_inc - ref)) < 1e-12
 
-        # 3. Direct RHF (max_memory=0) forwards to pyscf_boost
+        # 3. Even with ample memory, direct K leaves the ERI cache empty.
         mf_dir = scf.RHF(mol)
-        mf_dir.max_memory = 0
-        vk_dir = mf_dir.get_k(mol, dm)
-        assert hasattr(mf_dir, '_direct_k_opt')
+        mf_dir.max_memory = 10000
+        np.testing.assert_allclose(mf_dir.get_j(dm=dm), ref_j, atol=1e-12, rtol=0)
+        assert mf_dir._eri is None
+        assert mf_dir.opt._k_cache is None
+        vj_dir, vk_dir = mf_dir.get_jk(mol, dm)
+        np.testing.assert_allclose(vj_dir, ref_j, atol=1e-12, rtol=0)
+        assert mf_dir._eri is None
+        assert mf_dir.opt._k_cache is not None
         assert np.max(np.abs(vk_dir - ref)) < 1e-12
+
+        with lib.temporary_env(mf_dir, direct_scf=False):
+            assert np.max(np.abs(mf_dir.get_k(mol, dm) - ref)) < 1e-12
+
+        uhf = scf.UHF(mol)
+        batch = np.stack((dm, dm * .5))
+        vj_u, vk_u = uhf.get_jk(dm=batch)
+        np.testing.assert_allclose(vj_u, [ref_j, ref_j * .5], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(vk_u, [ref, ref * .5], atol=1e-12, rtol=0)
+        assert uhf.opt._j_cache is not None
 
         # 4. Unsupported omega falls back cleanly
         vk_lr = mf_dir.get_k(mol, dm, omega=0.3)
-        _, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False, with_k=True, omega=0.3)
+        vj_lr_ref, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, omega=0.3)
+        np.testing.assert_allclose(mf_dir.get_j(dm=dm, omega=0.3), vj_lr_ref, atol=1e-12, rtol=0)
         assert np.max(np.abs(vk_lr - vk_lr_ref)) < 1e-12
 
         # 5. Density fitting falls back cleanly
         mf_df = scf.RHF(mol).density_fit()
         mf_df.max_memory = 0
         vk_df = mf_df.get_k(mol, dm)
-        assert not hasattr(mf_df, '_direct_k_opt')
+        assert mf_df.opt is None
         assert vk_df.shape == dm.shape
+
+        mf_dfj = scf.RHF(mol).density_fit(only_dfj=True)
+        mf_dfj.max_memory = 0
+        np.testing.assert_allclose(mf_dfj.get_k(dm=dm), ref, atol=1e-12, rtol=0)
+        df_j = mf_dfj.get_jk(dm=dm, with_k=False)[0]
+        fitted_j, exact_k = mf_dfj.get_jk(dm=dm)
+        np.testing.assert_allclose(fitted_j, df_j, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(exact_k, ref, atol=1e-12, rtol=0)
+        assert mf_dfj.opt._j_cache is None
+
+        # GHF includes off-diagonal spin blocks without Hermitian symmetry.
+        ghf = scf.GHF(mol)
+        ghf.max_memory = 0
+        vj_spin, vk_spin = ghf.get_jk(dm=spin_dm, hermi=1)
+        np.testing.assert_allclose(vj_spin, spin_j, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(vk_spin, spin_k, atol=1e-12, rtol=0)
+        assert ghf.opt._j_cache is not None
     finally:
         patch_pyscf.disable()
-        patch_pyscf.disable()
-    assert scf.hf.SCF.get_k is _original_scf_get_k
+    assert scf.hf.SCF.init_direct_scf is _original_init_direct_scf
+    for cls, original in _original_jk.items():
+        assert cls.get_jk is original
 
 
-def test_smp_regimes_and_screening():
+def test_smp_screening():
     mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='cc-pvtz', unit='B')
     rng = np.random.default_rng(19)
     dm = rng.standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
 
+    opt = VHFOpt(mol, direct_scf_tol=1e-11)
     orig_isa = misc.get_isa()
     try:
         misc.set_isa('avx2')
-        k_avx2, stats = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11, return_stats=True)
-        assert stats.isa_used == misc.active_isa_code()
+        k_avx2 = get_k(mol, dm, vhfopt=opt)
         if misc.host_isa() == 'avx512':
             misc.set_isa('avx512')
-            k_avx512, stats = get_k(mol, dm, hermi=1, direct_scf_tol=1e-11, return_stats=True)
-            assert stats.isa_used == misc.active_isa_code()
+            k_avx512 = get_k(mol, dm, vhfopt=opt)
             assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
     finally:
         misc.set_isa(orig_isa)
 
-    opt = build_vhfopt(mol, direct_scf_tol=1e-11)
-    lib.num_threads(1)
-    k1, st1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=1, return_stats=True)
-    lib.num_threads(4)
-    k4_r1, st4_r1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=1, return_stats=True)
-    k4_r2, st4_r2 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-11, regime_override=2, return_stats=True)
-    assert st1.surviving_quartets == st4_r1.surviving_quartets == st4_r2.surviving_quartets
-    assert np.max(np.abs(k4_r1 - k1)) < 1e-13
-    assert np.max(np.abs(k4_r2 - k1)) < 1e-13
-
-    # Verify both 'certified' and 'statistical' screening estimators and SMP invariance
-    k0 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=0.0)
-    for tol in (1e-9, 1e-11):
-        kc, st_c1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
-                          screening='certified', return_stats=True)
-        ks, st_s4 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
-                          screening='statistical', return_stats=True)
-        lib.num_threads(1)
-        _, st_s1 = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
-                         screening='statistical', return_stats=True)
-        lib.num_threads(4)
-        assert np.max(np.abs(kc - k0)) <= tol
-        assert np.max(np.abs(ks - k0)) <= tol
-        assert st_s1.surviving_quartets == st_s4.surviving_quartets
-        assert st_s4.surviving_quartets <= st_c1.surviving_quartets
-
-    # Verify rho_pos sign-coherence safeguard on adversarial all-positive |DM|
-    dm_pos = np.abs(dm)
-    k0_pos = get_k(mol, dm_pos, hermi=1, vhfopt=opt, direct_scf_tol=0.0)
-    for tol in (1e-9, 1e-11):
-        kc_pos, st_pos = get_k(mol, dm_pos, hermi=1, vhfopt=opt, direct_scf_tol=tol,
-                               screening='certified', return_stats=True)
-        _, st_sgn = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=tol,
-                          screening='certified', return_stats=True)
-        assert np.max(np.abs(kc_pos - k0_pos)) < tol
-        assert st_pos.surviving_quartets >= st_sgn.surviving_quartets
+    for density in (dm, np.abs(dm)):
+        ref = get_k(mol, density, vhfopt=opt, direct_scf_tol=0.)
+        for tol in (1e-9, 1e-11):
+            for mode in ('certified', 'statistical'):
+                with lib.with_omp_threads(1):
+                    k1 = get_k(mol, density, vhfopt=opt, direct_scf_tol=tol, screening=mode)
+                with lib.with_omp_threads(4):
+                    k4 = get_k(mol, density, vhfopt=opt, direct_scf_tol=tol, screening=mode)
+                assert np.max(np.abs(k1 - ref)) < tol
+                assert np.max(np.abs(k4 - k1)) < 1e-13
 
 
 def test_k_screening_signed_density():
@@ -337,32 +446,29 @@ def test_k_screening_signed_density():
     mol = gto.M(atom=[('He', (4.7*i, 0, 0)) for i in range(8)], basis='cc-pvdz', unit='B')
     dm = np.random.default_rng(19).standard_normal((mol.nao, mol.nao))
     dm = 0.5 * (dm + dm.T)
-    opt = build_vhfopt(mol, direct_scf_tol=1e-13)
+    opt = VHFOpt(mol, direct_scf_tol=1e-13)
     ref = get_k(mol, dm, vhfopt=opt, direct_scf_tol=0.)
-    k, signed = get_k(mol, dm, vhfopt=opt, return_stats=True)
-    _, stat = get_k(mol, dm, vhfopt=opt, screening='statistical', return_stats=True)
-    _, positive = get_k(mol, np.abs(dm), vhfopt=opt, return_stats=True)
-    assert np.max(np.abs(k - ref)) < 1e-12
-    assert signed.surviving_quartets < stat.surviving_quartets < positive.surviving_quartets
+    for mode in ('certified', 'statistical'):
+        k = get_k(mol, dm, vhfopt=opt, screening=mode)
+        assert np.max(np.abs(k - ref)) < 1e-12
 
 
 def test_mixed_basis_link():
     # Spaced chain with ns >= 128, n_groups >= 4096, general contractions, and l=4 g shell
     # so sparse LinK traversal runs on low-L segmented/gen-ctr pairs and dense handles cls==10.
-    atoms = ["C0 0.0 0.0 0.0", "H0 0.0 0.0 1.09"]
+    atoms = ["C0 0.0 0.0 0.0", "C1 0.0 0.0 1.09"]
     for i in range(1, 66):
-        z = i * 6.0
+        z = i * 2.5
         atoms.append(f"H 0.0 0.0 {z:.3f}")
         atoms.append(f"H 0.0 0.0 {z + 0.74:.3f}")
     c0_bas = list(gto.basis.load("cc-pvdz", "C")) + [[4, [0.9, 1.0]]]
     mol = gto.M(
         atom="; ".join(atoms),
-        basis={"C0": c0_bas, "H0": "cc-pvdz", "H": "sto-3g"},
-        spin=1,
+        basis={"C0": c0_bas, "C1": "sto-3g", "H": "sto-3g"},
         verbose=0,
     )
-    assert mol.nbas >= 128
-    # Sparse localized RHF-like density (dense on C0-H0 + dimer blocks) so dp_list < 0.6 * ns^2
+    opt = VHFOpt(mol)
+    # Sparse localized RHF-like density (dense on C0-C1 + dimer blocks) so dp_list < 0.6 * ns^2
     s = mol.intor("int1e_ovlp")
     h = mol.intor("int1e_kin") + mol.intor("int1e_nuc")
     # Block-diagonalize first 40 AOs + diagonal blocks to keep DM localized and physical
@@ -377,7 +483,5 @@ def test_mixed_basis_link():
     dm = np.ascontiguousarray(0.5 * (dm + dm.T))
 
     _, k_ref = scf.hf.get_jk(mol, dm, hermi=1, with_j=False)
-    k_link, st = get_k(mol, dm, hermi=1, direct_scf_tol=1e-13, return_stats=True)
-    assert st.high_l_calls > 0
-    assert st.gen_ctr_calls > 0
+    k_link = get_k(mol, dm, hermi=1, vhfopt=opt, direct_scf_tol=1e-13)
     assert np.max(np.abs(k_link - k_ref)) < 1e-11

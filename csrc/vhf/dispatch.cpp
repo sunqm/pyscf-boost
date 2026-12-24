@@ -1,7 +1,7 @@
-// Baseline x86-64 CPUID dispatcher & C ABI entry points.
-// Compiled WITHOUT -mavx2 or -mavx512f so module load never SIGILLs on any x86-64 host.
+// The common library resolves the ISA at import. Keep the Python entry
+// points at baseline ISA so only the selected kernel needs its extensions.
 #include "../common/cpu_isa.h"
-#include "jk_data.h"
+#include "md.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define JK_EXPORT __attribute__((visibility("default")))
@@ -11,62 +11,47 @@
 
 extern "C" {
 
-using BuildJ = int(double*, double*, int*, double*, double, int*, int, double*, int,
-                   jk::DirectJKOpt*);
+JK_EXPORT md::JCache* jk_create_j_cache() {
+    return new (std::nothrow) md::JCache;
+}
+
+JK_EXPORT void jk_destroy_j_cache(md::JCache* cache) {
+    delete cache;
+}
+
+using BuildJ = int(double*, double*, int*, double*, double, int*, int, double*,
+                   md::JCache*);
 BuildJ md_build_j_avx2, md_build_j_avx512;
 
+// One real symmetric Cartesian density per call. Accumulate into a zeroed
+// shell triangle. Python handles the AO transformation and symmetrization.
 JK_EXPORT int jk_build_j(double* vj, double* dm, int* ao_loc, double* c2s_norm,
-                         double tol, int* bas, int nbas, double* env, int nthreads,
-                         jk::DirectJKOpt* opt) {
+                         double tol, int* bas, int nbas, double* env,
+                         md::JCache* cache) {
     const int isa = boost_get_isa();
     auto build = isa == 2 ? md_build_j_avx512 : md_build_j_avx2;
-    return build(vj, dm, ao_loc, c2s_norm, tol, bas, nbas, env, nthreads, opt);
+    return build(vj, dm, ao_loc, c2s_norm, tol, bas, nbas, env, cache);
 }
 
-JK_EXPORT void* jk_create_vhfopt(int natm, const int* atm, int nbas, const int* bas,
-                                 int nenv, const double* env, int cart,
-                                 size_t l2_bytes_override, int enable_sp_fusion,
-                                 int enable_spatial_sort) {
-    const int isa = boost_get_isa();
-    size_t l2_bytes = l2_bytes_override;
-    if (l2_bytes == 0) {
-        l2_bytes = (isa == 2) ? (1024u * 1024u) : (256u * 1024u);
-    }
-    return jk::prepare_vhfopt(natm, atm, nbas, bas, nenv, env, cart != 0,
-                              l2_bytes, enable_sp_fusion != 0, enable_spatial_sort != 0);
+JK_EXPORT jk::KCache* jk_create_k_cache(int natm, const int* atm, int nbas, const int* bas,
+                                            const double* env, int cart) {
+    // Model the cache available to one dense AO matrix. prepare_k_cache
+    // switches to spatial ordering above this size. These are tuning
+    // assumptions for the two builds, independent of actual cache size.
+    const size_t l2_bytes = boost_get_isa() == 2 ? 1024u * 1024u : 256u * 1024u;
+    return jk::prepare_k_cache(natm, atm, nbas, bas, env, cart != 0, l2_bytes);
 }
 
-JK_EXPORT void jk_destroy_vhfopt(void* opt) {
-    jk::destroy_vhfopt(static_cast<jk::DirectJKOpt*>(opt));
+JK_EXPORT void jk_destroy_k_cache(jk::KCache* opt) {
+    delete opt;
 }
 
-JK_EXPORT void jk_inspect_vhfopt(void* opt_ptr, int* out_nshells, int* out_ngroups,
-                                 int* out_nao, int* out_has_gen_ctr, int* out_has_high_l,
-                                 double* out_m_contrib, double* out_max_bound) {
-    auto* opt = static_cast<jk::DirectJKOpt*>(opt_ptr);
-    if (!opt) return;
-    if (out_nshells) *out_nshells = opt->nshells;
-    if (out_ngroups) *out_ngroups = opt->n_groups;
-    if (out_nao) *out_nao = opt->nao;
-    if (out_has_gen_ctr) *out_has_gen_ctr = opt->has_gen_ctr ? 1 : 0;
-    if (out_has_high_l) *out_has_high_l = opt->has_high_l ? 1 : 0;
-    if (out_m_contrib) *out_m_contrib = opt->M_contrib;
-    if (out_max_bound) *out_max_bound = opt->q_global_max;
-}
-
-JK_EXPORT int jk_build_k(void* opt_ptr, const double* dm, double* vk,
-                         int n_dm, int nao, int hermi, double tol, int screening_mode,
-                         int nthreads, int regime_override,
-                         jk::JKStats* stats) {
-    auto* opt = static_cast<jk::DirectJKOpt*>(opt_ptr);
-    if (!opt) return -1;
-    const int isa = boost_get_isa();
-    if (isa == 2) {
-        return jk::run_build_k_avx512(*opt, dm, vk, n_dm, nao, hermi, tol, screening_mode,
-                                      nthreads, regime_override, stats);
-    }
-    return jk::run_build_k_avx2(*opt, dm, vk, n_dm, nao, hermi, tol, screening_mode,
-                                nthreads, regime_override, stats);
+// dm and vk are disjoint C-order [n_dm, nao, nao] arrays in PySCF order.
+// The driver uses vk for the reordered density until the final reduction.
+JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
+                          int n_dm, int hermi, double tol, int use_statistical_screening) {
+    auto build = boost_get_isa() == 2 ? jk_avx512::build_k : jk_avx2::build_k;
+    build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening);
 }
 
 } // extern "C"

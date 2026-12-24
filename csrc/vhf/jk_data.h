@@ -1,21 +1,18 @@
 // Core ISA-independent data structures, C ABI, and shared helper declarations.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <vector>
 #include <memory>
 
-namespace md { struct Geometry; }
-
 namespace jk {
 
 constexpr int kMaxL = 6;
 constexpr int kMaxNcart = 28; // (6+1)*(6+2)/2
-constexpr int kMaxNsph = 13;  // 2*6+1
 constexpr int kNumPairClasses = 11; // 0..9 for 0<=lb<=la<=3 (la*(la+1)/2+lb), 10 for max(la,lb)>=4
-constexpr int kNumCanonClasses = 55;
 constexpr double kSqrt2Pi52 = 5.9149671727956128788;  // sqrt(2 * pi^(5/2))
 constexpr double k2Pi52 = 34.986836655249724970;      // 2 * pi^(5/2)
 constexpr double kSpFac0 = 0.28209479177387814347;    // sqrt(1 / (4*pi))
@@ -24,14 +21,18 @@ constexpr double kSpFac1 = 0.48860251190291992159;    // sqrt(3 / (4*pi))
 static inline constexpr int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 static inline constexpr int nsph(int l) { return 2 * l + 1; }
 
-// Canonical class ID for l <= 3 (55 classes: la>=lb, lc>=ld, (la+lb,la) >= (lc+ld,lc))
+// Order each pair by decreasing l, then require (la,lb) >= (lc,ld)
+// lexicographically. The ten s through f pair classes give 10*11/2
+// distinct quartets. Class 10 goes through the separate high-l driver.
 extern const int8_t kClassIdTable[4][4][4][4];
 extern const uint8_t kClassL[55][4];
 extern const uint16_t kClassNeNf[55];
-extern const uint16_t kClassNe[55];
 extern const uint16_t kClassNf[55];
 extern const uint16_t kClassNabcd[55];
 
+// A group shares primitive pair geometry across nm contracted shell pairs.
+// Screening can reject the whole group before fetching member weights.
+// prim_off and suf_off index the primitive and suffix-bound streams.
 struct alignas(32) GroupHot {
     double shell_bound;
     uint32_t prim_off;
@@ -58,15 +59,11 @@ struct MemberWeight {
 };
 
 struct ShellInfo {
-    int32_t atom_id;
     int32_t l;
-    int32_t orig_ao_off;
-    int32_t int_ao_off;
-    int32_t nao; // ncart(l) if cart else nsph(l)
     double coord[3];
 };
 
-// Shared-exponent sp sibling metadata (Stage F §9.1)
+// Shared-exponent sp sibling metadata
 struct SpSibling {
     int32_t g1;        // min(g_s, g_p)
     uint8_t role;      // 0: none, 1: SKIP_BRA (g1), 2: HEAD (g2)
@@ -93,17 +90,16 @@ struct ShellQEdge {
 };
 static_assert(sizeof(ShellQEdge) == 16, "ShellQEdge must be 16 bytes");
 
-struct DirectJKOpt {
-    int32_t natm = 0;
+struct KCache {
     int32_t nshells = 0;
     int32_t nao = 0;
     int32_t n_groups = 0;
+    // Thread-local contraction tables can outlive the optimizer. An address
+    // could be reused for a different basis with the same group count.
     uint64_t opt_id = 0;
     bool cart = false;
     bool has_high_l = false;
     bool has_gen_ctr = false;
-    bool sp_fusion_enabled = false;
-    bool spatial_sort_enabled = false;
     double M_contrib = 2.0;
 
     std::vector<ShellInfo> shells;
@@ -113,14 +109,15 @@ struct DirectJKOpt {
 
     std::vector<GroupHot> groups_hot;
     int32_t cls_off[kNumPairClasses + 1] = {};
-    std::vector<uint8_t> group_cls;
     std::vector<double> cls_suf_max_b;
     // Per-group centers (A, B) and AB = A - B for member 0 (all members share atom_a, atom_b)
     std::vector<double> group_coord_a; // [n_groups * 3]
     std::vector<double> group_coord_b; // [n_groups * 3]
     std::vector<double> group_ab;      // [n_groups * 3]
 
-    // 5 hot SoA primitive-pair streams (40 B/pair) + flat_h2p (0.5/p) + 64B cache-line PrimVec64
+    // The flat streams support contiguous SIMD loads across primitive
+    // pairs. PrimVec64 keeps the fields of one indexed pair together
+    // when SIMD lanes select unrelated pairs. flat_h2p holds 0.5/p.
     std::vector<double> flat_p;
     std::vector<double> flat_px;
     std::vector<double> flat_py;
@@ -155,17 +152,12 @@ struct DirectJKOpt {
     // Precomputed inward-rounded 1/n for primitive trimming
     std::vector<double> inv_int_inward;
 
-    // Stage F §9.1 shared-exponent sp fusion arrays
+    // Shared-exponent sp fusion arrays
     std::vector<SpSibling> sp_sib;
     std::vector<double> sp_p, sp_h2p, sp_px, sp_py, sp_pz;
     std::vector<double> sp_gs, sp_gp;
     std::vector<double> sp_bs, sp_bp;
     std::vector<double> sp_sufs, sp_sufp;
-    std::vector<double> sp_coord_sp; // [n_sp_pairs * 3] (or indexed by group)
-    std::vector<double> sp_coord_x;
-
-    // Filled lazily by the first J build. Exchange-only callers skip it.
-    std::shared_ptr<const md::Geometry> j_geometry;
 };
 
 struct alignas(64) PaddedLock {
@@ -182,44 +174,26 @@ struct alignas(64) PaddedLock {
     }
 };
 
-struct JKStats {
-    uint64_t surviving_quartets;
-    uint64_t q1_flushes;
-    uint64_t seg_flushes;
-    uint64_t tail_flushes;
-    uint64_t sp_flushes;
-    uint64_t high_l_calls;
-    uint64_t gen_ctr_calls;
-    int32_t regime_used;
-    int32_t isa_used;
+// Cartesian components for orders 0 through 12.
+struct CartList {
+    uint8_t lx[91], ly[91], lz[91];
+    int8_t idx[13][13]; // idx[lx][ly] for fixed l
 };
-
-// Solid harmonics C^{(l)} for l = 2..6 (with sph_fac(l) already folded into c_rad)
-struct SolidHarmonicEntry {
-    uint8_t cart_idx;
-    uint8_t sph_idx;
-    double coeff;
-};
+const std::array<CartList, 13>& get_cart_lists();
 
 struct SolidHarmonicsTable {
-    double mat[7][28][13]; // mat[l][cart][sph]
-    std::vector<SolidHarmonicEntry> nz[7];
     // For each (l, sph_idx), sparse list of (cart_idx, coeff)
     std::vector<std::pair<uint8_t, double>> by_sph[7][13];
 };
 
 const SolidHarmonicsTable& get_solid_harmonics();
 
-// Shared AVX2 helpers defined in driver_common.cpp / generated/hrr_sph.cpp / generated/k_contract_sph.cpp
-DirectJKOpt* prepare_vhfopt(int natm, const int* atm, int nbas, const int* bas,
-                            int nenv, const double* env, bool cart,
-                            size_t l2_bytes, bool enable_sp_fusion, bool enable_spatial_sort);
-void destroy_vhfopt(DirectJKOpt* opt);
+// Shared AVX2 helpers defined in driver_common.cpp and hrr_sph.cpp
+KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
+                            const double* env, bool cart, size_t l2_bytes);
 
 void pair_hrr_general(int la, int lb, int n_cols, const double* AB,
                       const double* in_e, double* out_ab);
-void cart_to_sph_general(int l, int n_outer, int n_inner,
-                         const double* in_cart, double* out_sph);
 
 // General K contraction (handles cart, l >= 4, diag coincidences, hermi != 1, n_dm > 2)
 void contract_k_general(const double* __restrict__ eri,
@@ -249,38 +223,29 @@ using HrrSphFn = void (*)(const double* __restrict__ e0f0,
 using AbcdToSphFn = void (*)(const double* __restrict__ abcd,
                              double* __restrict__ sph_out,
                              double* __restrict__ scratch);
-using ContractKSphFn = void (*)(const double* __restrict__ eri,
-                                const double* __restrict__ D_int,
-                                double* __restrict__ K_out,
-                                int nao, int n_dm, int hermi,
-                                int oi, int oj, int ok, int ol,
-                                bool diag_ab, bool diag_cd, bool diag_abcd);
 
 extern const HrrSphFn kHrrSphTable[55];
 extern const AbcdToSphFn kAbcdToSphTable[55];
-extern const ContractKSphFn kContractKSphTable[55];
 
 // Entry / exit shared helpers in driver_common.cpp
-void gather_dm_and_norms(const DirectJKOpt& opt, const double* dm, int n_dm, int hermi, int nthreads,
+void gather_dm_and_norms(const KCache& opt, const double* dm, int n_dm, int hermi, int nthreads,
                          double* D_int, std::vector<double>& d_frob,
                          double& max_norm, double& rho_pos);
 
-void calibrate_screening_quotas(const DirectJKOpt& opt, const std::vector<double>& d_sym,
-                                double max_d, double tol, int screening_mode, double rho_pos,
+void calibrate_screening_quotas(const KCache& opt, const std::vector<double>& d_sym,
+                                double max_d, double tol, int use_statistical_screening, double rho_pos,
                                 int nthreads, double& group_quota_out, double& prim_quota_out);
 
-void finalize_k_regime1(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,
+void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
                         std::vector<double*>& K_tls_ptrs, double* vk_out);
 
-void finalize_k_regime2(const DirectJKOpt& opt, int n_dm, int hermi, int nthreads,
+void finalize_k_regime2(const KCache& opt, int n_dm, int hermi, int nthreads,
                         double* K_global, double* vk_out);
 
-// Backend entry points (defined in driver_avx2.cpp and driver_avx512.cpp)
-int run_build_k_avx2(const DirectJKOpt& opt, const double* dm, double* vk,
-                     int n_dm, int nao, int hermi, double tol, int screening_mode,
-                     int nthreads, int regime_override, JKStats* stats);
-int run_build_k_avx512(const DirectJKOpt& opt, const double* dm, double* vk,
-                       int n_dm, int nao, int hermi, double tol, int screening_mode,
-                       int nthreads, int regime_override, JKStats* stats);
+using BuildK = void(const KCache& opt, const double* dm, double* vk,
+                    int n_dm, int hermi, double tol, int use_statistical_screening);
 
 } // namespace jk
+
+namespace jk_avx2 { jk::BuildK build_k; }
+namespace jk_avx512 { jk::BuildK build_k; }

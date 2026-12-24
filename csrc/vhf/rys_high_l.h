@@ -249,35 +249,7 @@ static inline void hl_c2s_axis(int l, int n_outer, int n_inner,
     }
 }
 
-// Precomputed Cartesian lists & CSR (ey, ez) grouping for [e, 0] (la <= |e| <= la+lb)
-struct HlCartList {
-    uint8_t lx[91], ly[91], lz[91];
-    int8_t idx[13][13];
-};
-
-static inline const std::array<HlCartList, 13>& get_hl_carts() {
-    static const std::array<HlCartList, 13> arr = []() {
-        std::array<HlCartList, 13> a{};
-        for (int l = 0; l <= 12; ++l) {
-            for (int x = 0; x <= 12; ++x)
-                for (int y = 0; y <= 12; ++y)
-                    a[l].idx[x][y] = -1;
-            int cnt = 0;
-            for (int x = l; x >= 0; --x) {
-                for (int y = l - x; y >= 0; --y) {
-                    a[l].lx[cnt] = uint8_t(x);
-                    a[l].ly[cnt] = uint8_t(y);
-                    a[l].lz[cnt] = uint8_t(l - x - y);
-                    a[l].idx[x][y] = int8_t(cnt);
-                    ++cnt;
-                }
-            }
-        }
-        return a;
-    }();
-    return arr;
-}
-
+// CSR (ey, ez) grouping for [e, 0] (la <= |e| <= la+lb)
 struct EyzGroup {
     uint8_t y, z, cnt;
     uint8_t x[7];
@@ -293,7 +265,7 @@ struct PairEyzPlan {
 static inline const PairEyzPlan& get_eyz_plan(int la, int lb) {
     static const auto plans = []() {
         std::array<std::array<PairEyzPlan, 7>, 7> p{};
-        const auto& carts = get_hl_carts();
+        const auto& carts = jk::get_cart_lists();
         for (int a = 0; a <= 6; ++a) {
             for (int b = 0; b <= a; ++b) {
                 auto& pl = p[a][b];
@@ -341,7 +313,7 @@ static inline void hl_pair_hrr(int la, int lb, int n_cols, const double* AB,
         std::memcpy(out_ab, in_e, size_t(jk::ncart(la)) * n_cols * sizeof(double));
         return;
     }
-    const auto& carts = get_hl_carts();
+    const auto& carts = jk::get_cart_lists();
     const int Lmax = la + lb;
     int cur_off[14];
     int tot = 0;
@@ -498,6 +470,7 @@ static inline void compute_1d_rys_vrr_vec(
     const Vec vx = v_mul(rho, d2);
     const Vec vws = v_mul(raw_g, inv_sqrt);
 
+    // Nr = floor((la+lb+lc+ld)/2) + 1. Four i shells need 13 roots.
     Vec R[13], W[13];
     eval_rys_vec_dyn(Nr, vx, vws, R, W);
 
@@ -835,7 +808,7 @@ static void hl_drain_q1_buckets(
 
 template <typename ContractFn, typename ContractStripFn>
 static void rys_eval_high_l(
-    const jk::DirectJKOpt& opt, int ig, int jg, double rem_m,
+    const jk::KCache& opt, int ig, int jg, double rem_m,
     HighLScratch& sc, ContractFn&& contract_full, ContractStripFn&& contract_strip) {
 
     const auto& gh_i = opt.groups_hot[ig];
@@ -946,48 +919,20 @@ static void rys_eval_high_l(
     // Transform [ne, nf] -> final spherical [nsab, nscd] (or Cartesian [nab, ncd])
     // All HRR and C2S passes run vectorized along the inner dimension.
     auto finish_e0f0_to_target = [&](const double* e0f0_src, double* dst_out) {
-        const int bra_out = opt.cart ? nab : nsab;
-        const int ket_out = opt.cart ? ncd : nscd;
-        const bool ket_triv = opt.cart ? (ld == 0) : (lc <= 1 && ld == 0);
-        if (ket_triv) {
-            // [ne, nf] -> [bra_out, nf] directly into dst_out (nf == ket_out)
-            hl_pair_hrr_c2s(la, lb, nf, AB, opt.cart, e0f0_src, dst_out,
-                            sc.hrr_b0, sc.hrr_b1, sc.work_a);
-            return;
-        }
-        const size_t sz_bra_nf = size_t(bra_out) * nf;
-        const size_t sz_ket_bra = size_t(ket_out) * bra_out;
-        if (sc.work_a.size() < std::max(sz_bra_nf, sz_ket_bra))
-            sc.work_a.resize(std::max(sz_bra_nf, sz_ket_bra));
-        if (sc.work_b.size() < std::max(sz_bra_nf, sz_ket_bra))
-            sc.work_b.resize(std::max(sz_bra_nf, sz_ket_bra));
-
-        // Step 1: Bra HRR + C2S: [ne, nf] -> work_a[bra_out, nf]
-        // (use hrr_b0/hrr_b1/canon_sph as temp; canon_sph >= max(nab*nf) is ensured via e0f0_dbl or separate tmp)
-        // Use sc.work_b as tmp_c2s so work_a is cleanly written
-        hl_pair_hrr_c2s(la, lb, nf, AB, opt.cart, e0f0_src, sc.work_a.data(),
-                        sc.hrr_b0, sc.hrr_b1, sc.work_b);
-        // Step 2: Transpose work_a[bra_out, nf] -> work_b[nf, bra_out]
-        if (sc.work_b.size() < sz_bra_nf) sc.work_b.resize(sz_bra_nf);
-        hl_transpose_2d(bra_out, nf, sc.work_a.data(), sc.work_b.data());
-        // Step 3: Ket HRR + C2S: work_b[nf, bra_out] -> work_a[ket_out, bra_out]
-        // Use sc.hrr_b0/hrr_b1 and ensure a non-aliasing tmp (sc.e0f0_dbl or scratch)
-        std::vector<double>& ktmp = (e0f0_src != sc.e0f0_dbl.data()) ? sc.e0f0_dbl : sc.row_lanes;
-        hl_pair_hrr_c2s(lc, ld, bra_out, CD, opt.cart, sc.work_b.data(), sc.work_a.data(),
-                        sc.hrr_b0, sc.hrr_b1, ktmp);
-        // Step 4: Transpose work_a[ket_out, bra_out] -> dst_out[bra_out, ket_out]
-        hl_transpose_2d(ket_out, bra_out, sc.work_a.data(), dst_out);
+        hl_finish_e0f0_to_target(la, lb, lc, ld, nf, opt.cart, AB, CD, e0f0_src, dst_out, sc);
     };
 
-    // Numerically safe hybrid dispatch:
-    //   - CSR [e,0|f,0] + 3D HRR when (lb <= 2 || AB == 0) && (ld <= 2 || CD == 0) (95%+ of quartets, <= 1e-13 err)
-    //   - W-wide SIMD 1D-HRR + flat-table vectorized C2S for two-center lb >= 3 or ld >= 3 (avoids |AB|^3..6 cancellation)
+    // Forming [e,0|f,0] first saves work, but transferring three or
+    // more powers between distinct centers can cause cancellation in
+    // the contracted 3D recurrence. In that case apply HRR separately
+    // on each axis before summing roots. Coincident centers have no
+    // displacement terms, so they can use the cheaper path at any l.
     const bool ab_zero = (AB[0] == 0.0 && AB[1] == 0.0 && AB[2] == 0.0);
     const bool cd_zero = (CD[0] == 0.0 && CD[1] == 0.0 && CD[2] == 0.0);
     const bool use_e0f0 = ((lb <= 2 || ab_zero) && (ld <= 2 || cd_zero));
 
     if (!use_e0f0) {
-        const auto& carts = get_hl_carts();
+        const auto& carts = jk::get_cart_lists();
         const int ncd_pad = (ncd + 7) & ~7;
         const int str_d = Nr;
         const int str_c = (ld + 1) * str_d;
@@ -996,6 +941,7 @@ static void rys_eval_high_l(
         const int tot_ax = (la + 1) * str_a;
         if (sc.I1d_vec.size() < size_t(3) * tot_ax) sc.I1d_vec.resize(size_t(3) * tot_ax);
 
+        // At most 28*28 Cartesian component pairs for two i shells.
         int cd_xoff[784], cd_yoff[784], cd_zoff[784];
         for (int c = 0; c < nc; ++c) {
             for (int d = 0; d < nd; ++d) {

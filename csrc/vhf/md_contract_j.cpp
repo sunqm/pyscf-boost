@@ -315,6 +315,19 @@ void contract(int nf, const Vec *__restrict__ rt, const uint16_t *__restrict__ i
         }
 }
 
+// L = bra->l and K = lket are sums of two shell orders, L >= K.
+// Limit specialization to small rows to contain generated code size.
+//
+// L, K                        Contraction
+// L <= 4, K == 0              fixed recurrence
+// L <= 3, 1 <= K <= L         contract_form per surviving direction
+// L == 4, K == 1              contract_first
+// L == 4, K == 2              fixed recurrence
+// remaining rows              shared R tensor indexed by idx
+//
+// n covers the union of both directions. Only contract_form can stop
+// them independently at SIMD block boundaries. last is the diagonal
+// lane index relative to this tile and may lie beyond the row.
 void MD_j_row(MDPair *bra, int lket, int n, int last, int to_bra, int to_ket, Vec *ket, Vec *ket_j,
               double *rho, double *jvec, Vec *buf, const uint16_t *idx)
 {
