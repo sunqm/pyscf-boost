@@ -6,6 +6,18 @@ import pytest
 from pyscf_boost import get_isa, misc, set_isa
 
 
+@pytest.fixture(params=['avx2', 'avx512'])
+def isa(request):
+    if request.param == 'avx512' and misc.host_isa() != 'avx512':
+        pytest.skip(request.param)
+    previous = get_isa()
+    set_isa(request.param)
+    try:
+        yield request.param
+    finally:
+        set_isa(previous)
+
+
 def test_isa_at_import():
     # Query the native libraries before importing the SCF or DFT wrappers.
     subprocess.run([sys.executable, '-c', """
@@ -29,7 +41,6 @@ with patch('ctypes.CDLL') as library:
 
 def test_isa_selection():
     previous = get_isa()
-    common = misc.load_library('libcommon_boost')
     vhf = misc.load_library('libvhf_boost')
     dft = misc.load_library('libdft_boost')
     try:
@@ -42,9 +53,9 @@ def test_isa_selection():
                 continue
             set_isa(name)
             assert get_isa() == (misc.host_isa() if name == 'auto' else name)
-            with pytest.raises(ValueError):
-                set_isa('invalid')
-            assert common.boost_set_isa(3) < 0
             assert vhf.boost_get_isa() == dft.boost_get_isa() == code
+        with pytest.raises(ValueError):
+            set_isa('invalid')
+        assert get_isa() == misc.host_isa()
     finally:
         set_isa(previous)

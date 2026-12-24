@@ -29,4 +29,5 @@ jobs:
         run: pip install --no-deps .
 
       - name: Run unit tests
+        working-directory: ${{ runner.temp }}
         run: pytest -v --pyargs pyscf_boost

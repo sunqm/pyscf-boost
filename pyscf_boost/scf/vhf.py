@@ -116,7 +116,7 @@ def _build_k_cache(mol):
 
 def _restore_dm_shape(values, dm, out):
     if not np.iscomplexobj(dm):
-        return values.reshape(dm.shape) if out is None else out
+        return values.reshape(dm.shape)
 
     half = len(values) // 2
     out = np.ndarray(dm.shape, dtype=np.complex128, buffer=out)
@@ -127,10 +127,11 @@ def _restore_dm_shape(values, dm, out):
 
 def get_j(mol, dm, hermi=1, vhfopt=None, omega=None, *, direct_scf_tol=None, out=None):
     """Return the Coulomb matrix with the density and tolerance conventions of get_jk."""
-    assert hermi == 0 or hermi == 1
     dm = np.asarray(dm, order='C')
     if dm.size == 0 or hermi == 2:
-        return np.empty_like(dm) if out is None else out
+        out = np.ndarray(dm.shape, dtype=dm.dtype, buffer=out)
+        out.fill(0)
+        return out
 
     if vhfopt is None:
         vhfopt = VHFOpt(mol)
@@ -142,9 +143,15 @@ def get_j(mol, dm, hermi=1, vhfopt=None, omega=None, *, direct_scf_tol=None, out
     dms = dm.reshape(-1, nao, nao)
     is_complex = np.iscomplexobj(dm)
     if is_complex:
-        assert hermi == 1
-        dms = np.asarray(dms.real, order='C', dtype=np.float64)
-    vj = np.ndarray(dms.shape, dtype=dms.dtype, buffer=out)
+        # For Hermitian densities the antisymmetric imaginary part cancels.
+        if hermi == 1:
+            dms = np.asarray(dms.real, order='C', dtype=np.float64)
+        else:
+            dms = np.vstack((dms.real, dms.imag), dtype=np.float64)
+        vj = np.empty_like(dms)
+    else:
+        dms = np.asarray(dms, dtype=np.float64)
+        vj = np.ndarray(dms.shape, dtype=dms.dtype, buffer=out)
 
     if vhfopt._j_cache is None:
         vhfopt._j_cache = _build_j_cache(mol)
@@ -175,9 +182,13 @@ def get_j(mol, dm, hermi=1, vhfopt=None, omega=None, *, direct_scf_tol=None, out
         # triangle and the factor of two restores the density triangle.
         lib.transpose_sum(j, out=result)
         result *= 2.
-    if is_complex:
-        vj = vj.astype(np.complex128)
-    return vj.reshape(dm.shape)
+
+    if is_complex and hermi == 1:
+        if out is None:
+            out = np.empty(dm.shape, dtype=np.complex128)
+        out[:] = vj.reshape(dm.shape)
+        return out
+    return _restore_dm_shape(vj, dm, out)
 
 
 def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
@@ -197,10 +208,10 @@ def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
 
     nao = dm.shape[-1]
     dms = dm.reshape(-1, nao, nao)
-    if np.iscomplexobj(dm):
+    is_complex = np.iscomplexobj(dm)
+    if is_complex:
         dms = np.vstack((dms.real, dms.imag), dtype=np.float64)
         vk = np.empty_like(dms)
-        hermi = 0
     else:
         dms = np.asarray(dms, dtype=np.float64)
         vk = np.ndarray(dms.shape, dtype=dms.dtype, buffer=out)
