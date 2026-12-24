@@ -98,7 +98,7 @@ jobs:
         with:
           tag_name: ${{ needs.check_version.outputs.tag }}
           name: ${{ needs.check_version.outputs.tag }}
-          files: dist/*
+          files: dist/*.tar.gz
           generate_release_notes: true
 
       - name: Publish to PyPI
