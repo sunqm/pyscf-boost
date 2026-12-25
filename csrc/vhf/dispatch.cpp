@@ -2,6 +2,7 @@
 // points at baseline ISA so only the selected kernel needs its extensions.
 #include "../common/cpu_isa.h"
 #include "md.h"
+#include "special_tables.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define JK_EXPORT __attribute__((visibility("default")))
@@ -28,6 +29,7 @@ BuildJ md_build_j_avx2, md_build_j_avx512;
 JK_EXPORT int jk_build_j(double* vj, double* dm, int* ao_loc, double* c2s_norm,
                          double tol, int* bas, int nbas, double* env,
                          md::JCache* cache) {
+    jk_tables::prepare_boys();
     const int isa = boost_get_isa();
     auto build = isa == 2 ? md_build_j_avx512 : md_build_j_avx2;
     return build(vj, dm, ao_loc, c2s_norm, tol, bas, nbas, env, cache);
@@ -52,7 +54,9 @@ JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
                           int n_dm, int hermi, double tol, int use_statistical_screening,
                           double omega, double ratio) {
     auto build = boost_get_isa() == 2 ? jk_avx512::build_k : jk_avx2::build_k;
-    build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio});
+    // Hold the table for all workers even if another caller changes ratio.
+    auto table = ratio ? jk::mixed_table(opt->max_roots, ratio) : nullptr;
+    build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio, table.get()});
 }
 
 } // extern "C"

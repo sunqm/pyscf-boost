@@ -3,12 +3,12 @@
 
 set(VHF_BASELINE_SRCS
   dispatch.cpp
-  rsh.cpp
 )
 
 set(VHF_SHARED_AVX2_SRCS
   md_pairdata.cpp
-  generated/special_tables.cpp
+  special_tables.cpp
+  rsh.cpp
   hrr_sph.cpp
   driver_common.cpp
 )
@@ -65,8 +65,8 @@ set_source_files_properties(${VHF_SHARED_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "
 set_source_files_properties(${VHF_AVX2_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX2}")
 set_source_files_properties(${VHF_AVX512_SRCS} PROPERTIES COMPILE_OPTIONS "${FLAGS_AVX512}")
 
-# OpenMP only on driver TUs (never needed in dispatch.cpp)
-set_source_files_properties(driver_common.cpp driver_avx2.cpp driver_avx512.cpp
+# OpenMP for table generation and the integral drivers.
+set_source_files_properties(special_tables.cpp driver_common.cpp driver_avx2.cpp driver_avx512.cpp
   PROPERTIES COMPILE_FLAGS "-fopenmp"
 )
 

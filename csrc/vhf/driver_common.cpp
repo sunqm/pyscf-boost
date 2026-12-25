@@ -266,8 +266,8 @@ static inline void eval_rys_roots_scalar(int Nr, double x, double* R, double* W)
     if (x >= double(xmax)) {
         const double inv_sx = 1.0 / std::sqrt(x);
         const double inv_x = inv_sx * inv_sx;
-        const double* gh_z2 = jk_tables::kGHZ2Ptr[Nr];
-        const double* gh_om = jk_tables::kGHOmegaPtr[Nr];
+        const double* gh_z2 = jk_tables::kGHZ2[Nr];
+        const double* gh_om = jk_tables::kGHOmega[Nr];
         for (int r = 0; r < Nr; ++r) {
             R[r] = gh_z2[r] * inv_x;
             W[r] = gh_om[r] * inv_sx;
@@ -495,6 +495,7 @@ KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
         int pcoeff = bas[ib * 8 + 6];
         int pcoord = atm[atom_id * 6 + 1];
         int nao_s = cart ? ncart(l) : nsph(l);
+        opt->max_roots = std::max(opt->max_roots, 2*l + 1);
         if (l >= 4) opt->has_high_l = true;
         const double cfac = l == 0 ? kSpFac0 : l == 1 ? kSpFac1 :
                             cart ? 1.0 : std::sqrt(double(2 * l + 1) / (4.0 * M_PI));
@@ -521,6 +522,7 @@ KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
             cur_ao += nao_s;
         }
     }
+    jk_tables::prepare_rys(opt->max_roots);
     opt->nao = cur_ao;
     opt->nshells = (int)raw_shells.size();
     static std::atomic<uint64_t> g_next_opt_id{1};

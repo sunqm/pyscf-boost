@@ -1,4 +1,4 @@
-// SIMD Boys (m = 0..12, < 4 ULP) and Rys (N_r = 1..13, <= 2 ULP) evaluation,
+// SIMD Boys (m = 0..12, < 4 ULP) and Rys (N_r = 1..13) evaluation,
 // plus in-register 4x4 / 8x8 SIMD lane transpose helpers.
 // Defines symbols strictly inside namespace jk_avx2 (JK_SIMD_WIDTH == 4)
 // or namespace jk_avx512 (JK_SIMD_WIDTH == 8) to prevent cross-ISA ODR/COMDAT leaks.
@@ -619,8 +619,8 @@ static inline void eval_rys_poly(Vec xp, Vec w_scale,
 template <int N>
 static inline void eval_rys_asym(Vec xa, Vec w_scale,
                                  Vec* __restrict__ roots, Vec* __restrict__ weights) {
-    const double* gh_z2 = jk_tables::kGHZ2Ptr[N];
-    const double* gh_om = jk_tables::kGHOmegaPtr[N];
+    const double* gh_z2 = jk_tables::kGHZ2[N];
+    const double* gh_om = jk_tables::kGHOmega[N];
     Vec inv_x = v_rcp(xa);
     Vec inv_sx = v_sqrt(inv_x);
     Vec ws = v_mul(w_scale, inv_sx);
@@ -674,8 +674,25 @@ static inline KScale eval_k_boys(Vec p, Vec q, Vec d2, Vec* F) {
     Vec den = v_add(p, q);
     Vec pq = v_mul(p, q);
     if (jk::rsh.omega) {
+        if (jk::rsh.ratio) {
+            // Express the LR moments in the full kernel's scale. Each
+            // recurrence order contributes one more inverse denominator.
+            Vec num = v_mul(pq, d2);
+            BoysScale<M> full(num, den);
+            BoysScale<M> lr(num, v_fmadd(pq, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), den));
+            Vec L[M+1];
+            full.eval(F);
+            lr.eval(L);
+            Vec a = v_div(v_mul(v_set1(jk::rsh.ratio - 1), lr.root), full.root);
+            Vec b = v_div(lr.inv, full.inv);
+            for (int m = 0; m <= M; ++m) {
+                F[m] = v_fmadd(a, L[m], F[m]);
+                a = v_mul(a, b);
+            }
+            return {full.inv, full.root};
+        }
         if (jk::rsh.omega < 0) {
-            // SR and mixed moments need the actual x, even in the Boys tail.
+            // Integrate pure SR directly to avoid cancellation.
             Vec inv = v_rcp(den);
             Vec rho = v_mul(pq, inv);
             range_batch(M+1, v_mul(rho, d2), rho, nullptr, F);

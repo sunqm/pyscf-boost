@@ -152,12 +152,14 @@ def test_range_separated_k(isa):
 
 
 def test_mixed_k_high_l(isa):
-    mol = gto.M(atom='H1 0 0 0; H2 .8 .5 -.4', unit='B',
-                basis={'H1': [[4, [.7, 1.]]], 'H2': [[3, [.5, 1.]]]})
-    dm = np.random.default_rng(17).normal(size=(mol.nao, mol.nao))
-    lr = scf.hf.get_jk(mol, dm, hermi=0, omega=.4, with_j=False)[1]
-    vk = get_k(mol, dm, 0, omega=.4, lr_factor=1., sr_factor=.25)
-    np.testing.assert_allclose(vk, .25 * _ref_k(mol, dm, 0) + .75 * lr, atol=1e-12, rtol=0)
+    # Extend the same mixed table across the 9-root grid boundary.
+    for l in (4, 6):
+        mol = gto.M(atom='H1 0 0 0; H2 .8 .5 -.4', unit='B',
+                    basis={'H1': [[l, [.7, 1.]]], 'H2': [[l-1, [.5, 1.]]]})
+        dm = np.random.default_rng(17).normal(size=(mol.nao, mol.nao))
+        lr = scf.hf.get_jk(mol, dm, hermi=0, omega=.4, with_j=False)[1]
+        vk = get_k(mol, dm, 0, omega=.4, lr_factor=1., sr_factor=.25)
+        np.testing.assert_allclose(vk, .25 * _ref_k(mol, dm, 0) + .75 * lr, atol=1e-12, rtol=0)
 
 
 def test_k_sp_batch(isa):

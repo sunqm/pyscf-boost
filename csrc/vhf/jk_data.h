@@ -92,6 +92,7 @@ struct ShellQEdge {
 static_assert(sizeof(ShellQEdge) == 16, "ShellQEdge must be 16 bytes");
 
 struct KCache {
+    int max_roots = 1;
     int32_t nshells = 0;
     int32_t nao = 0;
     int32_t n_groups = 0;
