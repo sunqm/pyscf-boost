@@ -31,6 +31,7 @@ _lib.jk_destroy_k_cache.restype = None
 _lib.jk_build_k.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+    ctypes.c_double, ctypes.c_double,
 ]
 _lib.jk_build_k.restype = None
 
@@ -191,9 +192,32 @@ def get_j(mol, dm, hermi=1, vhfopt=None, omega=None, *, direct_scf_tol=None, out
     return _restore_dm_shape(vj, dm, out)
 
 
-def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
+def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
+    """Normalize omega to zero for full exchange, positive for LR, negative for SR or mixed."""
+    if omega is None:
+        omega = mol.omega
+    if lr_factor is None and sr_factor is None:
+        lr_factor = float(omega >= 0)
+        sr_factor = float(omega <= 0)
+    elif lr_factor is None:
+        lr_factor = sr_factor if omega == 0 else 0.
+    elif sr_factor is None:
+        sr_factor = lr_factor if omega == 0 else 0.
+    elif omega == 0 and lr_factor != sr_factor:
+        raise ValueError('Unequal exchange factors require nonzero omega')
+
+    if lr_factor == sr_factor:
+        omega = 0.
+    elif sr_factor != 0:
+        omega = -abs(omega)
+    else:
+        omega = abs(omega)
+    return omega, lr_factor, sr_factor
+
+
+def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, lr_factor=None, sr_factor=None, *,
           direct_scf_tol=None, out=None, screening='statistical'):
-    """Return only K with the density and screening conventions of get_jk."""
+    """Return K with the operator, density and screening conventions of get_jk."""
     assert screening in ('certified', 'statistical')
     assert hermi in (0, 1, 2)
     dm = np.asarray(dm, order='C')
@@ -219,10 +243,31 @@ def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
     if vhfopt._k_cache is None:
         vhfopt._k_cache = _build_k_cache(mol)
 
-    use_statistical_screening = screening == 'statistical'
+    statistical_screening = screening == 'statistical'
+    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+    factor = lr_factor if omega >= 0 else sr_factor
+    ratio = lr_factor / sr_factor if omega < 0 else 0.
+    fallback = ratio != 0 and not 0.2 <= ratio <= 7
+    if fallback:
+        # K = sr_factor * K_full + (lr_factor - sr_factor) * K_LR
+        lr_omega = -omega
+        omega = ratio = 0.
+        scale = abs(sr_factor) + abs(lr_factor - sr_factor)
+    else:
+        scale = max(abs(lr_factor), abs(sr_factor))
+    tol /= max(1., scale)
+
     def build(dm, result, symmetry):
         _lib.jk_build_k(vhfopt._k_cache, dm.ctypes, result.ctypes, len(dm), symmetry,
-                        tol, use_statistical_screening)
+                        tol, statistical_screening, omega, ratio)
+        if factor != 1:
+            result *= factor
+        if fallback:
+            lr = np.empty_like(result)
+            _lib.jk_build_k(vhfopt._k_cache, dm.ctypes, lr.ctypes, len(dm), symmetry,
+                            tol, statistical_screening, lr_omega, 0.)
+            lr *= lr_factor - sr_factor
+            result += lr
 
     if is_complex:
         # For spherical f and higher shells, vectorized contraction pays for
@@ -241,9 +286,10 @@ def get_k(mol, dm, hermi=1, vhfopt=None, omega=None, *,
     return _restore_dm_shape(vk, dm, out)
 
 
-def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True, omega=None, *,
+def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True,
+           omega=None, lr_factor=None, sr_factor=None, *,
            direct_scf_tol=None, screening='certified', out=None):
-    '''Compute direct full-Coulomb J and/or K matrices. Return (vj, vk) with the
+    '''Compute direct full-range J and/or range-separated K matrices. Return (vj, vk) with the
     same shape as dm.
 
     dm : array_like, shape (..., nao, nao)
@@ -252,6 +298,11 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True, omega=None, 
         General, Hermitian or anti-Hermitian density, respectively.
     vhfopt : VHFOpt, optional
         Reuse geometry data across calls.
+    omega, lr_factor, sr_factor : float, optional
+        K uses [lr_factor * erf(|omega| r) + sr_factor * erfc(|omega| r)] / r.
+        Omega defaults to mol.omega. Without factors, positive omega selects
+        LR, negative selects SR and zero selects full Coulomb. A single
+        factor scales its component, or the full operator at zero omega.
     direct_scf_tol : float, optional
         Follows PySCF vhfopt.direct_scf_tol. The target maximum absolute error
         per matrix element is set to 10 * direct_scf_tol.
@@ -265,9 +316,9 @@ def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True, omega=None, 
     '''
     vj = vk = None
     if with_j:
-        vj = get_j(mol, dm, hermi, vhfopt, omega, direct_scf_tol=direct_scf_tol,
+        vj = get_j(mol, dm, hermi, vhfopt, direct_scf_tol=direct_scf_tol,
                    out=None if with_k else out)
     if with_k:
-        vk = get_k(mol, dm, hermi, vhfopt, omega, direct_scf_tol=direct_scf_tol,
-                   out=out, screening=screening)
+        vk = get_k(mol, dm, hermi, vhfopt, omega, lr_factor, sr_factor,
+                   direct_scf_tol=direct_scf_tol, out=out, screening=screening)
     return vj, vk

@@ -49,9 +49,10 @@ JK_EXPORT void jk_destroy_k_cache(jk::KCache* opt) {
 // dm and vk are disjoint C-order [n_dm, nao, nao] arrays in PySCF order.
 // The driver uses vk for the reordered density until the final reduction.
 JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
-                          int n_dm, int hermi, double tol, int use_statistical_screening) {
+                          int n_dm, int hermi, double tol, int use_statistical_screening,
+                          double omega, double ratio) {
     auto build = boost_get_isa() == 2 ? jk_avx512::build_k : jk_avx2::build_k;
-    build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening);
+    build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio});
 }
 
 } // extern "C"

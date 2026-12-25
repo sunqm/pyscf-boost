@@ -11,28 +11,30 @@ _original_init_direct_scf = scf.hf.SCF.init_direct_scf
 def _init_direct_scf(self, mol=None):
     if mol is None:
         mol = self.mol
-    if mol.omega:
-        return _original_init_direct_scf(self, mol)
+    assert mol.omega == 0, 'Implicit range separation via mol.omega is unsupported'
     return vhf.VHFOpt(mol, self.direct_scf_tol)
 
 
 def _patch_get_jk(original):
     @wraps(original)
-    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None):
-        if mol is None:
-            mol = self.mol
-        if omega is None and mol.omega:
-            omega = mol.omega
-        if self._eri is not None or omega:
+    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None, *,
+               lr_factor=None, sr_factor=None):
+        if mol is None: mol = self.mol
+        if omega is None:
+            assert mol.omega == 0, 'Pass omega explicitly for range-separated exchange'
+        if not with_k:
+            assert not omega, 'Range-separated J is unsupported'
+
+        # Cached full-range ERIs can serve unweighted full-range calls.
+        if self._eri is not None and not omega and lr_factor is None and sr_factor is None:
             return original(self, mol, dm, hermi, with_j, with_k, omega)
-        if dm is None:
-            dm = self.make_rdm1()
+        if dm is None: dm = self.make_rdm1()
 
         cpu0 = (logger.process_clock(), logger.perf_counter())
         if self.opt is None:
-            with mol.with_range_coulomb(omega):
-                self.opt = self.init_direct_scf(mol)
-        result = vhf.get_jk(mol, dm, hermi, self.opt, with_j, with_k, omega)
+            self.opt = vhf.VHFOpt(mol, self.direct_scf_tol)
+        result = vhf.get_jk(mol, dm, hermi, self.opt, with_j, with_k, omega,
+                            lr_factor=lr_factor, sr_factor=sr_factor)
         logger.timer(self, 'vj and vk', *cpu0)
         return result
     return get_jk

@@ -129,6 +129,37 @@ def test_k_zero_density():
     assert not vk.any() and not out.any()
 
 
+def test_range_separated_k(isa):
+    mol = gto.M(atom='O 0 0 0; H 0 0 1; H 1 0 0', basis='6-31g*')
+    dm = np.random.default_rng(27).normal(size=(2, mol.nao, mol.nao))
+    opt = VHFOpt(mol)
+    j, full = scf.hf.get_jk(mol, dm, hermi=0)
+    lr = scf.hf.get_jk(mol, dm, hermi=0, omega=.3, with_j=False)[1]
+    sr = scf.hf.get_jk(mol, dm, hermi=0, omega=-.3, with_j=False)[1]
+
+    with mol.with_range_coulomb(-.3):
+        np.testing.assert_allclose(get_k(mol, dm, 0, opt), sr, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(get_k(mol, dm, 0, opt, .3), lr, atol=1e-12, rtol=0)
+    vj, vk = get_jk(mol, dm, 0, opt, omega=.3, lr_factor=.65, sr_factor=.19)
+    np.testing.assert_allclose(vj, j, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(vk, .65 * lr + .19 * sr, atol=1e-12, rtol=0)
+
+    out = np.empty_like(dm)
+    for ratio in (.1, .2, 7., 8.):
+        get_k(mol, dm, 0, opt, .3, lr_factor=ratio/8, sr_factor=.125, out=out)
+        np.testing.assert_allclose(out, (ratio * lr + sr)/8, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(get_k(mol, dm, 0, opt), full, atol=1e-12, rtol=0)
+
+
+def test_mixed_k_high_l(isa):
+    mol = gto.M(atom='H1 0 0 0; H2 .8 .5 -.4', unit='B',
+                basis={'H1': [[4, [.7, 1.]]], 'H2': [[3, [.5, 1.]]]})
+    dm = np.random.default_rng(17).normal(size=(mol.nao, mol.nao))
+    lr = scf.hf.get_jk(mol, dm, hermi=0, omega=.4, with_j=False)[1]
+    vk = get_k(mol, dm, 0, omega=.4, lr_factor=1., sr_factor=.25)
+    np.testing.assert_allclose(vk, .25 * _ref_k(mol, dm, 0) + .75 * lr, atol=1e-12, rtol=0)
+
+
 def test_k_sp_batch(isa):
     # The core s shell has six primitives, so its self-pair exceeds 16 products.
     mol = gto.M(atom='O 0 0 0; O 0 0 1.3; H 0 1 0; H 0 1 1.3', basis='6-31g')
@@ -346,11 +377,20 @@ def test_monkey_patch_and_fallbacks():
         np.testing.assert_allclose(vk_u, [ref, ref * .5], atol=1e-12, rtol=0)
         assert uhf.opt._j_cache is not None
 
-        # 4. Unsupported omega falls back cleanly
+        # 4. Range separation applies only to exchange.
         vk_lr = mf_dir.get_k(mol, dm, omega=0.3)
-        vj_lr_ref, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, omega=0.3)
-        np.testing.assert_allclose(mf_dir.get_j(dm=dm, omega=0.3), vj_lr_ref, atol=1e-12, rtol=0)
+        _, vk_lr_ref = scf.hf.get_jk(mol, dm, hermi=1, omega=0.3, with_j=False)
+        with np.testing.assert_raises(AssertionError):
+            mf_dir.get_j(dm=dm, omega=0.3)
         assert np.max(np.abs(vk_lr - vk_lr_ref)) < 1e-12
+
+        for rhf in (mf_dir, mf_inc):
+            vj, vk = rhf.get_jk(dm=dm, omega=.3)
+            np.testing.assert_allclose(vj, ref_j, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(vk, vk_lr_ref, atol=1e-12, rtol=0)
+            vj, vk = rhf.get_jk(dm=dm, omega=.3, lr_factor=.65, sr_factor=.19)
+            np.testing.assert_allclose(vj, ref_j, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(vk, .19 * ref + .46 * vk_lr_ref, atol=1e-12, rtol=0)
 
         # 5. Density fitting falls back cleanly
         mf_df = scf.RHF(mol).density_fit()

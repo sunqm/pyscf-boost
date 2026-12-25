@@ -9,8 +9,7 @@ template <bool Accum>
 static inline void hgp_core_0000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[1];
-    const BoysScale<0> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<0>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 0; ++m) F[m] = v_mul(pref, F[m]);
@@ -43,8 +42,7 @@ template <bool Accum>
 static inline void hgp_core_1000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[2];
-    const BoysScale<1> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<1>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 1; ++m) F[m] = v_mul(pref, F[m]);
@@ -89,8 +87,7 @@ template <bool Accum>
 static inline void hgp_core_1010(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[3];
-    const BoysScale<2> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<2>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 2; ++m) F[m] = v_mul(pref, F[m]);
@@ -168,8 +165,7 @@ template <bool Accum>
 static inline void hgp_core_1100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[3];
-    const BoysScale<2> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<2>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 2; ++m) F[m] = v_mul(pref, F[m]);
@@ -236,8 +232,7 @@ template <bool Accum>
 static inline void hgp_core_1110(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[4];
-    const BoysScale<3> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<3>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 3; ++m) F[m] = v_mul(pref, F[m]);
@@ -385,8 +380,7 @@ void hgp_eval_1110(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_1111(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -738,8 +732,7 @@ template <bool Accum>
 static inline void hgp_core_2000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[3];
-    const BoysScale<2> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<2>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 2; ++m) F[m] = v_mul(pref, F[m]);
@@ -800,8 +793,7 @@ template <bool Accum>
 static inline void hgp_core_2010(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[4];
-    const BoysScale<3> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<3>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 3; ++m) F[m] = v_mul(pref, F[m]);
@@ -922,8 +914,7 @@ void hgp_eval_2010(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2011(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -1190,8 +1181,7 @@ void hgp_eval_2011(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2020(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -1423,8 +1413,7 @@ template <bool Accum>
 static inline void hgp_core_2100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[4];
-    const BoysScale<3> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<3>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 3; ++m) F[m] = v_mul(pref, F[m]);
@@ -1526,8 +1515,7 @@ void hgp_q1_2100(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2110(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -1771,8 +1759,7 @@ void hgp_q1_2110(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2111(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -2379,8 +2366,7 @@ void hgp_eval_2111(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2120(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -2895,8 +2881,7 @@ template <bool Accum>
 static inline void hgp_core_2200(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -3059,8 +3044,7 @@ void hgp_q1_2200(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_2210(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -4425,8 +4409,7 @@ __attribute__((noinline)) static void hgp_stage_2211_1(const HgpCtx_2211& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_2211(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -5051,8 +5034,7 @@ template <bool Accum>
 static inline void hgp_core_3000(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[4];
-    const BoysScale<3> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<3>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 3; ++m) F[m] = v_mul(pref, F[m]);
@@ -5137,8 +5119,7 @@ void hgp_eval_3000(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3010(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -5323,8 +5304,7 @@ void hgp_eval_3010(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3011(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -5758,8 +5738,7 @@ void hgp_eval_3011(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3020(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -6865,8 +6844,7 @@ __attribute__((noinline)) static void hgp_stage_3021_1(const HgpCtx_3021& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3021(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -7922,8 +7900,7 @@ __attribute__((noinline)) static void hgp_stage_3030_1(const HgpCtx_3030& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3030(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -8188,8 +8165,7 @@ template <bool Accum>
 static inline void hgp_core_3100(const PrimLaneBatch& in, Vec* __restrict__ acc) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[5];
-    const BoysScale<4> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<4>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 4; ++m) F[m] = v_mul(pref, F[m]);
@@ -8338,8 +8314,7 @@ void hgp_q1_3100(const PrimLaneBatchQ1& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3110(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -9524,8 +9499,7 @@ __attribute__((noinline)) static void hgp_stage_3111_1(const HgpCtx_3111& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3111(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -10784,8 +10758,7 @@ __attribute__((noinline)) static void hgp_stage_3120_1(const HgpCtx_3120& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3120(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -11179,8 +11152,7 @@ void hgp_eval_3120(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3200(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[6];
-    const BoysScale<5> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<5>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 5; ++m) F[m] = v_mul(pref, F[m]);
@@ -11953,8 +11925,7 @@ __attribute__((noinline)) static void hgp_stage_3210_1(const HgpCtx_3210& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3210(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -12323,8 +12294,7 @@ void hgp_eval_3210(const PrimLaneBatch& in, double* __restrict__ lane_out, int l
 __attribute__((noinline)) static void hgp_core_3300(const PrimLaneBatch& in, Vec* __restrict__ acc, bool accum) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[7];
-    const BoysScale<6> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<6>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 6; ++m) F[m] = v_mul(pref, F[m]);
@@ -13537,8 +13507,7 @@ __attribute__((noinline)) static void hgp_stage_3310_1(const HgpCtx_3310& ctx, V
 __attribute__((noinline)) static void hgp_run_stages_3310(const PrimLaneBatch& in, Vec* __restrict__ scratch) {
     const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));
     Vec F[8];
-    const BoysScale<7> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));
-    scale.eval(F);
+    const auto scale = eval_k_boys<7>(in.p, in.q, d2, F);
     const Vec inv_pq = scale.inv;
     const Vec pref = v_mul(in.pref, scale.root);
     for (int m = 0; m <= 7; ++m) F[m] = v_mul(pref, F[m]);

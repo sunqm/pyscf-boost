@@ -435,21 +435,21 @@ static inline void hl_transpose_2d(int rows, int cols,
     }
 }
 
-static inline void eval_rys_vec_dyn(int Nr, Vec vx, Vec vw, Vec* R, Vec* W) {
+static inline void eval_rys_vec_dyn(int Nr, Vec vx, Vec rho, Vec vw, Vec* R, Vec* W) {
     switch (Nr) {
-        case 1:  eval_rys<1>(vx, vw, R, W); break;
-        case 2:  eval_rys<2>(vx, vw, R, W); break;
-        case 3:  eval_rys<3>(vx, vw, R, W); break;
-        case 4:  eval_rys<4>(vx, vw, R, W); break;
-        case 5:  eval_rys<5>(vx, vw, R, W); break;
-        case 6:  eval_rys<6>(vx, vw, R, W); break;
-        case 7:  eval_rys<7>(vx, vw, R, W); break;
-        case 8:  eval_rys<8>(vx, vw, R, W); break;
-        case 9:  eval_rys<9>(vx, vw, R, W); break;
-        case 10: eval_rys<10>(vx, vw, R, W); break;
-        case 11: eval_rys<11>(vx, vw, R, W); break;
-        case 12: eval_rys<12>(vx, vw, R, W); break;
-        case 13: eval_rys<13>(vx, vw, R, W); break;
+        case 1:  eval_rys<1>(vx, rho, vw, R, W); break;
+        case 2:  eval_rys<2>(vx, rho, vw, R, W); break;
+        case 3:  eval_rys<3>(vx, rho, vw, R, W); break;
+        case 4:  eval_rys<4>(vx, rho, vw, R, W); break;
+        case 5:  eval_rys<5>(vx, rho, vw, R, W); break;
+        case 6:  eval_rys<6>(vx, rho, vw, R, W); break;
+        case 7:  eval_rys<7>(vx, rho, vw, R, W); break;
+        case 8:  eval_rys<8>(vx, rho, vw, R, W); break;
+        case 9:  eval_rys<9>(vx, rho, vw, R, W); break;
+        case 10: eval_rys<10>(vx, rho, vw, R, W); break;
+        case 11: eval_rys<11>(vx, rho, vw, R, W); break;
+        case 12: eval_rys<12>(vx, rho, vw, R, W); break;
+        case 13: eval_rys<13>(vx, rho, vw, R, W); break;
     }
 }
 
@@ -472,7 +472,7 @@ static inline void compute_1d_rys_vrr_vec(
 
     // Nr = floor((la+lb+lc+ld)/2) + 1. Four i shells need 13 roots.
     Vec R[13], W[13];
-    eval_rys_vec_dyn(Nr, vx, vws, R, W);
+    eval_rys_vec_dyn(Nr, vx, rho, vws, R, W);
 
     const Vec h2pq = v_mul(v_set1(0.5), inv_pq);
     const Vec vone = v_set1(1.0);

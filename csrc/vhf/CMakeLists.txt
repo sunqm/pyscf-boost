@@ -3,6 +3,7 @@
 
 set(VHF_BASELINE_SRCS
   dispatch.cpp
+  rsh.cpp
 )
 
 set(VHF_SHARED_AVX2_SRCS

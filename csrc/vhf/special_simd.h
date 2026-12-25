@@ -7,6 +7,7 @@
 #include <immintrin.h>
 #include <cstdint>
 #include "special_tables.h"
+#include "rsh.h"
 
 #if !defined(JK_SIMD_WIDTH) || (JK_SIMD_WIDTH != 4 && JK_SIMD_WIDTH != 8)
 #error "Define JK_SIMD_WIDTH to 4 (AVX2) or 8 (AVX-512) before including special_simd.h"
@@ -630,7 +631,7 @@ static inline void eval_rys_asym(Vec xa, Vec w_scale,
 }
 
 template <int N>
-static inline void eval_rys(Vec x, Vec w_scale, Vec* __restrict__ roots, Vec* __restrict__ weights) {
+static inline void eval_full_rys(Vec x, Vec w_scale, Vec* __restrict__ roots, Vec* __restrict__ weights) {
     static_assert(N >= 1 && N <= 13, "Rys supports N_r = 1..13");
     constexpr double xmax = double(jk_tables::kRysXmax[N]);
     const Vec v_xmax = v_set1(xmax);
@@ -649,6 +650,57 @@ static inline void eval_rys(Vec x, Vec w_scale, Vec* __restrict__ roots, Vec* __
     for (int k = 0; k < N; ++k) {
         roots[k] = v_blend(r_poly[k], r_asym[k], m_asym);
         weights[k] = v_blend(w_poly[k], w_asym[k], m_asym);
+    }
+}
+
+// Pack scalar range quadratures back into the existing SIMD recurrences.
+static inline void range_batch(int n, Vec x, Vec rho, Vec* roots, Vec* weights) {
+    double xs[kSimdW], rhos[kSimdW], r[13], w[13];
+    v_storeu(xs, x);
+    v_storeu(rhos, rho);
+    for (int i = 0; i < kSimdW; ++i) {
+        jk::range_quadrature(n, xs[i], rhos[i], roots ? r : nullptr, w);
+        for (int m = 0; m < n; ++m) {
+            if (roots) roots[m][i] = r[m];
+            weights[m][i] = w[m];
+        }
+    }
+}
+
+struct KScale { Vec inv, root; };
+
+template<int M>
+static inline KScale eval_k_boys(Vec p, Vec q, Vec d2, Vec* F) {
+    Vec den = v_add(p, q);
+    Vec pq = v_mul(p, q);
+    if (jk::rsh.omega) {
+        if (jk::rsh.omega < 0) {
+            // SR and mixed moments need the actual x, even in the Boys tail.
+            Vec inv = v_rcp(den);
+            Vec rho = v_mul(pq, inv);
+            range_batch(M+1, v_mul(rho, d2), rho, nullptr, F);
+            return {inv, v_rsqrt(den)};
+        }
+        // LR rescales each moment by low^(2m+1), low^2 = den / new_den.
+        den = v_fmadd(pq, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), den);
+    }
+    BoysScale<M> scale(v_mul(pq, d2), den);
+    scale.eval(F);
+    return {scale.inv, scale.root};
+}
+
+template<int N>
+static inline void eval_rys(Vec x, Vec rho, Vec pref, Vec* roots, Vec* weights) {
+    if (!jk::rsh.omega) {
+        eval_full_rys<N>(x, pref, roots, weights);
+    } else if (jk::rsh.omega > 0) {
+        Vec low = v_rsqrt(v_fmadd(rho, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), v_set1(1)));
+        Vec low2 = v_mul(low, low);
+        eval_full_rys<N>(v_mul(x, low2), v_mul(pref, low), roots, weights);
+        for (int k = 0; k < N; ++k) roots[k] = v_mul(roots[k], low2);
+    } else {
+        range_batch(N, x, rho, roots, weights);
+        for (int k = 0; k < N; ++k) weights[k] = v_mul(weights[k], pref);
     }
 }
 

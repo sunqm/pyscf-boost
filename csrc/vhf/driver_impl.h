@@ -640,7 +640,8 @@ struct ThreadScratch {
 
 // Main backend driver
 void build_k(const jk::KCache& opt, const double* dm, double* vk,
-             int n_dm, int hermi, double tol, int use_statistical_screening) {
+             int n_dm, int hermi, double tol, int use_statistical_screening,
+             jk::RangeSeparation op) {
     const int nao = opt.nao;
     const int n_groups = opt.n_groups;
     const int ns = opt.nshells;
@@ -879,6 +880,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
     #pragma omp parallel if(nthreads > 1) num_threads(nthreads)
     {
         const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+        jk::rsh = op;
         static thread_local std::unique_ptr<ThreadScratch> tls_sc_ptr;
         if (!tls_sc_ptr) tls_sc_ptr.reset(new ThreadScratch());
         ThreadScratch& sc = *tls_sc_ptr;

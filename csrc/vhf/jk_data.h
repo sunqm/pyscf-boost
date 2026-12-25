@@ -1,6 +1,7 @@
 // Core ISA-independent data structures, C ABI, and shared helper declarations.
 #pragma once
 
+#include "rsh.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -243,7 +244,8 @@ void finalize_k_regime2(const KCache& opt, int n_dm, int hermi, int nthreads,
                         double* K_global, double* vk_out);
 
 using BuildK = void(const KCache& opt, const double* dm, double* vk,
-                    int n_dm, int hermi, double tol, int use_statistical_screening);
+                    int n_dm, int hermi, double tol, int use_statistical_screening,
+                    RangeSeparation op);
 
 } // namespace jk
 

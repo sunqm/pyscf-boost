@@ -9,9 +9,8 @@ namespace jk_avx512 {
 static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<1> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[2];
-    scale.eval(F);
+    const auto scale = eval_k_boys<1>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec f0 = v_mul(F[0], inv_sqrt);
@@ -31,9 +30,8 @@ static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
 static void sp_vrr_e2_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[3];
-    scale.eval(F);
+    const auto scale = eval_k_boys<2>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec hp = p.h2p;
@@ -77,9 +75,8 @@ static void sp_vrr_e2_ps_accum(const PrimLaneBatch& p, Vec pref_p,
 
     const Vec half = v_set1(0.5);
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<M_MAX> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[M_MAX + 1];
-    scale.eval(F);
+    const auto scale = eval_k_boys<M_MAX>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);

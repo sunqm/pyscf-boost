@@ -365,8 +365,7 @@ def gen_hgp_tu(out_path, width):
         sl = []
         sl.append("    const Vec d2 = v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z)));")
         sl.append(f"    Vec F[{Ltot + 1}];")
-        sl.append(f"    const BoysScale<{Ltot}> scale(v_mul(v_mul(in.p, in.q), d2), v_add(in.p, in.q));")
-        sl.append("    scale.eval(F);")
+        sl.append(f"    const auto scale = eval_k_boys<{Ltot}>(in.p, in.q, d2, F);")
         sl.append("    const Vec inv_pq = scale.inv;")
         sl.append("    const Vec pref = v_mul(in.pref, scale.root);")
         sl.append(f"    for (int m = 0; m <= {Ltot}; ++m) F[m] = v_mul(pref, F[m]);")
@@ -765,7 +764,7 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 w("    const Vec rho = v_mul(in.p, rp);")
                 w("    const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));")
                 w(f"    Vec R[{Nr}], W[{Nr}];")
-                w(f"    eval_rys<{Nr}>(x, v_mul(in.pref, root), R, W);")
+                w(f"    eval_rys<{Nr}>(x, rho, v_mul(in.pref, root), R, W);")
                 if LAB == 0 and LCD == 0:
                     w("    if constexpr (Accum) acc[0] = v_add(acc[0], W[0]);")
                     w("    else acc[0] = W[0];")
@@ -967,7 +966,7 @@ def gen_rys_tus(out_path_0, out_path_1, width):
                 w("    const Vec rho = v_mul(in.p, rp);")
                 w("    const Vec x = v_mul(rho, v_fmadd(in.pq_x, in.pq_x, v_fmadd(in.pq_y, in.pq_y, v_mul(in.pq_z, in.pq_z))));")
                 w(f"    Vec R[{Nr}], W[{Nr}];")
-                w(f"    eval_rys<{Nr}>(x, v_mul(in.pref, root), R, W);")
+                w(f"    eval_rys<{Nr}>(x, rho, v_mul(in.pref, root), R, W);")
                 if LAB == 0 and LCD == 0:
                     w(f"    alignas(64) double tmp[{width}];")
                     w("    v_storeu(tmp, W[0]);")
@@ -1125,9 +1124,8 @@ namespace {ns} {{
 static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {{
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<1> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[2];
-    scale.eval(F);
+    const auto scale = eval_k_boys<1>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec f0 = v_mul(F[0], inv_sqrt);
@@ -1147,9 +1145,8 @@ static void sp_vrr_e1_ss_accum(const PrimLaneBatch& p, Vec pref_p,
 static void sp_vrr_e2_ss_accum(const PrimLaneBatch& p, Vec pref_p,
                                Vec* __restrict__ acc_s, Vec* __restrict__ acc_p) {{
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<2> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[3];
-    scale.eval(F);
+    const auto scale = eval_k_boys<2>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec hp = p.h2p;
@@ -1193,9 +1190,8 @@ static void sp_vrr_e2_ps_accum(const PrimLaneBatch& p, Vec pref_p,
 
     const Vec half = v_set1(0.5);
     const Vec d2 = v_fmadd(p.pq_x, p.pq_x, v_fmadd(p.pq_y, p.pq_y, v_mul(p.pq_z, p.pq_z)));
-    const BoysScale<M_MAX> scale(v_mul(v_mul(p.p, p.q), d2), v_add(p.p, p.q));
     Vec F[M_MAX + 1];
-    scale.eval(F);
+    const auto scale = eval_k_boys<M_MAX>(p.p, p.q, d2, F);
     const Vec inv_sqrt = scale.root, inv_sum = scale.inv;
     const Vec rpa = v_mul(p.q, inv_sum);
     const Vec rqa = v_mul(p.p, inv_sum);
