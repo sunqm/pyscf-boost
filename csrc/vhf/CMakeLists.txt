@@ -11,6 +11,7 @@ set(VHF_SHARED_AVX2_SRCS
   rsh.cpp
   hrr_sph.cpp
   driver_common.cpp
+  grad.cpp
 )
 
 set(VHF_AVX2_SRCS
