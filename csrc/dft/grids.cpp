@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "../common/utils.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -540,8 +541,9 @@ static void becke_vec2_simd(int n, int ms,
 // the shell. Positive scores use floor(score)+1 saturated at 255. Adding
 // two labels lets numint screen AO products without exponentiation.
 static void screen_panels(int cart, int nbas, const int *atm, const int *bas,
-                          const double *env, int n_panels, const double *panels,
-                          int bins, double cutoff, uint8_t *mask) {
+                          const double *env, const int *shell_sizes,
+                          int n_panels, const double *panels, int bins, double cutoff,
+                          uint8_t *mask, int64_t *norm_offsets) {
     struct Shell {
         double alpha, half_l, peak, log_c, tail, peak_hl_log, rr_zero;
     };
@@ -633,6 +635,7 @@ static void screen_panels(int cart, int nbas, const int *atm, const int *bas,
         const double *py = px + B, *pz = px + 2 * B;
         uint8_t *mrow = mask + size_t(b) * nbas;
         std::fill_n(mrow, nbas, uint8_t(0));
+        int active_aos = 0;
 
         // SIMD over centers keeps one running minimum per lane.
         for (int base = 0; base < n_runs; base += D) {
@@ -671,12 +674,20 @@ static void screen_panels(int cart, int nbas, const int *atm, const int *bas,
                         }
                     }
                     double val = bins + log_ao * scale;
-                    if (val > 0.0)
+                    if (val > 0.0) {
                         mrow[i] = val > 254.0 ? uint8_t(255) : uint8_t(val + 1.0);
+                        active_aos += shell_sizes[i];
+                    }
                 }
             }
         }
+        // Reserve one header and one AONorm per group of up to three AOs.
+        // Counting here avoids a second pass over the panel-by-shell mask.
+        norm_offsets[b + 1] = 1 + (active_aos + 2) / 3;
     }
+    norm_offsets[0] = 0;
+    for (int b = 0; b < n_panels; ++b)
+        norm_offsets[b + 1] += norm_offsets[b];
 }
 
 // atom_element_ids indexes reusable atom-centered templates. atom_grid_offsets
@@ -687,7 +698,7 @@ static void screen_panels(int cart, int nbas, const int *atm, const int *bas,
 // grid if every weight falls at or below the cutoff.
 int build_native_grid(
         int cart, int nbas,
-        const int *atm, const int *bas, const double *env,
+        const int *atm, const int *bas, const double *env, const int *shell_sizes,
         int bins, double grid_cutoff,
         int n, int ng,
         int n_elements, int n_angular_grids,
@@ -696,7 +707,7 @@ int build_native_grid(
         const double *angular_coords_weights, const int *angular_offsets,
         const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out) {
+        double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets) {
     // 1. Expand and bound each element's radial-angular grid once.
     const size_t u_tot = element_grid_offsets[n_elements];
     std::unique_ptr<double[]> storage(new double[4 * u_tot]);
@@ -938,7 +949,7 @@ int build_native_grid(
         constexpr int B2 = 2 * BLANES;
         const size_t stride = (n <= 16) ? size_t(B) : size_t(B2);
         vector<double> buf(n > 1 ? (size_t(2) * n * stride + 16) : 16);
-        double *r = reinterpret_cast<double *>((uintptr_t(buf.data()) + 63) & ~uintptr_t(63));
+        double *r = align64(buf.data());
         double *p = r + size_t(n) * stride;
         vector<double> d2_vec(n_soa_cap);
         vector<uint8_t> tag(n, 0), need_owner(n, 0);
@@ -1086,8 +1097,8 @@ int build_native_grid(
 
 
     const int n_panels_act = (ng_act + B - 1) / B;
-    screen_panels(cart, nbas, atm, bas, env,
-                  n_panels_act, panels_out, bins, grid_cutoff, screen_out);
+    screen_panels(cart, nbas, atm, bas, env, shell_sizes,
+                  n_panels_act, panels_out, bins, grid_cutoff, screen_out, norm_offsets);
 
     return ng_act;
 }

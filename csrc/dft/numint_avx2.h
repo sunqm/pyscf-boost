@@ -4,11 +4,26 @@
 #include <immintrin.h>
 
 using Vec = __m256d;
+using Vecf = __m256;
 // scatter_rows = 6 matches the 6-column ket tile so all six rows share each
 // pocket column index load over their common prefix.
 constexpr int lanes=4, rows=2, cols=6, scatter_rows=6;
 static inline Vec loadv(const double *a) { return _mm256_loadu_pd(a); }
 static inline void storev(double *a, Vec x) { _mm256_storeu_pd(a,x); }
+static inline Vecf loadv(const float *a) { return _mm256_loadu_ps(a); }
+
+template<bool add>
+static inline void store_wide(double *dst, Vecf x) {
+    Vec lo = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+    Vec hi = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+    if constexpr (add) {
+        lo += loadv(dst);
+        hi += loadv(dst + lanes);
+    }
+    storev(dst, lo);
+    storev(dst + lanes, hi);
+}
+
 static inline double hsum(Vec x) {
     __m128d v = _mm_add_pd(_mm256_castpd256_pd128(x), _mm256_extractf128_pd(x, 1));
     return _mm_cvtsd_f64(_mm_hadd_pd(v, v));
@@ -23,8 +38,6 @@ static inline bool any_negative(const double *field) {
     return _mm256_movemask_pd(mask) != 0;
 }
 
-// Fold prior partial sums into the FMAs on AVX2.
-constexpr bool preload_reflected=true;
 constexpr bool clip_to_diagonal_first=true;
 
 // Transpose whole SIMD tiles from AO-major into point-major storage.
@@ -49,4 +62,10 @@ static void transpose_ao(int n, int m, const double *src, double *dst, int ld,
             _mm256_storeu_pd(dst+(i+3)*ld+j,_mm256_permute2f128_pd(y,w,0x31));
         }
     }
+}
+
+static inline double hsum(Vecf x) {
+    __m128 v = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    v = _mm_hadd_ps(v, v);
+    return _mm_cvtss_f32(_mm_hadd_ps(v, v));
 }

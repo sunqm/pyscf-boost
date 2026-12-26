@@ -137,7 +137,8 @@ class Grids(gg.Grids):
         self.stdout = mol.stdout
         self.verbose = mol.verbose
         self.symmetry = mol.symmetry
-        self.atom_grid = {}  # Triggers reset() in PySCF's __setattr__.
+        object.__setattr__(self, 'atom_grid', {})
+        self.reset()
 
     @property
     def coords(self):
@@ -152,6 +153,9 @@ class Grids(gg.Grids):
             self.mol = mol
         self._panels = self._coords = self.weights = None
         self._screen = self._overlap = self._vpairs = None
+        # Cached per-panel norms of AO values and gradients. NumInt uses them
+        # to estimate roundoff and decide which density products can use FP32.
+        self._ao_norms = None
         self.non0tab = self.screen_index = None
         self.atm_idx = self.quadrature_weights = None
         return self
@@ -185,20 +189,27 @@ class Grids(gg.Grids):
         panels_buf = np.empty((n_panels_cap, 3, PANEL_SIZE), dtype=np.float64)
         weights_buf = np.empty(ng, dtype=np.float64)
         screen_buf = np.empty((n_panels_cap, mol.nbas), dtype=np.uint8)
+        shell_sizes = np.diff(mol.ao_loc_nr())
+        norm_offsets = np.empty(n_panels_cap + 1, dtype=np.int64)
 
         ng_act = libdft.dft_build_native_grid(
             int(mol.cart), mol.nbas,
             mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
-            ni.NBINS, ctypes.c_double(self.cutoff),
+            shell_sizes.ctypes, ni.NBINS, ctypes.c_double(self.cutoff),
             n, ng, n_elements, n_angular_grids, *(table.ctypes for table in tables),
             atoms.ctypes, adjust.ctypes,
-            panels_buf.ctypes, weights_buf.ctypes, screen_buf.ctypes,
+            panels_buf.ctypes, weights_buf.ctypes, screen_buf.ctypes, norm_offsets.ctypes,
         )
         n_panels_act = (ng_act + PANEL_SIZE - 1) // PANEL_SIZE
         panels_buf.flags.writeable = False
         self._panels = panels_buf[:n_panels_act]
         self._screen = screen_buf[:n_panels_act]
         self.weights = weights_buf[:ng_act]
+
+        # Shell screening sizes the cache. NumInt fills the AO norms lazily.
+        offsets = norm_offsets[:n_panels_act + 1]
+        self._ao_norms = offsets, np.zeros((offsets[-1], 2), dtype=np.float32)
+
         overlap_raw = mol.get_overlap_cond()
         self._vpairs = overlap_raw < -np.log(ni.NumInt.cutoff)
         self._overlap = np.exp(-overlap_raw)

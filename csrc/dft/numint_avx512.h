@@ -4,11 +4,26 @@
 #include <immintrin.h>
 
 using Vec = __m512d;
+using Vecf = __m512;
 // scatter_rows = 4 splits the 8-column ket tile into two 4-row groups so each
 // pocket column index is loaded once per four rows over their common prefix.
-constexpr int lanes=8, rows=3, cols=8, scatter_rows=4;
+constexpr int lanes=8, rows=2, cols=8, scatter_rows=4;
 static inline Vec loadv(const double *a) { return _mm512_loadu_pd(a); }
 static inline void storev(double *a, Vec x) { _mm512_storeu_pd(a,x); }
+static inline Vecf loadv(const float *a) { return _mm512_loadu_ps(a); }
+
+template<bool add>
+static inline void store_wide(double *dst, Vecf x) {
+    Vec lo = _mm512_cvtps_pd(_mm512_castps512_ps256(x));
+    Vec hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(x, 1));
+    if constexpr (add) {
+        lo += loadv(dst);
+        hi += loadv(dst + lanes);
+    }
+    storev(dst, lo);
+    storev(dst + lanes, hi);
+}
+
 static inline double hsum(Vec x) { return _mm512_reduce_add_pd(x); }
 
 static inline bool any_negative(const double *field) {
@@ -18,8 +33,6 @@ static inline bool any_negative(const double *field) {
     return mask != 0;
 }
 
-// Add prior partial sums when storing the completed tile.
-constexpr bool preload_reflected=false;
 constexpr bool clip_to_diagonal_first=false;
 
 // Transpose whole SIMD tiles from AO-major into point-major storage.
@@ -55,3 +68,5 @@ static void transpose_ao(int n, int m, const double *src, double *dst, int ld,
         }
     }
 }
+
+static inline double hsum(Vecf x) { return _mm512_reduce_add_ps(x); }

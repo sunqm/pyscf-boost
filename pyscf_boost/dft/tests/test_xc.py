@@ -299,6 +299,33 @@ def test_weight_screen(mol):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=0)
 
 
+def test_cached_density_products(isa):
+    # Wide panels exercise both the initial AO scan and reuse on a DM update.
+    atoms = [(atom, (x, y, z)) for x in (0., 2.9, 5.8, 8.7, 11.6)
+             for atom, y, z in [('O', 0., 0.), ('H', .757, .587), ('H', -.757, .587)]]
+    mol = gto.M(atom=atoms, basis='def2-tzvp', verbose=0)
+    g = native_grids(mol)
+    cache = g._ao_norms
+    offsets, norms = cache
+    widths = (g._screen != 0) @ np.diff(mol.ao_loc_nr())
+    np.testing.assert_array_equal(np.diff(offsets), 1 + (widths + 2) // 3)
+    assert norms.dtype == np.float32
+    assert not np.any(norms[offsets[:-1], 0])
+    ni = dft.numint.NumInt()
+    dm = scf.hf.init_guess_by_minao(mol)
+    for xc, alpha in [('LDA,VWN', .6), ('PBE', .6), ('PBE', .59), ('PBE0', .6),
+                      ('R2SCAN', .6), ('R2SCAN', .59)]:
+        d = np.array([alpha * dm, (1 - alpha) * dm])
+        result = numint.nr_uks(ni, mol, g, xc, d)
+        expected = dft.numint.nr_uks(ni, mol, g, xc, d)
+        for a, b in zip(result, expected):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
+        assert g._ao_norms is cache
+        assert np.any(norms[offsets[:-1], 0])
+    g.reset()
+    assert g._ao_norms is None
+
+
 def test_incremental_xc_matrix(mol, isa, monkeypatch):
     g = native_grids(mol)
     ni = dft.numint.NumInt()

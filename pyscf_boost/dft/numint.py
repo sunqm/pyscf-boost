@@ -68,12 +68,13 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
     v = np.empty(dm.shape, dtype=np.float64)
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
     totals = np.zeros(3)
+    pos, table = grids._ao_norms
     libdft.dft_integrate(
         spin, nc, int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
         ao_loc.ctypes, dm.ctypes, v.ctypes, grids.size, grids._panels.ctypes,
         grids.weights.ctypes, screen.ctypes, grids._overlap.ctypes, grids._vpairs.ctypes,
         ni.NBINS, ctypes.c_double(grids.cutoff),
-        ctypes.c_double(cutoff), *xc_args,
+        ctypes.c_double(cutoff), *xc_args, pos.ctypes, table.ctypes,
         totals.ctypes, cache_v.ctypes, prev_wv_arg, next_wv.ctypes)
     # PySCF may modify the returned matrix in place when adding J/K.
     self._xc_matrix_cache = (screen, key, next_wv, cache_v)

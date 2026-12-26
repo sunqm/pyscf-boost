@@ -24,14 +24,14 @@ using MGGA = void (*)(const void*,size_t,const double*,const double*,const doubl
 
 using BuildNativeGrid = int(
         int cart, int nbas, const int *atm, const int *bas, const double *env,
-        int bins, double grid_cutoff, int n, int ng,
+        const int *shell_sizes, int bins, double grid_cutoff, int n, int ng,
         int n_elements, int n_angular_grids,
         const double *radial_coords, const double *radial_weights, const int *angular_grid_ids,
         const int *element_radial_offsets, const int *element_grid_offsets,
         const double *angular_coords_weights, const int *angular_offsets,
         const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out);
+        double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets);
 
 // Matches _LOCAL_XC in numint.py.
 enum class LocalXC : int { LibXC = 0, PBE, PBE0, B3LYP, R2SCAN };
@@ -43,8 +43,8 @@ using Integrate = void(
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
-        const double *fac, double *totals, double *cache_v,
-        const double *prev_wv, double *next_wv);
+        const double *fac, const int64_t *offsets, float *stats,
+        double *totals, double *cache_v, const double *prev_wv, double *next_wv);
 
 namespace dft_avx2 {
 BuildNativeGrid build_native_grid;
