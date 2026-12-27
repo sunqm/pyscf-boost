@@ -153,7 +153,9 @@ def test_range_separated_k(isa):
     sr = scf.hf.get_jk(mol, dm, hermi=0, omega=-.3, with_j=False)[1]
 
     with mol.with_range_coulomb(-.3):
-        np.testing.assert_allclose(get_k(mol, dm, 0, opt), sr, atol=1e-12, rtol=0)
+        # Roundoff in libcint 6.2.0's five-root quadrature makes PySCF's
+        # short-range K differ from full - lr by up to 4.2e-12 here.
+        np.testing.assert_allclose(get_k(mol, dm, 0, opt), sr, atol=5e-12, rtol=0)
     np.testing.assert_allclose(get_k(mol, dm, 0, opt, .3), lr, atol=1e-12, rtol=0)
     vj, vk = get_jk(mol, dm, 0, opt, omega=.3, lr_factor=.65, sr_factor=.19)
     np.testing.assert_allclose(vj, j, atol=1e-12, rtol=0)
