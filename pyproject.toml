@@ -53,3 +53,15 @@ sdist.exclude = ["*.md", "csrc/**/tags", "csrc/**/__pycache__"]
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"
 input = "pyscf_boost/__init__.py"
+
+[tool.ruff.lint]
+extend-select = ["NPY"]
+ignore = ["E741"]  # l denotes angular momentum.
+pyflakes.allowed-unused-imports = ["pyscf_boost.tests.test_isa.isa"]
+
+[tool.ruff.lint.per-file-ignores]
+"pyscf_boost/__init__.py" = ["F401"]  # Public ISA re-exports.
+# Pytest injects the imported isa fixture by name. test_vhf also saves
+# the original PySCF methods before importing the plugin.
+"pyscf_boost/dft/tests/test_xc.py" = ["F811"]
+"pyscf_boost/scf/tests/test_vhf.py" = ["F811", "E402"]

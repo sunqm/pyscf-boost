@@ -200,7 +200,7 @@ def gen_pair_hrr_avx2_hdr(out_path):
         w(f"        double* o3 = out + (r + 3) * {out_sz};")
         for i in range(0, out_sz - 3, 4):
             w(f"        {{ __m256d y0 = t[{out_slots[i]}], y1 = t[{out_slots[i+1]}], y2 = t[{out_slots[i+2]}], y3 = t[{out_slots[i+3]}];")
-            w(f"          transpose4x4(y0, y1, y2, y3);")
+            w("          transpose4x4(y0, y1, y2, y3);")
             w(f"          _mm256_storeu_pd(o0 + {i}, y0); _mm256_storeu_pd(o1 + {i}, y1); _mm256_storeu_pd(o2 + {i}, y2); _mm256_storeu_pd(o3 + {i}, y3); }}")
         for i in range((out_sz // 4) * 4, out_sz):
             w(f"        {{ alignas(32) double tmp4[4]; _mm256_store_pd(tmp4, t[{out_slots[i]}]);")
@@ -246,30 +246,40 @@ def build_os_vrr_dag(la, lb, lc, ld):
         e, f, m = state
         if f[0] + f[1] + f[2] > 0:
             ax = pick_trr_axis(e, f)
-            f1 = list(f); f1[ax] -= 1; f1 = tuple(f1)
+            f1 = list(f)
+            f1[ax] -= 1
+            f1 = tuple(f1)
             t0 = visit((e, f1, m))
             t1 = visit((e, f1, m + 1))
             kf = f1[ax]
             ke = e[ax]
             t2 = t3 = t4 = None
             if kf > 0:
-                f2 = list(f1); f2[ax] -= 1; f2 = tuple(f2)
+                f2 = list(f1)
+                f2[ax] -= 1
+                f2 = tuple(f2)
                 t2 = visit((e, f2, m))
                 t3 = visit((e, f2, m + 1))
             if ke > 0:
-                e1 = list(e); e1[ax] -= 1; e1 = tuple(e1)
+                e1 = list(e)
+                e1[ax] -= 1
+                e1 = tuple(e1)
                 t4 = visit((e1, f1, m + 1))
             vname = f"n{len(nodes)}"
             nodes.append((vname, "ket", (ax, kf, ke, t0, t1, t2, t3, t4)))
         elif e[0] + e[1] + e[2] > 0:
             ax = pick_vrr_axis(e)
-            e1 = list(e); e1[ax] -= 1; e1 = tuple(e1)
+            e1 = list(e)
+            e1[ax] -= 1
+            e1 = tuple(e1)
             v0 = visit((e1, f, m))
             v1 = visit((e1, f, m + 1))
             ke = e1[ax]
             v2 = v3 = None
             if ke > 0:
-                e2 = list(e1); e2[ax] -= 1; e2 = tuple(e2)
+                e2 = list(e1)
+                e2[ax] -= 1
+                e2 = tuple(e2)
                 v2 = visit((e2, f, m))
                 v3 = visit((e2, f, m + 1))
             vname = f"n{len(nodes)}"

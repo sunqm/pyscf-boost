@@ -19,7 +19,8 @@ def _patch_get_jk(original):
     @wraps(original)
     def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None, *,
                lr_factor=None, sr_factor=None):
-        if mol is None: mol = self.mol
+        if mol is None:
+            mol = self.mol
         if omega is None:
             assert mol.omega == 0, 'Pass omega explicitly for range-separated exchange'
         if not with_k:
@@ -28,7 +29,8 @@ def _patch_get_jk(original):
         # Cached full-range ERIs can serve unweighted full-range calls.
         if self._eri is not None and not omega and lr_factor is None and sr_factor is None:
             return original(self, mol, dm, hermi, with_j, with_k, omega)
-        if dm is None: dm = self.make_rdm1()
+        if dm is None:
+            dm = self.make_rdm1()
 
         cpu0 = (logger.process_clock(), logger.perf_counter())
         if self.opt is None:
