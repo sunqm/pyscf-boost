@@ -653,7 +653,10 @@ static inline void eval_full_rys(Vec x, Vec w_scale, Vec* __restrict__ roots, Ve
     }
 }
 
-// Pack scalar range quadratures back into the existing SIMD recurrences.
+// A lane can have a different SR interval or mixed table cell from its
+// neighbors. Evaluate those rules separately, then transpose the results
+// so the same SIMD recurrence can consume every operator. A null roots
+// pointer selects direct SR Boys moments instead of nodes and weights.
 static inline void range_batch(int n, Vec x, Vec rho, Vec* roots, Vec* weights) {
     double xs[kSimdW], rhos[kSimdW], r[13], w[13];
     v_storeu(xs, x);
@@ -667,6 +670,8 @@ static inline void range_batch(int n, Vec x, Vec rho, Vec* roots, Vec* weights) 
     }
 }
 
+// The recurrence supplies the remaining denominator factors for order m
+// as root * inv^m. F[m] must use the same scale, including tail clamping.
 struct KScale { Vec inv, root; };
 
 template<int M>
@@ -675,16 +680,29 @@ static inline KScale eval_k_boys(Vec p, Vec q, Vec d2, Vec* F) {
     Vec pq = v_mul(p, q);
     if (jk::rsh.omega) {
         if (jk::rsh.ratio) {
-            // Express the LR moments in the full kernel's scale. Each
-            // recurrence order contributes one more inverse denominator.
+            // SR + ratio*LR = full + (ratio-1)*LR. Return the full scale
+            // and multiply the LR term of order m by (d/d_lr)^(m+1/2),
+            // using the clamped denominators of the two Boys evaluations.
             Vec num = v_mul(pq, d2);
             BoysScale<M> full(num, den);
-            BoysScale<M> lr(num, v_fmadd(pq, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), den));
+            Vec lr_den = v_fmadd(pq, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), den);
+            Vec tail = v_mul(num, v_set1(1. / BoysScale<M>::end));
+            // num/lr_den <= num/den. If even the LR argument is in the
+            // tail in every lane, both denominators clamp to the same
+            // value and only the factor ratio remains.
+            if (v_all(v_cmp_ge(tail, lr_den))) {
+                full.eval(F);
+                for (int m = 0; m <= M; ++m)
+                    F[m] = v_mul(F[m], v_set1(jk::rsh.ratio));
+                return {full.inv, full.root};
+            }
+            BoysScale<M> lr(num, lr_den);
             Vec L[M+1];
             full.eval(F);
             lr.eval(L);
-            Vec a = v_div(v_mul(v_set1(jk::rsh.ratio - 1), lr.root), full.root);
-            Vec b = v_div(lr.inv, full.inv);
+            Vec d = v_max(den, tail);
+            Vec a = v_mul(v_mul(v_set1(jk::rsh.ratio - 1), lr.root), v_mul(d, full.root));
+            Vec b = v_mul(lr.inv, d);
             for (int m = 0; m <= M; ++m) {
                 F[m] = v_fmadd(a, L[m], F[m]);
                 a = v_mul(a, b);

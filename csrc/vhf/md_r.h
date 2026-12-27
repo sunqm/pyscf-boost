@@ -5,14 +5,16 @@
 namespace MD_SIMD {
 
 // Shared unrolled R recurrences for fixed and general MD kernels.
-static inline __attribute__((always_inline)) void iter_Rt_1_simd(Vec *out, Vec *Rt, Vec rx, Vec ry, Vec rz)
+template<class V>
+static inline __attribute__((always_inline)) void iter_Rt_1_simd(V *out, V *Rt, V rx, V ry, V rz)
 {
         out[1] = rz * Rt[0];
         out[2] = ry * Rt[0];
         out[3] = rx * Rt[0];
 }
 
-static inline __attribute__((always_inline)) void iter_Rt_2_simd(Vec *out, Vec *Rt, Vec rx, Vec ry, Vec rz)
+template<class V>
+static inline __attribute__((always_inline)) void iter_Rt_2_simd(V *out, V *Rt, V rx, V ry, V rz)
 {
         out[1] = rz * Rt[0];
         out[2] = rz * Rt[1] + Rt[0];
@@ -25,7 +27,8 @@ static inline __attribute__((always_inline)) void iter_Rt_2_simd(Vec *out, Vec *
         out[9] = rx * Rt[3] + Rt[0];
 }
 
-static inline __attribute__((always_inline)) void iter_Rt_3_simd(Vec *out, Vec *Rt, Vec rx, Vec ry, Vec rz)
+template<class V>
+static inline __attribute__((always_inline)) void iter_Rt_3_simd(V *out, V *Rt, V rx, V ry, V rz)
 {
         out[1] = rz * Rt[0];
         out[2] = rz * Rt[1] + Rt[0];
@@ -232,12 +235,12 @@ static inline __attribute__((always_inline)) void iter_Rt_6_simd(Vec *out, Vec *
         out[83] = rx * Rt[55] + 5 * Rt[52];
 }
 
-template<int L>
-static inline __attribute__((always_inline)) void recurrence(Vec *rt, Vec *boys, Vec *pq)
+template<int L, class V>
+static inline __attribute__((always_inline)) void recurrence(V *rt, V *boys, V *pq)
 {
         rt[0] = boys[0];
         if constexpr (L > 0) {
-                Vec prev[hermite_count(L-1)];
+                V prev[hermite_count(L-1)];
                 recurrence<L-1>(prev, boys+1, pq);
                 if constexpr (L == 1) iter_Rt_1_simd(rt, prev, pq[0], pq[1], pq[2]);
                 if constexpr (L == 2) iter_Rt_2_simd(rt, prev, pq[0], pq[1], pq[2]);

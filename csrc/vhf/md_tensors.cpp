@@ -4,7 +4,9 @@
 
 namespace md {
 
-// Offsets for the second term of the R recurrence at each order.
+// Order k stores hermite_count(k)-1 offsets because the constant term
+// comes directly from Boys. Summing these lengths for 1 <= k < l gives
+// binomial(l+3,4)-l. Only the second recurrence term needs a lookup.
 // The first term has consecutive offsets along each of z, y and x.
 constexpr int index_start(int l) { return l*(l+1)*(l+2)*(l+3)/24 - l; }
 

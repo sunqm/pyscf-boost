@@ -35,6 +35,8 @@ void get_E_cart_components(double *Ecart, int li, int lj, double ai, double aj,
         int i, j, t;
         double fac, fac1;
 
+        // The 3D coefficient is Ex*Ey*Ez. Include the Gaussian overlap
+        // prefactor Kab on just one axis so each product contains it once.
         Ex_at(0,0,0) = 1.;
         Ey_at(0,0,0) = 1.;
         Ez_at(0,0,0) = Kab;
@@ -145,6 +147,12 @@ static void get_E_tensor(double *Et, int li, int lj, double ai, double aj,
 
 // Contract a high-order E tensor as three one-dimensional factors.
 // For fixed x powers the Cartesian y,z components form contiguous rows.
+// The same factors serve the two transforms and the geometry-only bound.
+//
+// backward  bound   input                         output
+// false     false   Cartesian density block       Hermite density
+// true      false   Hermite potential             Cartesian potential block
+// true      true    Hermite Coulomb norms         per-AO-pair bounds using |E|
 template<bool backward, bool bound = false>
 static void project(int li, int lj, const double *E, const double *in, double *out)
 {

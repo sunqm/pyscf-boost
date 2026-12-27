@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <omp.h>
 #include "md_simd.h"
@@ -63,9 +64,10 @@ static void transfer_pair(MergedPair m, double *data, int gather)
 }
 
 struct PairGroup {
-        int start, count, nf;
+        int start, count, nf, blocks;
         size_t offset;
         Vec *data;
+        F32 *data32;
         int8_t sign[hermite_count(2*jk::kMaxL)];
         uint16_t *index[2*jk::kMaxL+1];
 };
@@ -89,6 +91,11 @@ static void make_index(uint16_t *idx, int a, int b)
 #else
 #define md_build_j md_build_j_avx2
 #endif
+// McMurchie-Davidson J uses the same primitive product list twice.
+// Et_dot_dm projects Cartesian D into Hermite sources (rho). Contracting
+// the R tensor gives Hermite potentials (jvec) for jengine_dot_Et to
+// project back to Cartesian J. Sorting changes the traversal order only.
+// Both transforms rely on loc continuing to address the original rows.
 extern "C"
 int md_build_j(double *vj, double *dm, int *ao_loc,
                double *c2s_norm, double tol, int *bas, int nbas, double *env, md::JCache *cache) try
@@ -124,10 +131,21 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         MDPair *pairs = records.get(npair);
         MergedPair *merged = merges.get(npair);
         auto cached = std::atomic_load(cache);
-        // Reserve 10% of the overall screening target for pair pruning.
-        // The remaining 90% covers cumulative source-bin screening.
-        const double pair_budget = 0.1 * tol;
-        const double cutoff = pair_budget / npair;
+        // Python passes tol = 10 * direct_scf_tol. The three thresholds
+        // control different approximations and do not partition tol.
+        //
+        // Decision                Estimate compared with the threshold
+        // Remove product i        B_i * sum(d) < tol AND d_i * max(B) < tol/npair
+        // Skip weak sources       B_i * scale * max(d_skipped) < screening * tol
+        // Allow FP32 sources      B_i * 2^-24 * RMS_scale < rounding * tol
+        //
+        // B is the output bound, d the density-weighted source norm.
+        // RMS_scale = sqrt(sum((coeff[l] * d)^2)) over the candidate bins.
+        // Only pruning uses absolute sums. The two statistical estimates
+        // each leave a 20% margin for underestimation (docs/scf/get_j.md).
+        constexpr double screening = .8, rounding = .8;
+        const double screen = screening * tol;
+        const double cutoff = tol / npair;
         double pre_cutoff = 0.;
         if (cached && tol > 0.) {
                 // For any product, the density norm is bounded by twice the
@@ -154,7 +172,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
 
         // Charge a removed output against the sum of all source norms.
-        // For a retained output, allow pair_budget/npair per removed source.
+        // For a retained output, allow tol/npair per removed source.
         // Each bound already contains the output shell's primitive count.
         double max_b = 0., sum_d = 0.;
         for (const MDRow &row : rows) {
@@ -171,13 +189,12 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         for (; i < last; ++i) {
                                 // Products pruned before the E transform have no pair record.
                                 if (pre_cutoff > 0. && cached->bounds[i] < pre_cutoff) continue;
-                                if (pairs[i].bound * sum_d >= pair_budget || pairs[i].density * max_b >= cutoff) {
+                                if (pairs[i].bound * sum_d >= tol || pairs[i].density * max_b >= cutoff) {
                                         pairs[keep++] = pairs[i];
                                 }
                         }
-                        // Pruned products have already been charged to the
-                        // initial cutoff. Divide this shell pair's remaining
-                        // budget only among surviving primitive products.
+                        // The output bound includes the primitive count. Only
+                        // surviving products enter subsequent screening.
                         const int live = keep - first;
                         if (live && live < count) {
                                 const double ratio = double(live) / count;
@@ -215,13 +232,13 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
         npair = unique;
 
-        const double budget = 0.9 * tol;
         // For each output primitive find the smallest source density that
-        // cannot be dropped within its share of the AO error budget.
+        // cannot be dropped by the statistical integral screen.
         // Positive doubles sort by their bit pattern. Take the exponent and
         // top three fraction bits, retaining a whole bin at the boundary.
         constexpr int NBINS = 1 << 14, SHIFT = 49;
         auto bins = std::make_unique<double[]>(NBINS);
+        auto squares = std::make_unique<double[]>(NBINS);
         int64_t gap = 0;
         int sources = 0;
         int low = NBINS, high = 0, min_bound = NBINS, max_bound = 0;
@@ -229,7 +246,15 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         double upper[3] = {-INFINITY, -INFINITY, -INFINITY};
         for (int i = 0; i < npair; ++i) {
                 int bin = bits(pairs[i].density) >> SHIFT;
-                bins[bin] += pairs[i].density;
+                const double d = pairs[i].density;
+                bins[bin] = std::max(bins[bin], d);
+                if (pairs[i].l <= 3) {
+                        // GPU statistical factors by source order in units
+                        // of float roundoff, tested with CPU Coulomb norms.
+                        constexpr double coeff[] = {16.54, 19.31, 22.54, 26.38};
+                        const double e = coeff[pairs[i].l] * d;
+                        squares[bin] += e*e;
+                }
                 int b = bits(pairs[i].bound) >> SHIFT;
                 if (bin > 0) {
                         gap += b - bin;
@@ -244,7 +269,29 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 low = std::min(low, bin);
                 high = std::max(high, bin);
         }
-        for (int k = low+1; k <= high; ++k) bins[k] += bins[k-1];
+        // The output bound includes angular and primitive contraction
+        // factors. For screening, scale the largest omitted source by
+        // sqrt(nao) with the GPU floor of 40 for coherent same-atom sums.
+        // Combine FP32 errors in quadrature within and across SIMD blocks.
+        // These are statistical estimates, so validate both the total AO
+        // error and the change at fixed screening (docs/scf/get_j.md).
+        const double scale = std::max(40., std::sqrt(double(ao_loc[nbas])));
+        double peak_source = 0., sum_sq = 0.;
+        for (int k = low; k <= high; ++k) {
+                peak_source = std::max(peak_source, bins[k]);
+                bins[k] = scale * peak_source;
+                sum_sq += squares[k];
+                squares[k] = std::sqrt(sum_sq);
+        }
+        // These are build-wide eligibility checks, before the row split.
+        // The span in bohr limits loss of precision after recentering.
+        // Here a is still the exponent sum in bohr^-2. Restrict it before
+        // inversion to keep scaled Boys factors through order six in range.
+        bool mixed = tol > 0.;
+        for (int k = 0; k < 3; ++k) mixed &= upper[k]-lower[k] < 0x1p10;
+        for (int i = 0; mixed && i < npair; ++i)
+                mixed &= pairs[i].a > 0x1p-10 && pairs[i].a < 0x1p20;
+
         // As the output bound decreases, the first source bin we have
         // to include only moves forward. Start from the upper edge of
         // each output bin, then refine using the actual bound below.
@@ -253,7 +300,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 uint64_t edge = uint64_t(b+1) << SHIFT;
                 double upper_b;
                 std::memcpy(&upper_b, &edge, sizeof(edge));
-                while (k <= high && upper_b * bins[k] < budget) ++k;
+                while (k <= high && upper_b * bins[k] < screen) ++k;
                 start[b] = k;
         }
         double grid[3];
@@ -262,15 +309,14 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         // Balance source and output priorities in log space. The density
         // scale can change by many octaves between successive SCF steps.
         // Eight bins per factor of two give sources one extra octave.
-        // Discarding four low bits below leaves two-octave bands with
-        // 4 exponent classes * 4^3 spatial cells per band.
+        // Each two-octave band contains four exponent classes and 4^3 spatial cells.
         int shift = sources ? int(gap / sources) + 8 : 0;
         int first = high+1, key_lo = INT32_MAX, key_hi = 0;
         for (int i = 0; i < npair; ++i) {
                 int dbin = bits(pairs[i].density) >> SHIFT;
                 int bbin = bits(pairs[i].bound) >> SHIFT;
                 int lo = start[bbin];
-                while (lo <= high && pairs[i].bound * bins[lo] < budget) ++lo;
+                while (lo <= high && pairs[i].bound * bins[lo] < screen) ++lo;
                 int priority = std::max(bbin, dbin + shift);
                 // Within a coarse priority band, order product centers
                 // spatially so lanes are more likely to use the same Boys path.
@@ -294,11 +340,24 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 if (pairs[i].bin <= high || pairs[i].dbin >= first)
                         pairs[nactive++] = pairs[i];
         if (!nactive) return 0;
+        // Bound conversion and product magnitudes by the largest entry
+        // of each Hermite row. Very small components matter only relative
+        // to the norm of the entire row.
+        for (int i = 0; mixed && i < nactive; ++i) {
+                MDPair *p = pairs+i;
+                if (p->l > 3) continue;
+                double peak = 0.;
+                for (int k = 0; k < hermite_count(p->l); ++k)
+                        peak = std::max(peak, std::abs(rho[p->loc+k]));
+                mixed &= peak == 0. || (peak > 0x1p-86 && peak < 0x1p32);
+        }
         // Counting sort by angular order and decreasing priority.
         int width = high + 2 - first;
         int stride = key_hi + 1 - key_lo;
         int nkeys = (lmax+1)*stride;
         int ncounts = nkeys + 2*(lmax+1)*width;
+        // Two precision limits for each ket order from zero through three.
+        if (mixed) ncounts += 8*width;
         int *counts = integers.get(ncounts);
         std::fill_n(counts, ncounts, 0);
         MDPair *sorted = ordered.get(nactive);
@@ -310,9 +369,10 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 sorted[--counts[pairs[i].l*stride + key_hi-pairs[i].priority]] = pairs[i];
         }
         int *ends = counts + nkeys;
+        int *stops = ends + 2*(lmax+1)*width;
         pairs = sorted;
         PairGroup groups[2*jk::kMaxL+1] = {};
-        size_t nvec = 0, nblock = 0;
+        size_t nvec = 0, nblock = 0, nfloat = 0;
         for (int l = 0, end = 0; l <= lmax; ++l) {
                 PairGroup *g = groups + l;
                 g->start = end;
@@ -321,6 +381,13 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 g->nf = hermite_count(l);
                 g->offset = nvec;
                 int blocks = (g->count + kSimdW-1) / kSimdW;
+                // One packed FP32 vector covers two consecutive FP64 blocks.
+                // Pad only groups that can use the mixed kernels.
+                if (mixed && l <= 3) {
+                        blocks += blocks & 1;
+                        nfloat += size_t(blocks/2)*(g->nf+4);
+                }
+                g->blocks = blocks;
                 nblock += blocks;
                 nvec += (size_t)blocks * g->nf;
                 // Exclusive stops relative to g->start for a bra pair p.
@@ -339,6 +406,27 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         end_at[k] = std::max(end_at[k], end_at[k+1]);
                 for (int k = 1; k < width; ++k)
                         target[k] = std::max(target[k], target[k-1]);
+                if (mixed && l <= 3) {
+                        int *strong = stops+2*l*width;
+                        // x is the screening estimate per unit output bound
+                        // just below cutoff k. Since B_i*x < screening*tol,
+                        // squares[first+r] < x*ratio suffices for the FP32
+                        // test above without a division by B_i for each row.
+                        // The two halves of strong mirror end_at and target.
+                        // They store exclusive FP64 stops in ket products,
+                        // not bin numbers. A zero x leaves no extra FP32 bins.
+                        constexpr double ratio = rounding/(screening*0x1p-24);
+                        int r = 0;
+                        for (int k = 0; k < width; ++k) {
+                                double x = first+k > low ? bins[first+k-1] : 0.;
+                                r = std::max(k, r);
+                                while (r < width-1 && squares[first+r] < x*ratio) {
+                                        strong[width+r++] = k ? target[k-1] : 0;
+                                }
+                                strong[k] = end_at[r];
+                                strong[width+r] = target[k];
+                        }
+                }
         }
         // A packed derivative offset depends only on the two angular
         // orders. Fixed rows use compile-time offsets and need no table.
@@ -358,13 +446,27 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         // C++17 new honors the vector type's alignment. Only the thread-local
         // ket accumulators must be zeroed before entering the row kernels.
         static thread_local Buffer<Vec> packed, ket_work, row_work;
-        // Tile only the per-thread ket potentials (144 KiB per worker).
-        // All workers share the complete packed input across tiles.
-        constexpr size_t tile = 144 * 1024 / sizeof(Vec);
-        Vec *ket_j = ket_work.get(std::min(nvec, tile)*nthreads);
+        // Keep up to 576 KiB of FP64 ket output in one pass to avoid
+        // revisiting the bra rows. For larger outputs, use 144 KiB tiles
+        // per worker. FP32 partial sums need another half tile.
+        constexpr size_t tile_capacity = 144 * 1024 / sizeof(Vec);
+        const size_t tile = nvec <= 4*tile_capacity ? nvec : tile_capacity;
+        Vec *ket_j = ket_work.get(tile*nthreads);
         Vec *buf = row_work.get(scratch*nthreads);
+        static thread_local Buffer<F32> packed32, ket_work32;
+        F32 *ptr32 = mixed ? packed32.get(nfloat) : nullptr;
+        size_t stride32 = tile/2;
+        F32 *ket_j32 = mixed ? ket_work32.get(stride32*nthreads) : nullptr;
+        double origin[3];
+        for (int a = 0; a < 3; ++a) origin[a] = (lower[a]+upper[a])*.5;
 
-        // Consecutive SIMD blocks hold inverse exponent, center and Hermite density.
+        // Each block is a structure of arrays with one ket product per lane.
+        // Vector index    data (FP64)           data32 (FP32, twice the lanes)
+        // 0               inverse exponent      same
+        // 1..3            product center        center minus origin
+        // 4..nf+3         signed Hermite rho    same
+        // Padding repeats a valid geometry so reciprocals stay finite.
+        // Its zero density contributes nothing and its outputs are ignored.
         Vec *ptr = packed.get(nvec + 4*nblock);
         for (int l = 0; l <= lmax; ++l) {
                 PairGroup *g = groups + l;
@@ -376,7 +478,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 for (int u = 0; u <= l-t; ++u)
                 for (int v = 0; v <= l-t-u; ++v)
                         g->sign[n++] = (t+u+v)%2 ? -1 : 1;
-                for (int i = 0; i < g->count; i += kSimdW) {
+                for (int i = 0; i < g->blocks*kSimdW; i += kSimdW) {
                         for (int lane = 0; lane < kSimdW; ++lane) {
                                 MDPair *p = pairs + g->start + std::min(i+lane, g->count-1);
                                 ptr[0][lane] = p->a;
@@ -386,21 +488,41 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         }
                         ptr += g->nf+4;
                 }
+                if (mixed && l <= 3) {
+                        // Translate both centers in FP64 before packing. Store the
+                        // same fields in both layouts, with twice as many lanes.
+                        g->data32 = ptr32;
+                        for (Vec *src = g->data; src < ptr; src += 2*(g->nf+4)) {
+                                for (int k = 0; k < g->nf+4; ++k) {
+                                        Vec lo = src[k], hi = src[g->nf+4+k];
+                                        if (k >= 1 && k <= 3) {
+                                                lo -= v_set1(origin[k-1]);
+                                                hi -= v_set1(origin[k-1]);
+                                        }
+                                        ptr32[k] = pack_f32(lo, hi);
+                                }
+                                ptr32 += g->nf+4;
+                        }
+                }
         }
 
-        // Bound the private output and keep it in cache. Combine small
-        // angular groups into one tile and split large ones at SIMD boundaries.
-        constexpr int block_size = 8;
+        // Aim for 16 tasks per worker on the first tile to balance uneven
+        // row costs. Widen FP32 ket sums after at most 32 bra rows.
+        // On three AVX-512 cases 128 vs 32 bra rows changed time by <0.4%
+        // but doubled the peak arithmetic error at fixed screening.
+        const int block_size = std::clamp(nactive / (16 * nthreads), 8, 32);
         size_t offset = 0;
         for (int begin = 0; begin < nactive;) {
                 int l0 = pairs[begin].l;
                 int stop = nactive;
                 size_t next = nvec;
+                // Combine angular groups and split large ones at SIMD boundaries.
                 if (nvec-offset > tile) {
                         int l = l0;
                         while (l < lmax && groups[l+1].offset <= offset+tile) ++l;
                         PairGroup *g = groups + l;
                         int n = (offset+tile-g->offset) / g->nf;
+                        if (mixed && l <= 3) n &= ~1;
                         stop = g->start + n*kSimdW;
                         next = g->offset + n*g->nf;
                 }
@@ -413,6 +535,8 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         // Only actual team members initialize a slice.
                         const int team = omp_get_num_threads();
                         std::fill_n(ket_j + tid*stride, stride, v_zero());
+                        F32 *out32 = mixed ? ket_j32 + tid*stride32 : nullptr;
+                        if (mixed) std::fill_n(out32, stride32, F32{});
 #pragma omp for schedule(dynamic)
                         for (int block = 0; block < blocks; ++block) {
                                 int start = begin + (team > 1 ? blocks-1-block : block) * block_size;
@@ -423,6 +547,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                                         int limit = stop - g->start;
                                         Vec *ket = g->data + base/kSimdW*(g->nf+4);
                                         Vec *out = ket_j + tid*stride + (g->offset + base/kSimdW*g->nf - offset);
+                                        int first32 = limit, end32 = 0;
                                         const int *targets = ends + 2*l*width;
                                         for (int i = std::max(start, g->start); i < end; ++i) {
                                                 MDPair *p = pairs + i;
@@ -430,10 +555,45 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                                                 int to_ket = p->dbin < first ? 0 : targets[width + p->dbin-first];
                                                 int to_bra = targets[p->bin-first];
                                                 int lo = std::min(std::min(last+1, limit), std::max(to_ket, to_bra));
-                                                if (lo > base)
-                                                        MD_j_row(p, l, lo-base, last-base, to_bra-base, to_ket-base,
-                                                                 ket, out, rho, jvec,
-                                                                 buf+tid*scratch, groups[p->l].index[l]);
+                                                if (lo <= base) continue;
+                                                int mid = lo;
+                                                // Stops are relative to g->start. The triangle
+                                                // guarantees l <= p->l, so checking the bra order
+                                                // suffices for both sides of the FP32 kernel.
+                                                //
+                                                // [base, mid)  MD_j_row_fp64 if either direction needs it
+                                                // [mid, lo)    MD_j_row_fp32 for weak interactions
+                                                // [lo, limit)  outside the triangle or both screens
+                                                if (mixed && p->l <= 3) {
+                                                        int *strong = stops+2*l*width;
+                                                        int full = strong[p->bin-first];
+                                                        if (p->dbin >= first) full = std::max(full, strong[width+p->dbin-first]);
+                                                        // Round the strong prefix up to a packed vector.
+                                                        mid = std::min(lo, (full+kFloatWidth-1)/kFloatWidth*kFloatWidth);
+                                                        mid = std::max(mid, base);
+                                                }
+                                                if (mid > base)
+                                                        MD_j_row_fp64(p, l, mid-base, last-base, to_bra-base, to_ket-base,
+                                                                      ket, out, rho, jvec,
+                                                                      buf+tid*scratch, groups[p->l].index[l]);
+                                                if (mid < lo) {
+                                                        int b = (mid-base)/kFloatWidth;
+                                                        first32 = std::min(first32, b);
+                                                        end32 = std::max(end32, (lo-base+kFloatWidth-1)/kFloatWidth);
+                                                        MD_j_row_fp32(p, l, lo-mid, last-mid, to_bra-mid, to_ket-mid,
+                                                                      g->data32 + mid/kFloatWidth*(g->nf+4), origin,
+                                                                      out32+b*g->nf, rho, jvec);
+                                                }
+                                        }
+                                        // Reuse the same scratch for each angular group. Only
+                                        // the span touched by this block needs to be cleared.
+                                        for (int b = first32; b < end32; ++b) {
+                                                for (int k = 0; k < g->nf; ++k) {
+                                                        F32 &v = out32[b*g->nf+k];
+                                                        out[2*b*g->nf+k] += widen_lo(v);
+                                                        out[(2*b+1)*g->nf+k] += widen_hi(v);
+                                                        v = F32{};
+                                                }
                                         }
                                 }
                         }

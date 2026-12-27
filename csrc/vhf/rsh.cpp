@@ -1,6 +1,7 @@
 #include "rsh.h"
 #include "quadrature.h"
 #include <mutex>
+#include <immintrin.h>
 
 namespace jk {
 
@@ -44,12 +45,15 @@ static void short_range(int n, double x, double low, double end,
 
 constexpr int degree = 11;
 constexpr int nodes = degree + 1;
+// Resolution counts cells, not interpolation nodes. Orders 10..13
+// use a finer grid on both axes. At fixed n, increasing both counts
+// by 25% raises the fully populated coefficient footprint by 56.25%.
 static int x_bins(int n) { return n <= 9 ? 16 : 20; }
 static int split_bins(int n) { return n <= 9 ? 64 : 80; }
 
 struct Cell {
     std::once_flag once;
-    std::unique_ptr<double[]> samples;
+    std::unique_ptr<double[]> coeff;
 };
 
 struct MixedTable {
@@ -58,6 +62,11 @@ struct MixedTable {
     std::unique_ptr<Cell[]> grid[14];
 };
 
+// The dimensionless split coordinate absorbs omega and the exponents.
+// Only the LR/SR ratio changes the measure at fixed table coordinates.
+// Cache the latest ratio, keeping earlier tables alive for in-flight builds.
+// Allocate cell descriptors by root count here. The first worker to use a
+// cell builds its coefficients, so unvisited cells cost no coefficient storage.
 std::shared_ptr<MixedTable> mixed_table(int max_roots, double ratio) {
     static std::mutex mutex;
     static std::shared_ptr<MixedTable> cache;
@@ -71,39 +80,55 @@ std::shared_ptr<MixedTable> mixed_table(int max_roots, double ratio) {
     return cache;
 }
 
-// First-kind Chebyshev nodes and barycentric weights on [0,1].
+// First-kind Chebyshev nodes on [0,1] and the discrete cosine transform
+// from function values at those nodes to polynomial coefficients.
 struct Interpolation {
-    double node[nodes], weight[nodes];
+    double node[nodes], projection[nodes][nodes];
+
     Interpolation() {
         for (int i = 0; i < nodes; ++i) {
             long double angle = std::acos(-1.L) * (2*i+1) / (2*nodes);
             node[i] = .5L + .5L * std::cos(angle);
-            weight[i] = (i%2 ? -1 : 1) * std::sin(angle);
+            for (int k = 0; k < nodes; ++k)
+                projection[k][i] = (k ? 2.L : 1.L) / nodes * std::cos(k*angle);
         }
     }
 
-    double coefficients(double x, double* c) const {
-        double sum = 0;
+    // Transform each row and transpose. Two passes restore the original
+    // axis order, keeping all roots and weights of one grid point together.
+    void project(const double* src, double* dst, int width) const {
         for (int i = 0; i < nodes; ++i) {
-            if (x == node[i]) {
-                std::fill_n(c, nodes, 0.);
-                c[i] = 1;
-                return 1;
+            for (int j = 0; j < nodes; ++j) {
+                double* row = dst + (j*nodes+i)*width;
+                std::fill_n(row, width, 0.);
+                for (int a = 0; a < nodes; ++a) {
+                    const double* values = src + (i*nodes+a)*width;
+                    for (int k = 0; k < width; ++k)
+                        row[k] += projection[j][a] * values[k];
+                }
             }
-            c[i] = weight[i] / (x - node[i]);
-            sum += c[i];
         }
-        return 1 / sum;
     }
 };
 
-// The rational x grid resolves the rapid change near zero. Quadratic
-// spacing at both ends of the split grid resolves narrow LR/SR intervals.
+static void chebyshev_basis(double x, double* c) {
+    c[0] = 1.;
+    c[1] = 2*x - 1.;
+    for (int k = 2; k < nodes; ++k)
+        c[k] = 2*c[1]*c[k-1] - c[k-2];
+}
+
+// Inverse of the coordinate maps in range_quadrature. The rational grid
+// concentrates cells near x=0 and maps x=100 to z=1 (1.36 = 1 + 36/100).
+// The outer quarters in s resolve narrow LR/SR intervals quadratically.
+// They join the linear middle at b=1/6 and 5/6 with matching slopes.
+// Each cell stores [x degree][split degree][root0, weight0, ...].
+// At 12*12*2*n doubles per cell this is 2304*n bytes, independent of ISA.
 static void build_cell(Cell& cell, const Interpolation& fit, int n,
                        int ix, int is, double ratio) {
     const auto& gl = legendre(n);
-    cell.samples.reset(new double[nodes*nodes*2*n]);
-    double* out = cell.samples.get();
+    cell.coeff.reset(new double[nodes*nodes*2*n]);
+    double* out = cell.coeff.get();
     for (double u : fit.node) {
         double z = (ix+u) / x_bins(n);
         double x = 36*z / (1.36-z);
@@ -124,12 +149,43 @@ static void build_cell(Cell& cell, const Interpolation& fit, int n,
             }
         }
     }
+    // Project once per cell so repeated lookups need no barycentric divisions.
+    double tmp[nodes*nodes*26];
+    fit.project(cell.coeff.get(), tmp, 2*n);
+    fit.project(tmp, cell.coeff.get(), 2*n);
+}
+
+// Interpolate four columns at once. Each root and weight sees
+// the same two 12-point sums as in the scalar formula. For odd n
+// the last load overlaps by two columns to stay within the row.
+template<int N>
+static void interpolate(const double* p, const double* cx, const double* cs, double* result) {
+    constexpr int blocks = (N+1)/2;
+    __m256d out[blocks] = {};
+    for (int i = 0; i < nodes; ++i) {
+        __m256d row[blocks] = {};
+        for (int j = 0; j < nodes; ++j, p += 2*N) {
+            __m256d c = _mm256_set1_pd(cs[j]);
+            for (int k = 0; k < blocks; ++k) {
+                __m256d v = _mm256_loadu_pd(p + std::min(4*k, 2*N-4));
+                row[k] = _mm256_fmadd_pd(c, v, row[k]);
+            }
+        }
+        __m256d c = _mm256_set1_pd(cx[i]);
+        for (int k = 0; k < blocks; ++k)
+            out[k] = _mm256_fmadd_pd(c, row[k], out[k]);
+    }
+    for (int k = 0; k < blocks; ++k)
+        _mm256_storeu_pd(result + std::min(4*k, 2*N-4), out[k]);
 }
 
 void range_quadrature(int n, double x, double rho, double* roots, double* weights) {
     const double low = -rsh.omega / std::sqrt(rsh.omega*rsh.omega + rho);
     // Beyond x*u^2=100 the omitted moment is bounded by 7 exp(-100).
-    // Rescale u to [0,1] so the same table covers the entire tail.
+    // Substitute u = end*v on the retained interval. The new argument
+    // x*end^2 is at most 100. Undo the change of variable with end^2
+    // for each squared node and end for each weight. If low >= end,
+    // only the LR part of a mixed rule remains.
     const double end = x > 100 ? std::sqrt(100/x) : 1;
     if (!rsh.ratio)
         return short_range(n, x, low, end, roots, weights);
@@ -146,17 +202,25 @@ void range_quadrature(int n, double x, double rho, double* roots, double* weight
     std::call_once(cell.once, [&] { build_cell(cell, fit, n, ix, is, rsh.ratio); });
 
     double cx[nodes], cs[nodes], result[26] = {};
-    double scale = fit.coefficients(u-ix, cx) * fit.coefficients(v-is, cs);
-    const double* p = cell.samples.get();
-    for (int i = 0; i < nodes; ++i) {
-        double row[26] = {};
-        for (int j = 0; j < nodes; ++j, p += 2*n)
-            for (int k = 0; k < 2*n; ++k) row[k] += cs[j] * p[k];
-        for (int k = 0; k < 2*n; ++k) result[k] += cx[i] * row[k];
+    chebyshev_basis(u-ix, cx);
+    chebyshev_basis(v-is, cs);
+    const double* p = cell.coeff.get();
+    if (n == 4) interpolate<4>(p, cx, cs, result);
+    else if (n == 5) interpolate<5>(p, cx, cs, result);
+    else if (n == 3) interpolate<3>(p, cx, cs, result);
+    else if (n == 6) interpolate<6>(p, cx, cs, result);
+    else if (n == 7) interpolate<7>(p, cx, cs, result);
+    else {
+        for (int i = 0; i < nodes; ++i) {
+            double row[26] = {};
+            for (int j = 0; j < nodes; ++j, p += 2*n)
+                for (int k = 0; k < 2*n; ++k) row[k] += cs[j] * p[k];
+            for (int k = 0; k < 2*n; ++k) result[k] += cx[i] * row[k];
+        }
     }
     for (int k = 0; k < n; ++k) {
-        roots[k] = result[2*k] * scale * end * end;
-        weights[k] = result[2*k+1] * scale * end;
+        roots[k] = result[2*k] * end * end;
+        weights[k] = result[2*k+1] * end;
     }
 }
 

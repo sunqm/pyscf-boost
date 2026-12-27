@@ -3,7 +3,7 @@
 //   T=0 self-ERI Schwarz bounds, 32B GroupHot, 40B hot SoA streams, suffix arrays, M_contrib)
 // - Solid harmonics C^(l) (l = 0..6 in long double), pair_hrr_general
 // - contract_k_general, contract_k_strip_cart
-// - Entry dm gather + shell-block Frobenius norms + sign-coherence metric, exit Regime 1 & Regime 2 reductions.
+// - Density gather, shell-block Frobenius norms, sign coherence and finalization of private or shared K.
 
 #include "jk_data.h"
 #include "special_tables.h"
@@ -495,6 +495,8 @@ KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
         int pcoeff = bas[ib * 8 + 6];
         int pcoord = atm[atom_id * 6 + 1];
         int nao_s = cart ? ncart(l) : nsph(l);
+        // A quartet needs floor(sum(l)/2)+1 roots. Four copies of the
+        // largest shell set the upper limit for this basis (13 for i).
         opt->max_roots = std::max(opt->max_roots, 2*l + 1);
         if (l >= 4) opt->has_high_l = true;
         const double cfac = l == 0 ? kSpFac0 : l == 1 ? kSpFac1 :
@@ -835,8 +837,11 @@ KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
             }
             bg.shell_bound = bg.suf[0];
 
-            // 4b. Certified exact contracted Cauchy-Schwarz q_bound per group (Scheme 4)
-            //     Uses Minkowski triangle inequality on prefix K_act <= 48 + certified tail bg.suf[K_act].
+            // Tighten the triangle bound using a contracted self integral
+            // for the largest primitives. Its cost grows quadratically
+            // with K_act. Stop at 48 or when at most 0.1% of the original
+            // bound remains. The full omitted suffix bound is added back
+            // to the prefix norm, so neither cap drops integral terms.
             if (npr <= 1 || bg.suf[0] <= 1e-11) continue;
             int K_act = 1;
             const int K_cap = std::min(npr, 48);
@@ -1455,6 +1460,16 @@ void contract_k_strip_cart(const double* __restrict__ strip_eri,
     }
 }
 
+// D_int and the contracted accumulator A both use the internal AO order.
+// Both private and shared K finalizers undo the permutation and restore
+// the orientation omitted by the symmetric quartet traversal.
+//
+// hermi   D_int before contraction       K after worker reduction
+// 0       D                              A (both orientations explicit)
+// 1       (D + D^T)/2                    A + A^T
+// 2       (D - D^T)/2                    A - A^T, zero diagonal
+//
+// These are real arrays. Python splits a complex input into real batches.
 void gather_dm_and_norms(const KCache& opt, const double* dm, int n_dm, int hermi, int nthreads,
                          double* D_int, std::vector<double>& d_frob,
                          double& max_norm, double& rho_pos) {
@@ -1695,29 +1710,29 @@ void calibrate_screening_quotas(const KCache& opt, const std::vector<double>& d_
     const double M_cert = std::max(1.0, tol_safe / std::max(tau_q_cert, 1e-300));
     // M_cert converts the reference cutoff into a contribution count.
     // Empirical cancellation models relax that count for mixed signs.
-    // With C = max(1, 0.10*sqrt(M_cert)), the group quota is tol_safe
+    // With C = max(4, 0.30*sqrt(M_cert)), the group quota is tol_safe
     // divided by the count below. Fractions multiply that group quota.
     //
     // mode          rho_pos       count                       segmented/general
-    // statistical   any           max(1, 0.45*sqrt(M_cert))   0.28 / 0.10
+    // statistical   any           max(4, 0.45*sqrt(M_cert))   0.28 / 0.10
     // certified     <= 0.65       C                           0.22 / 0.08
     //               (0.65,0.95)   geometric C to M_cert       linear to 0.05
     //               >= 0.95       M_cert                      0.05 / 0.05
     //
     // When M_cert == C the certified branch keeps its initial fractions.
-    // Its name does not guarantee an absolute error bound. In the tests
-    // in docs/scf/get_k.md, reducing 0.10 to 0.025 let the maximum error
-    // reach 1.31e-12 at tol = 1e-13, above the empirical 10*tol target.
+    // Its name does not guarantee an absolute error bound. An earlier
+    // sqrt(M_cert) coefficient of 0.025 gave errors up to 1.31e-12 at
+    // direct_scf_tol = 1e-13 (docs/scf/get_k.md). Python already applies
+    // the factor of ten and exchange scaling before passing tol here.
     const double prim_frac = opt.has_gen_ctr ? 0.08 : 0.22;
 
     if (use_statistical_screening == 1) {
-        // Pure statistical mode
-        const double M_stat = std::max(1.0, 0.45 * std::sqrt(M_cert));
+        const double M_stat = std::max(4.0, 0.45 * std::sqrt(M_cert));
         group_quota_out = tol_safe / M_stat;
         prim_quota_out = (opt.has_gen_ctr ? 0.10 : 0.28) * group_quota_out;
     } else {
         // Recover the conservative count as sign coherence approaches 0.95.
-        const double M_stat = std::max(1.0, 0.10 * std::sqrt(M_cert));
+        const double M_stat = std::max(4.0, 0.30 * std::sqrt(M_cert));
         double M_eff = M_stat;
         double pf = prim_frac;
         if (rho_pos > 0.65 && M_cert > M_stat) {
@@ -1730,20 +1745,27 @@ void calibrate_screening_quotas(const KCache& opt, const std::vector<double>& d_
     }
 }
 
-void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
+// Block both reductions so adjacent rows reuse cache lines of the
+// transposed K matrices. Each worker owns complete blocks of output rows.
+static constexpr int kReductionBlock = 16;
+
+void finalize_private_k(const KCache& opt, int n_dm, int hermi, int nthreads,
                         std::vector<double*>& K_tls_ptrs, double* vk_out) {
     const int nao = opt.nao;
     const size_t mat_sz = size_t(nao) * size_t(nao);
     const int* perm = opt.ao_perm.data();
 
     #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1 && nao >= 32)
-    for (int i = 0; i < nao; ++i) {
+    for (int ii = 0; ii < nao; ii += kReductionBlock)
+    for (int jj = 0; jj < nao; jj += kReductionBlock)
+    for (int i = ii; i < std::min(ii + kReductionBlock, nao); ++i) {
         const int pi = perm[i];
+        const int j_end = std::min(jj + kReductionBlock, nao);
         for (int h = 0; h < n_dm; ++h) {
             const size_t hoff = size_t(h) * mat_sz;
             double* out_h = vk_out + hoff;
             if (hermi == 1) {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     double s = 0.0;
                     const size_t ij = hoff + size_t(i) * nao + j;
                     const size_t ji = hoff + size_t(j) * nao + i;
@@ -1753,7 +1775,7 @@ void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
                     out_h[size_t(pi) * nao + perm[j]] = s;
                 }
             } else if (hermi == 2) {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     if (i == j) {
                         out_h[size_t(pi) * nao + perm[j]] = 0.0;
                     } else {
@@ -1767,7 +1789,7 @@ void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
                     }
                 }
             } else {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     double s = 0.0;
                     const size_t ij = hoff + size_t(i) * nao + j;
                     for (int t = 0; t < nthreads; ++t) {
@@ -1780,31 +1802,34 @@ void finalize_k_regime1(const KCache& opt, int n_dm, int hermi, int nthreads,
     }
 }
 
-void finalize_k_regime2(const KCache& opt, int n_dm, int hermi, int nthreads,
-                        double* K_global, double* vk_out) {
+void finalize_shared_k(const KCache& opt, int n_dm, int hermi, int nthreads,
+                       double* K_global, double* vk_out) {
     const int nao = opt.nao;
     const size_t mat_sz = size_t(nao) * size_t(nao);
     const int* perm = opt.ao_perm.data();
 
     #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1 && nao >= 32)
-    for (int i = 0; i < nao; ++i) {
+    for (int ii = 0; ii < nao; ii += kReductionBlock)
+    for (int jj = 0; jj < nao; jj += kReductionBlock)
+    for (int i = ii; i < std::min(ii + kReductionBlock, nao); ++i) {
         const int pi = perm[i];
+        const int j_end = std::min(jj + kReductionBlock, nao);
         for (int h = 0; h < n_dm; ++h) {
             const size_t hoff = size_t(h) * mat_sz;
             const double* src_h = K_global + hoff;
             double* out_h = vk_out + hoff;
             if (hermi == 1) {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     out_h[size_t(pi) * nao + perm[j]] =
                         src_h[size_t(i) * nao + j] + src_h[size_t(j) * nao + i];
                 }
             } else if (hermi == 2) {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     out_h[size_t(pi) * nao + perm[j]] =
                         (i == j) ? 0.0 : (src_h[size_t(i) * nao + j] - src_h[size_t(j) * nao + i]);
                 }
             } else {
-                for (int j = 0; j < nao; ++j) {
+                for (int j = jj; j < j_end; ++j) {
                     out_h[size_t(pi) * nao + perm[j]] = src_h[size_t(i) * nao + j];
                 }
             }

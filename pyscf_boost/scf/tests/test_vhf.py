@@ -51,13 +51,15 @@ def test_md_j_zero_density():
 
 def test_md_j_tiled_bounds_cache(isa):
     # Distant centers let the second build prune interatomic products
-    # before the E transform.
-    # The remaining one-center products still span two 144 KiB ket tiles.
+    # before the E transform. The one-center products alone exceed the
+    # 576 KiB single-tile limit on both ISAs.
     basis = [[l, *[[a, 1.] for a in np.geomspace(l, 5*l, 4)]] for l in (1, 2)]
-    mol = gto.M(atom=[('He', (0, 0, i*12)) for i in range(25)], basis=basis, unit='B')
+    mol = gto.M(atom=[('He', (0, 0, i*12)) for i in range(100)], basis=basis, unit='B')
     dm = np.random.default_rng(12).normal(size=(mol.nao, mol.nao))
+    # Limit the reference build to density blocks involving the first atom.
+    dm[8:, 8:] = 0.
     dm = (dm + dm.T) * .5
-    ref = scf.hf.get_jk(mol, dm, with_k=False)[0]
+    ref = scf.hf.SCF(mol).get_j(dm=dm)
     opt = VHFOpt(mol)
     for scale in (1., -.5):
         j, _ = get_jk(mol, dm*scale, vhfopt=opt, with_j=True, with_k=False)
@@ -80,6 +82,19 @@ def test_md_j_screening_and_threads(isa):
                 j, _ = get_jk(mol, dm, hermi=0, with_j=True, with_k=False,
                               direct_scf_tol=tol)
                 assert np.max(np.abs(j-ref)) < max(1e-12, 30*tol)
+
+
+def test_md_j_mixed_precision(isa):
+    # The water trimer has weak interatomic products through pair order three.
+    atoms = [(s, (x, y, z)) for x in (0, 2.9, 5.8)
+             for s, y, z in [('O', 0, 0), ('H', .757, .587), ('H', -.757, .587)]]
+    mol = gto.M(atom=atoms, basis='def2-svp', verbose=0)
+    dm = scf.RHF(mol).get_init_guess(key='minao')
+    ref = scf.hf.get_jk(mol, dm, with_k=False)[0]
+    opt = VHFOpt(mol)
+    for tol in (1e-13, 1e-11, 0.):
+        j = get_j(mol, dm, vhfopt=opt, direct_scf_tol=tol)
+        np.testing.assert_allclose(j, ref, atol=10*tol if tol else 1e-12, rtol=0)
 
 
 def test_independent_jk_caches():
@@ -449,6 +464,17 @@ def test_smp_screening(isa):
         misc.set_isa('avx2')
         k_avx2 = get_k(mol, dm, vhfopt=opt)
         assert np.max(np.abs(k_avx2 - k_avx512)) < 1e-13
+
+
+def test_k_screening_water():
+    # Few effective contributions leave little cancellation of screened terms.
+    mol = gto.M(atom='O 0 0 0; H 0 -1.43 1.11; H 0 1.43 1.11', basis='def2-tzvp', unit='B')
+    dm = scf.hf.init_guess_by_minao(mol)
+    ref = _ref_k(mol, dm)
+    opt = VHFOpt(mol, direct_scf_tol=1e-11)
+    for mode in ('statistical', 'certified'):
+        k = get_k(mol, dm, vhfopt=opt, screening=mode)
+        assert np.max(np.abs(k - ref)) < 1e-10
 
 
 def test_k_screening_signed_density():

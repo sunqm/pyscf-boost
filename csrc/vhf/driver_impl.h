@@ -21,9 +21,14 @@ namespace jk_avx2 {
 namespace jk_avx512 {
 #endif
 
-// Regime 2: 2048-slot 8x8 L2 write-back tile cache (1 MiB/thread)
+// Each worker buffers updates to shared K until eviction or the final flush.
+// 8192 tiles of 8*8 doubles occupy 4 MiB per worker, excluding tags.
+// A tag identifies both the AO tile and density. Fold bits above the
+// slot index into the hash so strided rows use different slots.
+// Locks follow the global tag modulo 4096, independent of worker slots.
 struct KTileCache {
-    static constexpr int kSlots = 2048;
+    static constexpr int kSlotBits = 13;
+    static constexpr int kSlots = 1 << kSlotBits;
     static constexpr int kTile = 8;
     static constexpr int kTileElems = kTile * kTile;
 
@@ -44,33 +49,33 @@ struct KTileCache {
     }
 
     void evict_slot(int s) {
-        int64_t tid = tags[s];
-        if (tid < 0) return;
-        int h = int(tid % n_dm);
-        int64_t t_ij = tid / n_dm;
+        int64_t tile_id = tags[s];
+        if (tile_id < 0) return;
+        int h = int(tile_id % n_dm);
+        int64_t t_ij = tile_id / n_dm;
         int ti = int(t_ij / n_tiles);
         int tj = int(t_ij % n_tiles);
         int r0 = ti * kTile, r1 = std::min(nao, r0 + kTile);
         int c0 = tj * kTile, c1 = std::min(nao, c0 + kTile);
         double* Kh = K_global + size_t(h) * size_t(nao) * size_t(nao);
 
-        locks[tid & 4095].lock();
+        locks[tile_id & 4095].lock();
         for (int r = r0; r < r1; ++r) {
             double* dst = Kh + size_t(r) * nao + c0;
             const double* src = data[s] + (r - r0) * kTile;
             for (int c = 0; c < c1 - c0; ++c) dst[c] += src[c];
         }
-        locks[tid & 4095].unlock();
+        locks[tile_id & 4095].unlock();
         tags[s] = -1;
     }
 
     inline double* get_tile(int h, int ti, int tj) {
-        int64_t tid = (int64_t(ti) * n_tiles + tj) * n_dm + h;
-        int s = int((tid ^ (tid >> 11)) & (kSlots - 1));
-        if (tags[s] != tid) {
+        int64_t tile_id = (int64_t(ti) * n_tiles + tj) * n_dm + h;
+        int s = int((tile_id ^ (tile_id >> kSlotBits)) & (kSlots - 1));
+        if (tags[s] != tile_id) {
             evict_slot(s);
             std::memset(data[s], 0, kTileElems * sizeof(double));
-            tags[s] = tid;
+            tags[s] = tile_id;
         }
         return data[s];
     }
@@ -249,7 +254,7 @@ static inline void vec_fma8_pd(double* __restrict__ dst,
 }
 #endif
 
-// Regime 2 tile-cached K contraction (handles any (ni,nj,nk,nl), hermi, diag)
+// Tile-cached contraction into shared K for all shell sizes and symmetries.
 static void contract_k_tile_cached(const double* __restrict__ eri,
                                    const double* __restrict__ D_int,
                                    KTileCache& cache,
@@ -501,7 +506,11 @@ static inline void pack_prim_lanes(const jk::KCache& opt,
     out.pref = v_mul(v_mul(p1, q1), v_loadu(w_scale));
 }
 
-// Exact surviving-primitive-count bucket (m_exact = 1..16) backed by 64B PrimVec64
+// A lane owns one contracted quartet. All lanes in a bucket have the
+// same angular class and surviving primitive count m_exact (1..16).
+// p_prim[t][lane] and q_prim[t][lane] index PrimVec64 for contribution t.
+// This keeps the primitive loop uniform even when screening removed
+// different products in each lane.
 struct SegBucketM {
     int count = 0;
     int32_t g_bra[kSimdW];
@@ -581,13 +590,12 @@ struct ThreadScratch {
     // High-l scratch (lazily allocated only if opt.has_high_l)
     HighLScratch hl;
 
-    // Regime 1 persistent TLS K buffer (for tid > 0) & Regime 2 tile cache
-    std::vector<double> K_tls;
-    KTileCache* tile_cache = nullptr;
+    std::vector<double> K_tls;         // Private K for workers other than the main thread.
+    KTileCache* tile_cache = nullptr;  // Per-worker cache for shared K.
     bool allocated = false;
     uint64_t cached_opt_id = 0;
 
-    void prepare(uint64_t opt_id, int n_groups, bool has_gen_ctr, bool use_regime2,
+    void prepare(uint64_t opt_id, int n_groups, bool has_gen_ctr, bool use_shared_k,
                  int nao, int n_dm, double* K_global, jk::PaddedLock* locks) {
         if (!allocated) {
             lane_arena.assign(size_t(kSimdW) * skewed_stride(10000), 0.0);
@@ -627,7 +635,7 @@ struct ThreadScratch {
             if (ctr_e0f0.capacity() < 32 * 32 * 84) ctr_e0f0.reserve(32 * 32 * 84);
         }
 
-        if (use_regime2) {
+        if (use_shared_k) {
             if (!tile_cache) tile_cache = new KTileCache();
             tile_cache->init(nao, n_dm, K_global, locks);
         }
@@ -673,22 +681,21 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
     double prim_quota = 0.0;
     jk::calibrate_screening_quotas(opt, d_frob_sym, max_norm, tol, use_statistical_screening, rho_pos, nthreads,
                                    group_quota, prim_quota);
-    // Private K matrices avoid synchronization during scatter. When
-    // replicas would exceed 512 MiB, flush thread-local tiles into one
-    // shared K under striped locks. The threshold counts K replicas
-    // alone, so it places no limit on the full working set.
-    const size_t replicated_bytes = size_t(nthreads) * mat_elems * sizeof(double);
-    const bool use_regime2 = nthreads > 1 && replicated_bytes > (512ull << 20);
+    // Private K matrices avoid synchronization during scatter. The 512 MiB
+    // limit covers all densities for one worker. A single worker always
+    // writes directly to K.
+    const size_t mat_bytes = mat_elems * sizeof(double);
+    const bool use_shared_k = nthreads > 1 && mat_bytes > (512ull << 20);
 
     // Reuse main-thread K buffer across calls to avoid mmap/munmap churn
     static thread_local std::vector<double> tls_K_main;
     if (tls_K_main.size() < mat_elems) tls_K_main.resize(mat_elems);
     double* K_main_ptr = tls_K_main.data();
-    std::memset(K_main_ptr, 0, mat_elems * sizeof(double));
+    std::memset(K_main_ptr, 0, mat_bytes);
 
     std::unique_ptr<jk::PaddedLock[]> locks;
     std::vector<double*> K_tls_ptrs(nthreads, nullptr);
-    if (use_regime2) {
+    if (use_shared_k) {
         locks.reset(new jk::PaddedLock[4096]);
     } else {
         K_tls_ptrs[0] = K_main_ptr;
@@ -756,7 +763,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
     // Build lists    tol > 0, ns >= 128 and n_groups >= 4096
     // Keep lists     entries < floor(3*ns^2/5)
     // Schedule       cls_p in 0..9 (cls_q = -1 enumerates candidates)
-    // Individual ig  sib.role != 1 and act_dp <= floor(ns/2)
+    // Individual ig  sib.role != 1 and act_dp <= floor(ns/4)
     //
     // Other rows use the dense traversal with normal screening. A skipped
     // sp sibling still needs its own diagonal there.
@@ -791,22 +798,27 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
         use_link = (dp_list.size() < (size_t(ns) * size_t(ns) * 3) / 5);
     }
 
-    // Build OpenMP task tiles: (cls_p, cls_q, p_beg..p_end) for dense, or (cls_p, -1, p_beg..p_end) for LinK
+    // Each OpenMP task visits bra groups [p_beg, p_end) in class cls_p.
+    // Dense tasks fix the ket class cls_q. LinK uses -1 to find ket classes
+    // from the sparse partner lists. See jk_data.h for the class numbering.
     struct ClassTile {
         int16_t cls_p, cls_q;
         int32_t p_beg, p_end;
     };
-    const int B_P = n_groups >= 256 ? 16 : 4;
+    // Small systems: 4 bra groups per task for better load balancing.
+    // Large systems: 16 bra groups per task to amortize scheduling
+    // overhead and improve locality.
+    const int bra_groups_per_task = n_groups >= 256 ? 16 : 4;
     const int max_cls = opt.has_high_l ? 10 : 9;
     std::vector<ClassTile> tiles;
     tiles.reserve(256);
     if (use_link) {
-        const int B_P_LINK = 32;
         for (int cls_p = 0; cls_p <= 9; ++cls_p) {
             const int pb0 = opt.cls_off[cls_p], pb1 = opt.cls_off[cls_p + 1];
             if (pb0 >= pb1) continue;
-            for (int p0 = pb0; p0 < pb1; p0 += B_P_LINK) {
-                tiles.push_back({int16_t(cls_p), int16_t(-1), p0, std::min(pb1, p0 + B_P_LINK)});
+            for (int p0 = pb0; p0 < pb1; p0 += bra_groups_per_task) {
+                tiles.push_back({int16_t(cls_p), int16_t(-1), p0,
+                                 std::min(pb1, p0 + bra_groups_per_task)});
             }
         }
         if (opt.has_high_l) {
@@ -814,8 +826,9 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             if (pb0 < pb1) {
                 for (int cls_q = 0; cls_q <= 10; ++cls_q) {
                     if (opt.cls_off[cls_q] >= opt.cls_off[cls_q + 1]) continue;
-                    for (int p0 = pb0; p0 < pb1; p0 += B_P) {
-                        tiles.push_back({int16_t(10), int16_t(cls_q), p0, std::min(pb1, p0 + B_P)});
+                    for (int p0 = pb0; p0 < pb1; p0 += bra_groups_per_task) {
+                        tiles.push_back({int16_t(10), int16_t(cls_q), p0,
+                                         std::min(pb1, p0 + bra_groups_per_task)});
                     }
                 }
             }
@@ -828,8 +841,9 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             if (pb0 >= pb1) continue;
             for (int cls_q = cls_p; cls_q >= 0; --cls_q) {
                 if (opt.cls_off[cls_q] >= opt.cls_off[cls_q + 1]) continue;
-                for (int p0 = pb0; p0 < pb1; p0 += B_P) {
-                    tiles.push_back({int16_t(cls_p), int16_t(cls_q), p0, std::min(pb1, p0 + B_P)});
+                for (int p0 = pb0; p0 < pb1; p0 += bra_groups_per_task) {
+                    tiles.push_back({int16_t(cls_p), int16_t(cls_q), p0,
+                                     std::min(pb1, p0 + bra_groups_per_task)});
                 }
             }
         }
@@ -884,16 +898,16 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
         static thread_local std::unique_ptr<ThreadScratch> tls_sc_ptr;
         if (!tls_sc_ptr) tls_sc_ptr.reset(new ThreadScratch());
         ThreadScratch& sc = *tls_sc_ptr;
-        sc.prepare(opt.opt_id, n_groups, opt.has_gen_ctr, use_regime2,
-                   nao, n_dm, use_regime2 ? K_main_ptr : nullptr,
-                   use_regime2 ? locks.get() : nullptr);
+        sc.prepare(opt.opt_id, n_groups, opt.has_gen_ctr, use_shared_k,
+                   nao, n_dm, use_shared_k ? K_main_ptr : nullptr,
+                   use_shared_k ? locks.get() : nullptr);
 
-        if (!use_regime2 && tid > 0) {
+        if (!use_shared_k && tid > 0) {
             if (sc.K_tls.size() < mat_elems) sc.K_tls.resize(mat_elems);
-            std::memset(sc.K_tls.data(), 0, mat_elems * sizeof(double));
+            std::memset(sc.K_tls.data(), 0, mat_bytes);
             K_tls_ptrs[tid] = sc.K_tls.data();
         }
-        double* K_local = use_regime2 ? nullptr : K_tls_ptrs[tid];
+        double* K_local = use_shared_k ? nullptr : K_tls_ptrs[tid];
 
         auto get_right_rw = [&](int g_ket, int nb_p, int nn, int nn_pad4) -> const double* {
             if (!sc.rw_group_ready[g_ket]) {
@@ -948,7 +962,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             const int oj = opt.shell_ao_off[sj];
             const int ok = opt.shell_ao_off[sk];
             const int ol = opt.shell_ao_off[sl];
-            if (use_regime2) {
+            if (use_shared_k) {
                 contract_k_tile_cached(eri, D_int, *sc.tile_cache,
                                        nao, n_dm, hermi, oi, oj, ok, ol,
                                        ni, nj, nk, nl, diag_ab, diag_cd, diag_abcd);
@@ -991,7 +1005,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             const Vec* eri_sph = quartet_hrr_c2s_vec(cls_p, cls_q, e0f0_vec, AB_vec, CD_vec, *sc.pvw);
             const size_t mat_sz = size_t(nao) * size_t(nao);
             const bool dm_sym = (hermi == 1);
-            if (__builtin_expect(use_regime2, 0)) {
+            if (__builtin_expect(use_shared_k, 0)) {
                 const int da = jk::nsph(la), db = jk::nsph(lb), dc = jk::nsph(lc), dd = jk::nsph(ld);
                 for (int h = 0; h < n_dm; ++h) {
                     contract_k4_vec_tiled(da, db, dc, dd, cnt, ao_a, ao_b, ao_c, ao_d, eri_sph,
@@ -1130,6 +1144,10 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             finish_e0f0_quartet(kCidP[sp_cls], ep_src, AB, CD, a_p, b_p, c_k, d_k, false);
         };
 
+        // Separate FP32 kernels for all 55 angular classes saved about 5%
+        // on AVX-512 for segmented bases (def2-SVP and def2-TZVP), but added
+        // a second kernel set and little benefit for general contractions.
+        // See docs/scf/get_k.md for the comparison.
         auto flush_seg_m = [&](int cid, int m, SegBucketM* sbs_arr) {
             auto& sb = sbs_arr[m - 1];
             if (sb.count == 0) return;
@@ -1359,6 +1377,11 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             }
 
             const int na_p = (int)gb.nprim, nb_p = (int)gk.nprim;
+            // Convert the density-weighted quota to an integral bound.
+            // A negative budget disables trimming. The suffix products
+            // bound a rectangle of remaining primitive combinations.
+            // Charge each removed row tail to skipped_M before dividing
+            // the remaining allowance among the unprocessed bra rows.
             const double m_budget = (tol > 0.0 && d_factor > 0.0) ? ((prim_quota / d_factor) * (1.0 - 1e-7)) : -1.0;
             const double* sb_suf = opt.flat_suf_bounds.data() + gb.suf_off;
             const double* sk_suf = opt.flat_suf_bounds.data() + gk.suf_off;
@@ -1432,9 +1455,10 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                 return;
             }
 
-            // total_m > 16: self-SIMD accumulation into acc_e0f0 (contiguous pb streaming for
-            // full kSimdW blocks to bypass pack_prim_lanes transposes + v_rcp), single v_hsum,
-            // then single HRR/C2S/K contraction via finish_e0f0_quartet (pvb).
+            // Above 16, switch the SIMD axis to primitive contributions
+            // within one quartet. Full blocks stream consecutive ket data,
+            // avoiding indexed transposes and reciprocal evaluation. Sum
+            // lanes before HRR and the AO transform so both run only once.
             const int ne_nf = jk::kClassNeNf[cid];
             const bool need_h2p = (jk::kClassL[cid][0] + jk::kClassL[cid][1]) >= 2;
             const bool need_h2q = (jk::kClassL[cid][2] + jk::kClassL[cid][3]) >= 2;
@@ -1564,6 +1588,16 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
 
             const int nn_pad4 = (nn + 3) & ~3;
             const int ne_nf = jk::kClassNeNf[cid];
+            // Each contracted row stores ne_nf [e,0|f,0] values in ctr_stride doubles.
+            //   Quartet    ne_nf   ctr_stride   Padding
+            //   (ss|ss)        1            1         0   packed scalars
+            //   (ps|ss)        3            4         1
+            //   (ds|ss)        6            8         2
+            //   (ps|ps)        9           12         3
+            //   (dp|ps)       48           48         0
+            //   (dd|dd)      961          964         3
+            // Except for (ss|ss), round up to a multiple of four. AVX2 processes
+            // four doubles at a time. AVX-512 processes eight, then four if needed.
             const int ctr_stride = (ne_nf == 1) ? 1 : ((ne_nf + 3) & ~3);
             const int lstr = skewed_stride(ne_nf);
             const size_t need_stage = size_t(nn_pad4) * ctr_stride;
@@ -2033,6 +2067,11 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                         const double* l5 = sc.lane_arena.data() + 5 * lstr;
                         const double* l6 = sc.lane_arena.data() + 6 * lstr;
                         const double* l7 = sc.lane_arena.data() + 7 * lstr;
+                        // ctr_stride <= 128   The whole row fits in one block.
+                        // jbound == 1         Only one ket contraction can use it.
+                        // Otherwise reuse 128 doubles from each primitive across
+                        // all active ket contractions before advancing. The eight
+                        // input slices occupy 8 KiB and can stay in L1.
                         if (ctr_stride > 128 && jbound >= 2) {
                             int act_jm[32];
                             double aw[32][8];
@@ -2103,6 +2142,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                         const double* l1 = sc.lane_arena.data() + size_t(l + 1) * lstr;
                         const double* l2 = sc.lane_arena.data() + size_t(l + 2) * lstr;
                         const double* l3 = sc.lane_arena.data() + size_t(l + 3) * lstr;
+                        // Same blocking as above, with four 128-double inputs (4 KiB).
                         if (ctr_stride > 128 && jbound >= 2) {
                             int act_jm[32];
                             double aw[32][4];
@@ -2454,7 +2494,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                         bool dab, bool dcd, bool dabcd) {
                         const int oi = opt.shell_ao_off[si], oj = opt.shell_ao_off[sj];
                         const int ok = opt.shell_ao_off[sk], ol = opt.shell_ao_off[sl];
-                        if (use_regime2) {
+                        if (use_shared_k) {
                             contract_k_strip_cart_tile_cached(
                                 strip_eri, D_int, *sc.tile_cache,
                                 nao, n_dm, hermi, oi, oj, ok, ol,
@@ -2624,7 +2664,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             }
             for (int c = 0; c <= cls_p; ++c) sc.link_cands[c].clear();
             sc.dense_igs.clear();
-            const int dp_dense_cut = ns / 2;
+            const int dp_dense_cut = ns / 4;
 
             for (int ig = tile.p_beg; ig < tile.p_end; ++ig) {
                 const auto& sib = opt.sp_sib[ig];
@@ -2742,13 +2782,9 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
             }
         };
 
-        if (n_tiles < 128) {
-            #pragma omp for schedule(static, 1) nowait
-            for (int t = 0; t < n_tiles; ++t) run_tile(t);
-        } else {
-            #pragma omp for schedule(dynamic, 1) nowait
-            for (int t = 0; t < n_tiles; ++t) run_tile(t);
-        }
+        // Screening and angular order make task costs uneven even on small builds.
+        #pragma omp for schedule(dynamic, 1) nowait
+        for (int t = 0; t < n_tiles; ++t) run_tile(t);
 
         // Drain active class buckets, sp1, and batched m==1 high-L quartets before barrier
         drain_class_buckets(cur_cid, sc.sbs);
@@ -2766,7 +2802,7 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                     bool dab, bool dcd, bool dabcd) {
                     const int oi = opt.shell_ao_off[si], oj = opt.shell_ao_off[sj];
                     const int ok = opt.shell_ao_off[sk], ol = opt.shell_ao_off[sl];
-                    if (use_regime2) {
+                    if (use_shared_k) {
                         contract_k_strip_cart_tile_cached(
                             strip_eri, D_int, *sc.tile_cache,
                             nao, n_dm, hermi, oi, oj, ok, ol,
@@ -2780,13 +2816,13 @@ void build_k(const jk::KCache& opt, const double* dm, double* vk,
                 });
         }
         flush_pvb();
-        if (use_regime2) sc.tile_cache->flush_all();
+        if (use_shared_k) sc.tile_cache->flush_all();
     } // end omp parallel
 
-    if (use_regime2) {
-        jk::finalize_k_regime2(opt, n_dm, hermi, nthreads, K_main_ptr, vk);
+    if (use_shared_k) {
+        jk::finalize_shared_k(opt, n_dm, hermi, nthreads, K_main_ptr, vk);
     } else {
-        jk::finalize_k_regime1(opt, n_dm, hermi, nthreads, K_tls_ptrs, vk);
+        jk::finalize_private_k(opt, n_dm, hermi, nthreads, K_tls_ptrs, vk);
     }
 }
 

@@ -845,7 +845,10 @@ static void rys_eval_high_l(
     const double* sk_suf = opt.flat_suf_bounds.data() + gk.suf_off;
     const double* sb_bnd = opt.flat_bound.data() + gb.prim_off;
 
-    // Trim surviving primitive pairs (pa, pb)
+    // rem_m bounds the sum of omitted primitive products for this quartet.
+    // Spend at most half on complete bra rows, then share the unused
+    // allowance across survivors. Bra bounds decrease with pa, so the
+    // admissible ket prefix pb_end can only shrink as pa advances.
     int pa_lim = na_p;
     double row_rem = 0.0;
     if (rem_m > 0.0) {
@@ -1217,6 +1220,10 @@ static void rys_eval_high_l(
         const bool diag_ab = (si == sj), diag_cd = (sk == sl), diag_abcd = (ig == jg);
 
         const size_t n_surv = surv.size();
+        // A singleton has no other primitive terms to fill a vector.
+        // Batch matching angular shapes across quartets when the
+        // [e,0|f,0] intermediate fits the 8192-double cap per lane.
+        // Three bits per shell cover s through i, hence 2^12 key slots.
         if (n_surv == 1 && nene <= 8192ULL) {
             const uint16_t key = uint16_t((la << 9) | (lb << 6) | (lc << 3) | ld);
             if (sc.q1_key_to_slot.empty()) sc.q1_key_to_slot.assign(4096, -1);
