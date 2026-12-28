@@ -553,7 +553,7 @@ void jengine_dot_Et(double *vj, double *jvec,
 
 void grad_projection(MDPair *pairs, double *rho, const double *jvec, const double *dm,
                      const MDRow *rows, const int *loc, const int *bas, int nbas,
-                     const double *env, const double *q, double *grad, int natm, double jf)
+                     const double *env, const double *q, double *grad, int natm, double j_factor)
 {
         const size_t nao = loc[nbas];
         // The two passes share the Cartesian block and Hermite expansion.
@@ -635,9 +635,9 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                                 if (a[0] != b[0]) {
                                         project<false,false,true>(li, lj, E, block, drho, x, ai);
                                         for (int t = 0; t < n; ++t) first += drho[t]*jvec[pos+t];
-                                        grad[3*a[0]+x] += 4*jf*first;
+                                        grad[3*a[0]+x] += 4*j_factor*first;
                                 }
-                                grad[3*b[0]+x] += 4*jf*(both-first);
+                                grad[3*b[0]+x] += 4*j_factor*(both-first);
                         }
                 }
         }

@@ -636,7 +636,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
 // Build the ordinary Coulomb potential through one extra Hermite order
 // so either center can be differentiated against it. A false return asks
 // the caller to use direct integrals before any gradient has been added.
-bool md_grad_j(double *grad, const double *dm, double jf, const int *loc, int natm,
+bool md_grad_j(double *grad, const double *dm, double j_factor, const int *loc, int natm,
                const int *bas, int nbas, const double *env, const double *q, double tol, int lmax)
 {
         std::vector<MDRow> rows(nbas);
@@ -654,8 +654,8 @@ bool md_grad_j(double *grad, const double *dm, double jf, const int *loc, int na
         std::vector<MDPair> pairs(npair);
         std::vector<double> rho(size), jvec(size);
         grad_projection(pairs.data(), rho.data(), nullptr, dm, rows.data(), loc,
-                        bas, nbas, env, q, grad, natm, jf);
-        tol /= std::max(1., std::abs(jf));
+                        bas, nbas, env, q, grad, natm, j_factor);
+        tol /= std::max(1., std::abs(j_factor));
         // A pair can supply density to other pairs or receive a potential
         // for its own derivative. Drop it only when both roles are small.
         // This absolute cutoff precedes the statistical screen in md_eval_jvec.
@@ -675,7 +675,7 @@ bool md_grad_j(double *grad, const double *dm, double jf, const int *loc, int na
         md_eval_jvec(pairs.data(), keep, rho.data(), jvec.data(), 2*lmax+1, keep,
                      tol, omp_get_max_threads());
         grad_projection(nullptr, rho.data(), jvec.data(), dm, rows.data(), loc,
-                        bas, nbas, env, q, grad, natm, jf);
+                        bas, nbas, env, q, grad, natm, j_factor);
         return true;
 }
 

@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cmath>
 #include <cstddef>
 #include <vector>
 #include <memory>
@@ -72,6 +73,15 @@ struct alignas(32) GroupHot {
     int32_t sj;          // Internal shell index on B for member 0.
 };
 static_assert(sizeof(GroupHot) == 32, "GroupHot must be exactly 32 bytes (2 per cache line)");
+
+// Gaussian product center and overlap factor before contraction weights.
+// The K builder reuses rab2 for all primitive pairs in a shell group.
+inline double gaussian_product(double* center, const double* a, const double* b,
+                               double ai, double aj, double inv_p, double rab2) {
+    for (int x = 0; x < 3; ++x)
+        center[x] = (ai*a[x] + aj*b[x])*inv_p;
+    return rab2 == 0. ? 1. : std::exp(-ai*aj*rab2*inv_p);
+}
 
 // One primitive pair with exponents alpha and beta on A and B. For nm == 1
 // g_over_p also includes the member's signed contraction weight.
@@ -271,6 +281,8 @@ struct alignas(64) PaddedLock {
 struct CartList {
     uint8_t lx[91], ly[91], lz[91];
     int8_t idx[13][13]; // Inverse map from (lx, ly), or -1 if lx + ly > l.
+
+    std::array<int, 3> powers(int i) const { return {lx[i], ly[i], lz[i]}; }
 };
 const std::array<CartList, 13>& get_cart_lists();
 

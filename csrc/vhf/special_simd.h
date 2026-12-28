@@ -739,13 +739,41 @@ static inline void eval_rys(Vec x, Vec rho, Vec pref, Vec* roots, Vec* weights) 
     }
 }
 
-// Shared by the direct exchange and gradient drivers. Leave space
-// between axes when angular momentum is transferred in place.
+// Shared 1D Rys table g[axis][b][a][d][c][root]. Strides count SIMD
+// vectors for a, b, c and d (si, sj, nr and sl respectively). For
+// derivatives la and lc include the extra raised power.
+struct RysStrides { int nr, si, sj, sl, axis; };
+
+inline RysStrides rys_strides(int la, int lb, int lc, int ld, int nr) {
+    const int sl = (lc+1)*nr, si = (ld+1)*sl, sj = (la+1)*si;
+    return {nr, si, sj, sl, (lb+1)*sj};
+}
+
 void compute_1d_rys_vrr_vec(
-    int LAB, int LCD, int Nr,
+    int LAB, int LCD, RysStrides strides,
     Vec vp, Vec vq, Vec vh2p, Vec vh2q,
     const Vec PA[3], const Vec QC[3], const Vec PQ[3],
-    Vec raw_g, Vec* __restrict__ vrr_1d, int ax_stride);
+    Vec raw_g, Vec* __restrict__ vrr_1d);
+
+// VRR stores the extra powers of a and c in the space reserved for b
+// and d. Transfer from high powers to low so those inputs are read
+// before they are overwritten.
+inline void apply_1d_hrr(Vec* h, int la, int lb, int lc, int ld,
+                         RysStrides strides, Vec ab, Vec cd) {
+    const auto [nr, si, sj, sl, axis] = strides;
+    for (int j = 1; j <= lb; ++j)
+    for (int i = la+lb-j; i >= 0; --i) {
+        Vec* row = h + j*sj + i*si;
+        for (int u = 0; u < (lc+ld+1)*nr; ++u)
+            row[u] = v_fmadd(ab, row[u-sj], row[u-sj+si]);
+    }
+    for (int ij = 0; ij < (la+1)*(lb+1); ++ij)
+    for (int l = 1; l <= ld; ++l) {
+        Vec* row = h + ij*si + l*sl;
+        for (int u = (lc+ld+1-l)*nr-1; u >= 0; --u)
+            row[u] = v_fmadd(cd, row[u-sl], row[u-sl+nr]);
+    }
+}
 
 #if JK_SIMD_WIDTH == 4
 } // namespace jk_avx2

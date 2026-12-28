@@ -64,11 +64,11 @@ using Grad = void(double*, const double*, int, double, double, double, double, c
 Grad jk_grad_avx2, jk_grad_avx512;
 
 JK_EXPORT void jk_energy_per_atom(double* grad, const double* dm, int nspin,
-                                  double jf, double kf, double omega, double ratio, const int* loc,
+                                  double j_factor, double k_factor, double omega, double ratio, const int* loc,
                                   int natm, const int* bas, int nbas,
                                   const double* env, const double* q, double tol) {
     auto build = boost_get_isa() == 2 ? jk_grad_avx512 : jk_grad_avx2;
-    build(grad, dm, nspin, jf, kf, omega, ratio, loc, natm, bas, nbas, env, q, tol);
+    build(grad, dm, nspin, j_factor, k_factor, omega, ratio, loc, natm, bas, nbas, env, q, tol);
 }
 
 } // extern "C"

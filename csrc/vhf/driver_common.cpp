@@ -767,12 +767,9 @@ KCache* prepare_k_cache(int natm, const int* atm, int nbas, const int* bas,
                     const double aj = sh_b0.exps[ib];
                     const double p = ai + aj;
                     const double inv_p = 1.0 / p;
-                    const double P[3] = {
-                        (ai * bg.coord_a[0] + aj * bg.coord_b[0]) * inv_p,
-                        (ai * bg.coord_a[1] + aj * bg.coord_b[1]) * inv_p,
-                        (ai * bg.coord_a[2] + aj * bg.coord_b[2]) * inv_p
-                    };
-                    const double kab = sym_ab_prims ? 1.0 : std::exp(-ai * aj * rab2 * inv_p);
+                    double P[3];
+                    const double kab = gaussian_product(P, bg.coord_a, bg.coord_b,
+                                                        ai, aj, inv_p, rab2);
 
                     std::vector<MemberWeight> mws;
                     // Segmented weights are folded into g_over_p below.

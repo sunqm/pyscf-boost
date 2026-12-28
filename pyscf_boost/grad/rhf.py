@@ -117,12 +117,12 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     dms = np.stack([coeff @ (coeff @ d).T for d in dms])
     grad = np.zeros((mol.natm, 3))
 
-    def accumulate(w, jf, kf, ratio=0.):
-        if jf == 0 and kf == 0:
+    def accumulate(w, j_factor, k_factor, ratio=0.):
+        if j_factor == 0 and k_factor == 0:
             return
-        # Native screening includes kf. For a mixed build kf contains the
+        # Native screening includes k_factor. For a mixed build k_factor contains the
         # short-range factor, so allow for a larger long-range coefficient.
-        _contract(grad.ctypes, dms.ctypes, len(dms), jf, kf, w, ratio, loc.ctypes,
+        _contract(grad.ctypes, dms.ctypes, len(dms), j_factor, k_factor, w, ratio, loc.ctypes,
                   mol.natm, bas.ctypes, len(bas),
                   env.ctypes, q.ctypes, tol / max(1., abs(ratio)))
 

@@ -5,10 +5,6 @@ namespace MD_SIMD {
 bool md_grad_j(double *, const double *, double, const int *, int,
                const int *, int, const double *, const double *, double, int);
 
-struct GradCart {
-    int i, j, ia[3], ib[3], off[3];
-};
-
 // One primitive pair, used on either side of a quartet. The SIMD loads in
 // contract_grad require p, pref, center and pa to be eight adjacent doubles.
 //
@@ -38,38 +34,22 @@ static inline Vec pack(F f) {
     return x;
 }
 
-struct RysStrides { int nr, si, sj, sl, axis; };
-
 static inline __attribute__((always_inline))
 RysStrides grad_rys(int la, int lb, int lc, int ld, const GradPair& ij, const GradPair** batch,
                     Vec p, Vec q, const Vec* pa, const Vec* qc, const Vec* pq, Vec pref, Vec* g) {
     // A first derivative raises the total degree by one. An nr-point
     // rule integrates through degree 2*nr-1. Each pair needs room for
     // power zero through its raised degree, even on the undifferentiated side.
-    const int ni = la+lb+2, nk = lc+ld+2;
     const int nr = (la+lb+lc+ld+1)/2 + 1;
-    const int sk = nr, si = nk*sk, sj = ni*si, sl = (lb+1)*sj, axis = (ld+1)*sl;
-    compute_1d_rys_vrr_vec(ni-1, nk-1, nr, p, q, v_set1(.5/ij.p),
-                           v_mul(v_set1(.5), v_rcp(q)), pa, qc, pq, pref, g, axis);
-    // Transfer angular momentum to b and d, retaining one extra order on
-    // a and c for the derivatives. Roots are contiguous at each index.
+    const auto strides = rys_strides(la+1, lb, lc+1, ld, nr);
+    compute_1d_rys_vrr_vec(la+lb+1, lc+ld+1, strides, p, q, v_set1(.5/ij.p),
+                           v_mul(v_set1(.5), v_rcp(q)), pa, qc, pq, pref, g);
     for (int x = 0; x < 3; ++x) {
-        Vec* h = g + x*axis;
-        for (int j = 1; j <= lb; ++j) {
-            for (int u = j*sj; u < j*sj+(ni-j)*si; ++u)
-                h[u] = v_fmadd(v_set1(ij.ab[x]), h[u-sj], h[u-sj+si]);
-        }
-        if (!ld) continue;
-        Vec cd = pack([&](int t) { return batch[t]->ab[x]; });
-        for (int l = 1; l <= ld; ++l)
-        for (int j = 0; j <= lb; ++j)
-        for (int i = 0; i <= la+1; ++i) {
-            Vec* row = h + l*sl + j*sj + i*si;
-            for (int u = 0; u < (nk-l)*sk; ++u)
-                row[u] = v_fmadd(cd, row[u-sl], row[u-sl+sk]);
-        }
+        // Each lane can have a different C-D displacement.
+        Vec cd = ld ? pack([&](int t) { return batch[t]->ab[x]; }) : v_set1(0.);
+        apply_1d_hrr(g + x*strides.axis, la+1, lb, lc+1, ld, strides, v_set1(ij.ab[x]), cd);
     }
-    return {nr, si, sj, sl, axis};
+    return strides;
 }
 
 // Density-weighted integrals per lane. ra and rc raise a and c by one
@@ -83,21 +63,23 @@ struct GradTerms {
 // remaining axis, then evaluate each derivative once per root.
 template<int LA, int LB, int LC, int LD>
 static GradTerms contract_factored(
-        Vec* g, const GradCart* bra, const GradPair& ij, const GradPair** batch,
+        Vec* g, const GradPair& ij, const GradPair** batch,
         Vec p, Vec q, const Vec* pa, const Vec* qc, const Vec* pq, Vec pref,
         const Vec* w) {
     constexpr int nc = jk::ncart(LC), nd = jk::ncart(LD);
-    constexpr int nab = jk::ncart(LA)*jk::ncart(LB);
+    const auto& cart = jk::get_cart_lists();
     const auto [nr, si, sj, sl, axis] =
         grad_rys(LA, LB, LC, LD, ij, batch, p, q, pa, qc, pq, pref, g);
     GradTerms out{};
     for (int r = 0; r < nr; ++r) {
         // Group weights by the powers on the differentiated axis.
         Vec m[3][LB+1][LA+1][LD+1][LC+1] = {};
-        for (int n = 0; n < nab; ++n) {
+        for (int i = 0; i < jk::ncart(LA); ++i)
+        for (int j = 0; j < jk::ncart(LB); ++j) {
+            auto ia = cart[LA].powers(i), ib = cart[LB].powers(j);
             const Vec* h[3];
             for (int x = 0; x < 3; ++x)
-                h[x] = g + x*axis + bra[n].off[x]*si + r;
+                h[x] = g + x*axis + ia[x]*si + ib[x]*sj + r;
             constexpr int d[6][3] = {{2,0,0},{1,1,0},{1,0,1},{0,2,0},{0,1,1},{0,0,2}};
 #pragma GCC unroll 6
             for (int k = 0; k < nc; ++k)
@@ -108,10 +90,10 @@ static GradTerms contract_factored(
                     int c = LC == 2 ? d[k][x] : (LC && k == x);
                     v[x] = h[x][c*nr + (LD && l == x)*sl];
                 }
-                Vec f = w[(n*nc+k)*nd+l];
+                Vec f = w[((i*jk::ncart(LB)+j)*nc+k)*nd+l];
                 for (int x = 0; x < 3; ++x) {
                     int c = LC == 2 ? d[k][x] : (LC && k == x);
-                    m[x][bra[n].ib[x]][bra[n].ia[x]][LD && l == x][c] +=
+                    m[x][ib[x]][ia[x]][LD && l == x][c] +=
                         f*v[(x+1)%3]*v[(x+2)%3];
                 }
             }
@@ -138,9 +120,8 @@ static GradTerms contract_factored(
 // The three independent center derivatives share a single Rys evaluation.
 static void contract_grad(double* grad, const GradShell* shells, const GradPair* const* bra_pairs,
                           int nprim, const GradPair** batch, int count, const double* dm,
-                          const double* total, size_t nao, int nspin, double jf, double kf,
-                          Vec* g, Vec* panel, const std::vector<GradCart>& bra,
-                          jk::RangeSeparation op) {
+                          const double* total, size_t nao, int nspin, double j_factor, double k_factor,
+                          Vec* g, Vec* panel, jk::RangeSeparation op) {
     const auto& a = shells[bra_pairs[0]->a];
     const auto& b = shells[bra_pairs[0]->b];
     const int lc = shells[batch[0]->a].l;
@@ -173,7 +154,7 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
     Vec* il = ik + na*nc;
     Vec* jk = il + na*nd;
     Vec* jl = jk + nb*nc;
-    if (kf) {
+    if (k_factor != 0) {
         for (int s = 0; s < nspin; ++s) {
             auto gather = [&](Vec* buf, int row, int nrow, int* col, int ncol) {
                 const double* d = dm + s*nao*nao;
@@ -191,15 +172,15 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
     // exchange products. Average them here so J and K can use the same
     // quartet multiplicity below. Python already accounts for spin pairing.
     auto coefficient = [&](int i, int j, int k, int l) {
-        if (jf)
-            return v_set1(jf*total[(a.start+i)*nao+b.start+j]) *
+        if (j_factor != 0)
+            return v_set1(j_factor*total[(a.start+i)*nao+b.start+j]) *
                    pack([&](int t) { return total[(ko[t]+k)*nao+lo[t]+l]; });
         auto exchange = [&](int o) {
             return ik[o+i*nc+k]*jl[o+j*nd+l] + il[o+i*nd+l]*jk[o+j*nc+k];
         };
         Vec ex = exchange(0);
         if (nspin == 2) ex += exchange(block);
-        return v_set1(-.5*kf)*ex;
+        return v_set1(-.5*k_factor)*ex;
     };
 
     // Each digit is one shell angular momentum in a,b,c,d order. On AVX512
@@ -389,25 +370,24 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
                     }
                 }
             } else if (fn) {
-                terms = fn(g, bra.data(), ij, batch, p, q, pa, qc, pq, pref, w);
+                terms = fn(g, ij, batch, p, q, pa, qc, pq, pref, w);
             } else {
                 const auto [nr, si, sj, sl, axis] =
                     grad_rys(a.l, b.l, lc, ld, ij, batch, p, q, pa, qc, pq, pref, g);
                 const auto& cart = jk::get_cart_lists();
                 for (int k = 0; k < jk::ncart(lc); ++k)
                 for (int l = 0; l < jk::ncart(ld); ++l) {
-                    const auto& ck = cart[lc];
-                    const auto& dl = cart[ld];
-                    int ic[] = {ck.lx[k], ck.ly[k], ck.lz[k]};
-                    int id[] = {dl.lx[l], dl.ly[l], dl.lz[l]};
+                    auto ic = cart[lc].powers(k), id = cart[ld].powers(l);
                     const Vec* h0[3];
                     for (int x = 0; x < 3; ++x)
                         h0[x] = g + x*axis + ic[x]*nr + id[x]*sl;
-                    for (const auto& [i,j,ia,ib,off] : bra) {
+                    for (int i = 0; i < na; ++i)
+                    for (int j = 0; j < nb; ++j) {
+                        auto ia = cart[a.l].powers(i), ib = cart[b.l].powers(j);
                         Vec weight = a.l == 1 ? w[((i*nb+j)*nc+k)*nd+l] : coefficient(i,j,k,l);
                         const Vec* h[3];
                         for (int x = 0; x < 3; ++x)
-                            h[x] = h0[x]+off[x]*si;
+                            h[x] = h0[x]+ia[x]*si+ib[x]*sj;
                         for (int r = 0; r < nr; ++r) {
                             Vec gx = h[0][r], gy = h[1][r], gz = h[2][r];
                             Vec f[] = {weight*gy*gz, weight*gx*gz, weight*gx*gy};
@@ -456,7 +436,7 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
 #define GRAD_KERNEL jk_grad_avx2
 #endif
 
-extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf, double kf,
+extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double j_factor, double k_factor,
                              double omega, double ratio, const int* loc, int natm,
                              const int* bas, int nbas, const double* env, const double* q,
                              double tol) {
@@ -464,7 +444,7 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
     const size_t stride = nao*nao;
     const double* total = dm;
     std::vector<double> sum;
-    if (jf && nspin == 2) {
+    if (j_factor != 0 && nspin == 2) {
         sum.resize(stride);
         for (size_t p = 0; p < stride; ++p)
             sum[p] = dm[p] + dm[stride + p];
@@ -477,9 +457,9 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
     // Python requests exactly one of J and K per call. The MD derivative
     // needs order 2*lmax+1 and signed 32-bit offsets. Use the direct
     // quartet path for K and for J when either MD limit is exceeded.
-    if (jf && lmax < jk::kMaxL) {
+    if (j_factor != 0 && lmax < jk::kMaxL) {
         jk_tables::prepare_boys();
-        if (md_grad_j(grad, total, jf, loc, natm, bas, nbas, env, q, tol, lmax)) return;
+        if (md_grad_j(grad, total, j_factor, loc, natm, bas, nbas, env, q, tol, lmax)) return;
     }
 
     std::vector<GradShell> shells(nbas);
@@ -511,7 +491,7 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
     double maxdm = *std::max_element(rowmax.begin(), rowmax.end());
     double qmax = q[nbas*(nbas+1)];
     // Each call contracts either Coulomb or exchange.
-    const double weight = 4*std::abs(jf ? jf : kf);
+    const double weight = 4*std::abs(j_factor != 0 ? j_factor : k_factor);
     double max_weight = weight*qmax*maxdm*maxdm;
 
     // Sort each angular class by its largest ordinary or derivative bound.
@@ -534,30 +514,18 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
         pair.atom_d = b.atom;
         pair.gamma = 2*a.alpha;
         pair.p = a.alpha + b.alpha;
+        double inv_p = 1. / pair.p;
         double r2 = 0;
         for (int x = 0; x < 3; ++x) {
             pair.ab[x] = a.r[x]-b.r[x];
-            pair.pa[x] = -pair.ab[x]*b.alpha/pair.p;
-            pair.center[x] = a.r[x]+pair.pa[x];
+            // Form P-A directly to retain small shifts for tight primitives.
+            pair.pa[x] = -pair.ab[x]*b.alpha*inv_p;
             r2 += pair.ab[x]*pair.ab[x];
         }
-        pair.pref = jk::kSqrt2Pi52 * a.coeff*b.coeff / pair.p
-                  * std::exp(-a.alpha*b.alpha/pair.p*r2) * (i == j ? .5 : 1.);
+        double kab = jk::gaussian_product(pair.center, a.r, b.r, a.alpha, b.alpha, inv_p, r2);
+        pair.pref = jk::kSqrt2Pi52 * kab * inv_p * a.coeff*b.coeff * (i == j ? .5 : 1.);
         pair.dq = norm[i*nbas+j];
         groups[a.l*(a.l+1)/2+b.l].push_back(pair);
-    }
-    const auto& cart = jk::get_cart_lists();
-    std::vector<std::vector<GradCart>> indices(groups.size());
-    for (int la = 0; la <= lmax; ++la)
-    for (int lb = 0; lb <= la; ++lb)
-    for (int i = 0; i < jk::ncart(la); ++i)
-    for (int j = 0; j < jk::ncart(lb); ++j) {
-        auto& a = cart[la];
-        auto& b = cart[lb];
-        GradCart ij{i,j,{a.lx[i],a.ly[i],a.lz[i]}, {b.lx[j],b.ly[j],b.lz[j]}};
-        for (int x = 0; x < 3; ++x)
-            ij.off[x] = ij.ia[x]+ij.ib[x]*(la+lb+2);
-        indices[la*(la+1)/2+lb].push_back(ij);
     }
     // Keep ket pairs contiguous in descending bound order. Group bra
     // primitives by their shared density block, strongest bound first.
@@ -603,9 +571,8 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
         // Bound grad_rys storage by three axes, two raised pair dimensions,
         // at most 2*lmax+1 roots and the b,d powers after horizontal transfer.
         // The four density panels ik, il, jk, jl follow g for each spin.
-        int size = 3*(2*lmax+2)*(2*lmax+2)*(2*lmax+1);
         static thread_local md::Buffer<Vec> scratch;
-        int ng = size*(lmax+1)*(lmax+1);
+        int ng = 3*rys_strides(lmax+1, lmax, lmax+1, lmax, 2*lmax+1).axis;
         Vec* g = scratch.get(ng + 4*nspin*jk::ncart(lmax)*jk::ncart(lmax));
         #pragma omp for schedule(dynamic)
         for (int row = 0; row < int(rows.size()); ++row) {
@@ -613,7 +580,7 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
             auto [cls, first, nprim, q0] = rows[index];
             const auto& ij = *bras[first];
             int i = ij.a, j = ij.b;
-            double bound = weight*(jf ? ij.dq*maxdm : rowmax[i]*rowmax[j]);
+            double bound = weight*(j_factor != 0 ? ij.dq*maxdm : rowmax[i]*rowmax[j]);
             for (int ket = 0; ket <= cls; ++ket) {
                 const GradPair* batch[kSimdW];
                 int end = groups[ket].size();
@@ -630,15 +597,15 @@ extern "C" void GRAD_KERNEL(double* grad, const double* dm, int nspin, double jf
                         // Moving all four functions together leaves the integral unchanged.
                         if (ij.atom_c == ij.atom_d && ij.atom_c == kl.atom_c
                             && ij.atom_c == kl.atom_d) continue;
-                        double dd = jf ? ij.dq*kl.dq
-                                       : .5*(norm[i*nbas+k]*norm[j*nbas+l]
-                                           + norm[i*nbas+l]*norm[j*nbas+k]);
+                        double dd = j_factor != 0 ? ij.dq*kl.dq
+                                                  : .5*(norm[i*nbas+k]*norm[j*nbas+l]
+                                                      + norm[i*nbas+l]*norm[j*nbas+k]);
                         if (weight*std::max(ij.q*kl.q0, q0*kl.q)*dd < tol) continue;
                         batch[count++] = &kl;
                     }
                     if (count)
                         contract_grad(grad, shells.data(), bras.data()+first, nprim, batch,
-                                      count, dm, total, nao, nspin, jf, kf, g, g+ng, indices[cls], op);
+                                      count, dm, total, nao, nspin, j_factor, k_factor, g, g+ng, op);
                 }
             }
         }

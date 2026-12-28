@@ -32,9 +32,7 @@ struct HighLQ1Bucket {
 };
 
 struct HighLScratch {
-    std::vector<Vec> vrr_1d;         // [3 * (LAB+1) * (LCD+1) * Nr]
-    std::vector<Vec> I1d_vec;        // [3 * sa * sb * sc * sd * Nr] (for 1D-HRR two-center lb/ld>=3)
-    std::vector<Vec> h1_vec;         // [(LAB+1) * (lb+1) * (LCD+1)]
+    std::vector<Vec> vrr_1d;         // 1D Rys table, including in-place HRR when needed
     std::vector<Vec> row_vec;        // [ncd_pad]
     std::vector<Vec> e0f0_vec;       // [ne * nf]
     std::vector<double> e0f0_dbl;    // [ne * nf] or [nab * ncd]
@@ -453,14 +451,14 @@ static inline void eval_rys_vec_dyn(int Nr, Vec vx, Vec rho, Vec vw, Vec* R, Vec
     }
 }
 
-// W-wide SIMD 1D Rys VRR ONLY (zero 1D HRR): fills vrr_1d[3][LAB+1][LCD+1][Nr].
+// Store powers of A and C directly in the shared 1D Rys table.
 void compute_1d_rys_vrr_vec(
-    int LAB, int LCD, int Nr,
+    int LAB, int LCD, RysStrides strides,
     Vec vp, Vec vq, Vec vh2p, Vec vh2q,
     const Vec PA[3], const Vec QC[3], const Vec PQ[3],
-    Vec raw_g, Vec* __restrict__ vrr_1d, int ax_stride) {
+    Vec raw_g, Vec* __restrict__ vrr_1d) {
 
-    const int Fp1 = LCD + 1;
+    const int Nr = strides.nr, ax_stride = strides.axis, e_stride = strides.si;
     const Vec inv_sqrt = v_rsqrt(v_add(vp, vq));
     const Vec inv_pq = v_mul(inv_sqrt, inv_sqrt);
     const Vec rp = v_mul(vq, inv_pq);
@@ -494,7 +492,6 @@ void compute_1d_rys_vrr_vec(
             const Vec D00 = v_fmadd(rqu, vPQ, vQC);
             const Vec w0 = (ax == 2) ? W[r] : vone;
 
-            const int e_stride = Fp1 * Nr;
             Vec g_prev = w0;
             dst_ax[r] = g_prev;
             if (LAB >= 1) {
@@ -541,64 +538,6 @@ void compute_1d_rys_vrr_vec(
                         eB00 = v_add(eB00, B00);
                     }
                     fB01 = v_add(fB01, B01);
-                }
-            }
-        }
-    }
-}
-
-// Apply 1D Bra/Ket HRR onto vrr_1d[3][LAB+1][LCD+1][Nr] -> I1d_vec[3][sa][sb][sc][sd][Nr]
-// Used for two-center lb >= 3 or ld >= 3 quartets where 3D HRR loses mantissa digits.
-static inline void apply_1d_hrr_from_vrr(
-    int la, int lb, int lc, int ld, int Nr,
-    const double* AB, const double* CD,
-    const Vec* __restrict__ vrr_1d,
-    Vec* __restrict__ I1d_vec, std::vector<Vec>& h1_buf) {
-
-    const int LAB = la + lb, LCD = lc + ld;
-    const int Lp1 = LAB + 1, Fp1 = LCD + 1;
-    const int sa = la + 1, sb = lb + 1, sc = lc + 1, sd = ld + 1;
-    const int ax_vrr_stride = Lp1 * Fp1 * Nr;
-    const int str_d = Nr;
-    const int str_c = sd * str_d;
-    const int str_b = sc * str_c;
-    const int str_a = sb * str_b;
-    const int tot_ax = sa * str_a;
-
-    if ((int)h1_buf.size() < Lp1 * sb * Fp1) h1_buf.resize(Lp1 * sb * Fp1);
-    Vec* h1 = h1_buf.data();
-
-    for (int ax = 0; ax < 3; ++ax) {
-        const Vec* src_ax = vrr_1d + size_t(ax) * ax_vrr_stride;
-        Vec* dst_ax = I1d_vec + size_t(ax) * tot_ax;
-        const Vec vAB = v_set1(AB[ax]);
-        const Vec vCD = v_set1(CD[ax]);
-        for (int r = 0; r < Nr; ++r) {
-            for (int e = 0; e <= LAB; ++e)
-                for (int f = 0; f <= LCD; ++f)
-                    h1[(e * sb + 0) * Fp1 + f] = src_ax[(e * Fp1 + f) * Nr + r];
-            for (int b = 0; b < lb; ++b) {
-                for (int a = 0; a <= LAB - (b + 1); ++a) {
-                    for (int f = 0; f <= LCD; ++f) {
-                        h1[(a * sb + (b + 1)) * Fp1 + f] =
-                            v_fmadd(vAB, h1[(a * sb + b) * Fp1 + f], h1[((a + 1) * sb + b) * Fp1 + f]);
-                    }
-                }
-            }
-            for (int a = 0; a <= la; ++a) {
-                for (int b = 0; b <= lb; ++b) {
-                    Vec tmp[13][7];
-                    for (int f = 0; f <= LCD; ++f) tmp[f][0] = h1[(a * sb + b) * Fp1 + f];
-                    for (int d = 0; d < ld; ++d) {
-                        for (int c = 0; c <= LCD - (d + 1); ++c) {
-                            tmp[c][d + 1] = v_fmadd(vCD, tmp[c][d], tmp[c + 1][d]);
-                        }
-                    }
-                    for (int c = 0; c <= lc; ++c) {
-                        for (int d = 0; d <= ld; ++d) {
-                            dst_ax[a * str_a + b * str_b + c * str_c + d * str_d + r] = tmp[c][d];
-                        }
-                    }
                 }
             }
         }
@@ -730,7 +669,8 @@ static void hl_flush_q1_bucket(
     const size_t nene = size_t(ne) * nf;
     const int lstr = ((int(nene) + 7) & ~7) + 8;
 
-    const size_t need_vrr = size_t(3) * (LAB + 1) * (LCD + 1) * Nr;
+    const auto strides = rys_strides(LAB, 0, LCD, 0, Nr);
+    const size_t need_vrr = 3 * strides.axis;
     if (sc.vrr_1d.size() < need_vrr) sc.vrr_1d.resize(need_vrr);
     if (sc.e0f0_vec.size() < nene) sc.e0f0_vec.resize(nene);
     if (sc.q1_lanes.size() < size_t(kSimdW) * lstr) sc.q1_lanes.resize(size_t(kSimdW) * lstr);
@@ -751,9 +691,9 @@ static void hl_flush_q1_bucket(
     const Vec PA_v[3] = {v_loadu(pax), v_loadu(pay), v_loadu(paz)};
     const Vec QC_v[3] = {v_loadu(qcx), v_loadu(qcy), v_loadu(qcz)};
     const Vec PQ_v[3] = {v_loadu(pqx), v_loadu(pqy), v_loadu(pqz)};
-    compute_1d_rys_vrr_vec(LAB, LCD, Nr,
+    compute_1d_rys_vrr_vec(LAB, LCD, strides,
                            v_loadu(p_a), v_loadu(q_a), v_loadu(h2p_a), v_loadu(h2q_a),
-                           PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data(), (LAB+1)*(LCD+1)*Nr);
+                           PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data());
     assemble_e0f0_vec<false>(pe, pf, LAB, LCD, Nr, sc.vrr_1d.data(), sc.e0f0_vec.data());
     v_unpack_lanes(sc.e0f0_vec.data(), sc.q1_lanes.data(), lstr, int(nene));
 
@@ -884,7 +824,18 @@ static void rys_eval_high_l(
     const int nsab = nsa * nsb, nscd = nsc * nsd;
     const int nsph_q = nsab * nscd;
 
-    const size_t need_vrr = size_t(3) * (LAB + 1) * (LCD + 1) * Nr;
+    // Forming [e,0|f,0] first saves work, but transferring three or
+    // more powers between distinct centers can cause cancellation in
+    // the contracted 3D recurrence. In that case apply HRR separately
+    // on each axis before summing roots. Coincident centers have no
+    // displacement terms, so they can use the cheaper path at any l.
+    const bool ab_zero = (AB[0] == 0.0 && AB[1] == 0.0 && AB[2] == 0.0);
+    const bool cd_zero = (CD[0] == 0.0 && CD[1] == 0.0 && CD[2] == 0.0);
+    const bool use_e0f0 = ((lb <= 2 || ab_zero) && (ld <= 2 || cd_zero));
+
+    const auto strides = use_e0f0 ? rys_strides(LAB, 0, LCD, 0, Nr)
+                                  : rys_strides(la, lb, lc, ld, Nr);
+    const size_t need_vrr = 3 * strides.axis;
     if (sc.vrr_1d.size() < need_vrr) sc.vrr_1d.resize(need_vrr);
 
     auto eval_vrr_for_pairs = [&](const uint32_t* p_idx, const uint32_t* q_idx, int cnt) {
@@ -913,9 +864,9 @@ static void rys_eval_high_l(
         const Vec PA_v[3] = {v_loadu(pax), v_loadu(pay), v_loadu(paz)};
         const Vec QC_v[3] = {v_loadu(qcx), v_loadu(qcy), v_loadu(qcz)};
         const Vec PQ_v[3] = {v_loadu(pqx), v_loadu(pqy), v_loadu(pqz)};
-        compute_1d_rys_vrr_vec(LAB, LCD, Nr,
+        compute_1d_rys_vrr_vec(LAB, LCD, strides,
                                v_loadu(p_a), v_loadu(q_a), v_loadu(h2p_a), v_loadu(h2q_a),
-                               PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data(), (LAB+1)*(LCD+1)*Nr);
+                               PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data());
     };
 
     // Transform [ne, nf] -> final spherical [nsab, nscd] (or Cartesian [nab, ncd])
@@ -924,24 +875,12 @@ static void rys_eval_high_l(
         hl_finish_e0f0_to_target(la, lb, lc, ld, nf, opt.cart, AB, CD, e0f0_src, dst_out, sc);
     };
 
-    // Forming [e,0|f,0] first saves work, but transferring three or
-    // more powers between distinct centers can cause cancellation in
-    // the contracted 3D recurrence. In that case apply HRR separately
-    // on each axis before summing roots. Coincident centers have no
-    // displacement terms, so they can use the cheaper path at any l.
-    const bool ab_zero = (AB[0] == 0.0 && AB[1] == 0.0 && AB[2] == 0.0);
-    const bool cd_zero = (CD[0] == 0.0 && CD[1] == 0.0 && CD[2] == 0.0);
-    const bool use_e0f0 = ((lb <= 2 || ab_zero) && (ld <= 2 || cd_zero));
-
     if (!use_e0f0) {
         const auto& carts = jk::get_cart_lists();
         const int ncd_pad = (ncd + 7) & ~7;
-        const int str_d = Nr;
-        const int str_c = (ld + 1) * str_d;
-        const int str_b = (lc + 1) * str_c;
-        const int str_a = (lb + 1) * str_b;
-        const int tot_ax = (la + 1) * str_a;
-        if (sc.I1d_vec.size() < size_t(3) * tot_ax) sc.I1d_vec.resize(size_t(3) * tot_ax);
+        const int str_a = strides.si, str_b = strides.sj;
+        const int str_c = strides.nr, str_d = strides.sl;
+        const int tot_ax = strides.axis;
 
         // At most 28*28 Cartesian component pairs for two i shells.
         int cd_xoff[784], cd_yoff[784], cd_zoff[784];
@@ -956,11 +895,13 @@ static void rys_eval_high_l(
 
         auto eval_1dhrr_pairs = [&](const uint32_t* p_idx, const uint32_t* q_idx, int cnt) {
             eval_vrr_for_pairs(p_idx, q_idx, cnt);
-            apply_1d_hrr_from_vrr(la, lb, lc, ld, Nr, AB, CD, sc.vrr_1d.data(), sc.I1d_vec.data(), sc.h1_vec);
+            for (int x = 0; x < 3; ++x)
+                apply_1d_hrr(sc.vrr_1d.data() + x*tot_ax, la, lb, lc, ld, strides,
+                             v_set1(AB[x]), v_set1(CD[x]));
         };
 
         auto accum_1dhrr_hsum = [&](double* dst_base, int dst_stride) {
-            const Vec* Ix = sc.I1d_vec.data();
+            const Vec* Ix = sc.vrr_1d.data();
             const Vec* Iy = Ix + tot_ax;
             const Vec* Iz = Iy + tot_ax;
             for (int ab = 0; ab < nab; ++ab) {
@@ -1081,7 +1022,7 @@ static void rys_eval_high_l(
             }
             if (batch_mask == 0) return;
             const uint32_t new_mask = batch_mask & ~stage_mask;
-            const Vec* Ix = sc.I1d_vec.data();
+            const Vec* Ix = sc.vrr_1d.data();
             const Vec* Iy = Ix + tot_ax;
             const Vec* Iz = Iy + tot_ax;
             double* rl = sc.row_lanes.data();
