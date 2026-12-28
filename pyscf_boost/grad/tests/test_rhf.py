@@ -1,8 +1,10 @@
 import numpy as np
 from pyscf import gto, scf
+from pyscf.grad import rhf
 
 from pyscf_boost.grad.rhf import _jk_energy_per_atom
 from pyscf_boost.scf.vhf import VHFOpt
+from pyscf_boost.tests.test_isa import isa
 
 
 def test_jk_energy_per_atom():
@@ -33,3 +35,26 @@ def test_jk_energy_per_atom():
     grad = _jk_energy_per_atom(opt, dm)
     grad_spin = _jk_energy_per_atom(opt, spins, omega=.3, lr_factor=.7, sr_factor=.2)
     np.testing.assert_allclose([grad, grad_spin], ref, atol=1e-8, rtol=0)
+
+
+def test_jk_energy_per_atom_uhf(isa):
+    mol = gto.M(atom='O 0 0 0; H .3 .4 .83', basis='cc-pvdz', spin=1, verbose=0)
+    dm = mol.UHF().run().make_rdm1()
+    vj, vk = rhf.get_jk(mol, dm)
+    rows = np.einsum('xij,ij->xi', vj.sum(axis=0), dm.sum(axis=0))
+    opt = VHFOpt(mol)
+    ref_j = [2 * rows[:, i:j].sum(axis=1) for i, j in mol.aoslice_by_atom()[:, 2:]]
+    grad_j = _jk_energy_per_atom(opt, dm, k_factor=0.)
+    np.testing.assert_allclose(grad_j, ref_j, atol=1e-9, rtol=0)
+    with mol.with_range_coulomb(.3):
+        vk_lr = rhf.get_k(mol, dm)
+    # Cover both the mixed Rys table and separate full and long-range builds.
+    for k, kwargs in [
+        (vk, {}),
+        (.15 * vk + .85 * vk_lr, dict(omega=.3, lr_factor=1., sr_factor=.15)),
+        (.1 * vk + .9 * vk_lr, dict(omega=.3, lr_factor=1., sr_factor=.1)),
+    ]:
+        jk = rows - np.einsum('sxij,sij->xi', k, dm)
+        ref = [2 * jk[:, i:j].sum(axis=1) for i, j in mol.aoslice_by_atom()[:, 2:]]
+        grad = _jk_energy_per_atom(opt, dm, **kwargs)
+        np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)

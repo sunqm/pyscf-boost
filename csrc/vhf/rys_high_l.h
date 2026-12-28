@@ -454,13 +454,13 @@ static inline void eval_rys_vec_dyn(int Nr, Vec vx, Vec rho, Vec vw, Vec* R, Vec
 }
 
 // W-wide SIMD 1D Rys VRR ONLY (zero 1D HRR): fills vrr_1d[3][LAB+1][LCD+1][Nr].
-static inline void compute_1d_rys_vrr_vec(
+void compute_1d_rys_vrr_vec(
     int LAB, int LCD, int Nr,
     Vec vp, Vec vq, Vec vh2p, Vec vh2q,
     const Vec PA[3], const Vec QC[3], const Vec PQ[3],
-    Vec raw_g, Vec* __restrict__ vrr_1d) {
+    Vec raw_g, Vec* __restrict__ vrr_1d, int ax_stride) {
 
-    const int Lp1 = LAB + 1, Fp1 = LCD + 1;
+    const int Fp1 = LCD + 1;
     const Vec inv_sqrt = v_rsqrt(v_add(vp, vq));
     const Vec inv_pq = v_mul(inv_sqrt, inv_sqrt);
     const Vec rp = v_mul(vq, inv_pq);
@@ -476,7 +476,6 @@ static inline void compute_1d_rys_vrr_vec(
 
     const Vec h2pq = v_mul(v_set1(0.5), inv_pq);
     const Vec vone = v_set1(1.0);
-    const int ax_stride = Lp1 * Fp1 * Nr;
 
     for (int ax = 0; ax < 3; ++ax) {
         Vec* dst_ax = vrr_1d + size_t(ax) * ax_stride;
@@ -754,7 +753,7 @@ static void hl_flush_q1_bucket(
     const Vec PQ_v[3] = {v_loadu(pqx), v_loadu(pqy), v_loadu(pqz)};
     compute_1d_rys_vrr_vec(LAB, LCD, Nr,
                            v_loadu(p_a), v_loadu(q_a), v_loadu(h2p_a), v_loadu(h2q_a),
-                           PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data());
+                           PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data(), (LAB+1)*(LCD+1)*Nr);
     assemble_e0f0_vec<false>(pe, pf, LAB, LCD, Nr, sc.vrr_1d.data(), sc.e0f0_vec.data());
     v_unpack_lanes(sc.e0f0_vec.data(), sc.q1_lanes.data(), lstr, int(nene));
 
@@ -916,7 +915,7 @@ static void rys_eval_high_l(
         const Vec PQ_v[3] = {v_loadu(pqx), v_loadu(pqy), v_loadu(pqz)};
         compute_1d_rys_vrr_vec(LAB, LCD, Nr,
                                v_loadu(p_a), v_loadu(q_a), v_loadu(h2p_a), v_loadu(h2q_a),
-                               PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data());
+                               PA_v, QC_v, PQ_v, v_loadu(g_a), sc.vrr_1d.data(), (LAB+1)*(LCD+1)*Nr);
     };
 
     // Transform [ne, nf] -> final spherical [nsab, nscd] (or Cartesian [nab, ncd])

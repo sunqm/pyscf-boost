@@ -78,4 +78,8 @@ void Et_dot_dm(MDPair *, double *, double *, double *, double *, MDRow *, int *,
                int *, int, double *, int, const PairBounds *, double);
 void jengine_dot_Et(double *, double *, MDRow *, int *, int *, int, double *, int);
 
+void grad_projection(MDPair *pairs, double *rho, const double *jvec, const double *dm,
+                     const MDRow *rows, const int *loc, const int *bas, int nbas,
+                     const double *env, const double *q, double *grad, int natm, double jf);
+
 } // namespace md

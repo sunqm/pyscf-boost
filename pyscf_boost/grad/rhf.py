@@ -1,52 +1,134 @@
 import ctypes
 
 import numpy as np
-from pyscf.gto import moleintor
+from scipy.sparse import csr_matrix
+from pyscf.gto import ANG_OF, NCTR_OF, NPRIM_OF, PTR_EXP, PTR_COEFF
 
-from pyscf_boost.scf.vhf import _check_rsh_factors, _lib
+from pyscf_boost.scf.vhf import _build_j_cache, _check_rsh_factors, _lib
+
+_lib.jk_grad_bounds.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                               ctypes.c_int, ctypes.c_void_p]
+_lib.jk_grad_bounds.restype = None
 
 _contract = _lib.jk_energy_per_atom
 _contract.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_double,
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_double, ctypes.c_double, ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
 ]
 _contract.restype = None
+
+
+def _build_grad_data(vhfopt):
+    """Prepare primitive shells, a Cartesian density transform and Schwarz bounds.
+
+    The native kernels read the density as C @ dm @ C.T, with C returned
+    as `c`. Each primitive starts at `loc[ip]` and spans the Cartesian
+    functions of its shell. Starts can repeat for segmented contractions,
+    so only `loc[-1]` gives the full matrix dimension.
+    """
+    mol = vhfopt.mol
+    if vhfopt._j_cache is None:
+        vhfopt._j_cache = _build_j_cache(mol)
+    bas, env, cart_loc, _, c2s, _ = vhfopt._j_cache
+    counts = bas[:, NPRIM_OF]
+    pb = np.repeat(bas, counts, axis=0)
+    n = len(pb)
+    pb[:, PTR_EXP] += np.arange(n) - np.repeat(counts.cumsum() - counts, counts)
+    pb[:, PTR_COEFF] = len(env) + np.arange(n)
+    pb[:, NCTR_OF] = pb[:, NPRIM_OF] = 1
+
+    scale = np.empty(n)
+    loc = np.empty(n+1, dtype=np.int32)
+    rows, cols, values = [], [], []
+    prim = row = 0
+    for shell, col in zip(bas.tolist(), cart_loc.tolist()):
+        nprim, nctr = shell[NPRIM_OF], shell[NCTR_OF]
+        l = shell[ANG_OF]
+        nf = (l+1)*(l+2)//2
+        start = shell[PTR_COEFF]
+        coeff = env[start:start+nprim*nctr].reshape(nctr, nprim)
+        if nctr == 1:
+            # Put the signed coefficient in the integral so all primitives
+            # in this shell can use the same density block.
+            scale[prim:prim+nprim] = coeff[0]
+            loc[prim:prim+nprim] = row
+            rows.extend(range(row, row+nf))
+            cols.extend(range(col, col+nf))
+            values.extend([1.] * nf)
+            row += nf
+        else:
+            # A primitive shared by several contractions needs its own density
+            # block. Move the largest coefficient magnitude into the integral
+            # so the same scale also enters the primitive Schwarz bounds.
+            factors = np.abs(coeff).max(axis=0)
+            scale[prim:prim+nprim] = factors
+            for ip, weights in enumerate((coeff / factors).T):
+                loc[prim+ip] = row
+                for ic, weight in enumerate(weights):
+                    rows.extend(range(row, row+nf))
+                    cols.extend(range(col+ic*nf, col+(ic+1)*nf))
+                    values.extend([weight] * nf)
+                row += nf
+        prim += nprim
+    loc[n] = row
+    env = np.r_[env, scale]
+    c = csr_matrix((values, (rows, cols)), shape=(row, cart_loc[-1]))
+    if c2s is not None:
+        c = c @ c2s
+    q = np.empty(n*(n+1) + 1)
+    _lib.jk_grad_bounds(q.ctypes, pb.ctypes, n, env.ctypes)
+    return pb, env, loc, c, q
 
 
 def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                         omega=None, lr_factor=None, sr_factor=None,
                         verbose=None):
-    """Return the (natm, 3) gradient of j_factor * E_J - k_factor * E_K.
+    """Differentiate j_factor * E_J - k_factor * E_K at fixed AO density.
 
-    Supply a real symmetric total density or an alpha/beta pair. Range
-    separation applies to exchange as in pyscf_boost.scf.vhf.get_jk.
+    Supply a real symmetric total density or an alpha/beta pair in the
+    molecule's AO order. A single density implies equal spin populations.
+    J uses the total density and the full Coulomb operator. The range and
+    exchange factors follow pyscf_boost.scf.vhf.get_jk and scale K only.
+
+    Return the two-electron integral contribution in Hartree/Bohr, with
+    one (x, y, z) row per atom in molecule order.
     """
     mol = vhfopt.mol
-    dms = np.ascontiguousarray(dm, dtype=np.float64).reshape(-1, mol.nao, mol.nao)
+    dms = np.ascontiguousarray(dm, dtype=np.float64)
+    assert dms.ndim in (2, 3)
+
+    dms = dms.reshape(-1, mol.nao, mol.nao)
     assert len(dms) in (1, 2)
     if len(dms) == 1:
+        # Two equal spin blocks contribute 2 * (D/2) * (D/2) to exchange.
         k_factor *= .5
-    omega, lr, sr = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+    factor = lr_factor if omega >= 0 else sr_factor
+    ratio = lr_factor / sr_factor if omega < 0 else 0.
+    if ratio != 0 and not 0.2 <= ratio <= 7:
+        # Outside the mixed Rys table, combine full and long-range exchange.
+        terms = [(0., 0., sr_factor), (-omega, 0., lr_factor - sr_factor)]
+    else:
+        terms = [(omega, ratio, factor)]
 
+    tol = vhfopt.direct_scf_tol
+    bas, env, loc, coeff, q = _build_grad_data(vhfopt)
+    dms = np.stack([coeff @ (coeff @ d).T for d in dms])
     grad = np.zeros((mol.natm, 3))
-    loc = mol.ao_loc_nr()
-    intor = mol._add_suffix('int2e_ip1')
-    fn = getattr(moleintor.libcgto, intor)
 
-    def accumulate(w, jf, kf):
+    def accumulate(w, jf, kf, ratio=0.):
         if jf == 0 and kf == 0:
             return
-        with mol.with_range_coulomb(w):
-            opt = moleintor.make_cintopt(mol._atm, mol._bas, mol._env, intor)
-            _contract(grad.ctypes.data, dms.ctypes.data, len(dms), jf, kf,
-                      loc.ctypes.data, mol._atm.ctypes.data, mol.natm,
-                      mol._bas.ctypes.data, mol.nbas, mol._env.ctypes.data, fn, opt)
+        # Native screening includes kf. For a mixed build kf contains the
+        # short-range factor, so allow for a larger long-range coefficient.
+        _contract(grad.ctypes, dms.ctypes, len(dms), jf, kf, w, ratio, loc.ctypes,
+                  mol.natm, bas.ctypes, len(bas),
+                  env.ctypes, q.ctypes, tol / max(1., abs(ratio)))
 
-    if omega == 0:
-        accumulate(0, j_factor, k_factor * lr)
-    else:
-        accumulate(0, j_factor, 0)
-        accumulate(abs(omega), 0, k_factor * lr)
-        accumulate(-abs(omega), 0, k_factor * sr)
+    # Each native call adds one operator to grad. Only the input density
+    # transform and primitive bounds are shared between J and K.
+    accumulate(0, j_factor, 0)
+    for w, ratio, factor in terms:
+        accumulate(w, 0, k_factor * factor, ratio)
     return grad

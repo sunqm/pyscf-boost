@@ -86,6 +86,9 @@ static void make_index(uint16_t *idx, int a, int b)
         }
 }
 
+static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
+                         int lmax, int nao, double tol, int nthreads);
+
 #ifdef __AVX512F__
 #define md_build_j md_build_j_avx512
 #else
@@ -122,14 +125,11 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 lmax = std::max(lmax, 2*li);
         }
 
-        static thread_local Buffer<int> integers;
         static thread_local Buffer<double> potentials;
-        static thread_local Buffer<MDPair> records, ordered;
-        static thread_local Buffer<MergedPair> merges;
+        static thread_local Buffer<MDPair> records;
         double *jvec = potentials.get(2*size);
         double *rho = jvec + size;
         MDPair *pairs = records.get(npair);
-        MergedPair *merged = merges.get(npair);
         auto cached = std::atomic_load(cache);
         // Python passes tol = 10 * direct_scf_tol. The three thresholds
         // control different approximations and do not partition tol.
@@ -143,8 +143,6 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         // RMS_scale = sqrt(sum((coeff[l] * d)^2)) over the candidate bins.
         // Only pruning uses absolute sums. The two statistical estimates
         // each leave a 20% margin for underestimation (docs/scf/get_j.md).
-        constexpr double screening = .8, rounding = .8;
-        const double screen = screening * tol;
         const double cutoff = tol / npair;
         double pre_cutoff = 0.;
         if (cached && tol > 0.) {
@@ -202,7 +200,23 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                         }
                 }
         }
-        npair = keep;
+        md_eval_jvec(pairs, keep, rho, jvec, lmax, ao_loc[nbas], tol, nthreads);
+        jengine_dot_Et(vj, jvec, rows.data(), ao_loc, bas, nbas, env, nthreads);
+        return 0;
+} catch (const std::bad_alloc&) {
+        return -1;
+}
+
+static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
+                         int lmax, int nao, double tol, int nthreads)
+{
+        static thread_local Buffer<int> integers;
+        static thread_local Buffer<MDPair> ordered;
+        static thread_local Buffer<MergedPair> merges;
+        MergedPair *merged = merges.get(npair);
+        // Leave a 20% margin in both statistical error estimates.
+        constexpr double screening = .8, rounding = .8;
+        const double screen = screening * tol;
         size_t capacity = 1;
         while (capacity < 2*(size_t)npair) capacity *= 2;
         int *table = integers.get(capacity);
@@ -275,7 +289,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         // Combine FP32 errors in quadrature within and across SIMD blocks.
         // These are statistical estimates, so validate both the total AO
         // error and the change at fixed screening (docs/scf/get_j.md).
-        const double scale = std::max(40., std::sqrt(double(ao_loc[nbas])));
+        const double scale = std::max(40., std::sqrt(double(nao)));
         double peak_source = 0., sum_sq = 0.;
         for (int k = low; k <= high; ++k) {
                 peak_source = std::max(peak_source, bins[k]);
@@ -339,7 +353,7 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         for (int i = 0; i < npair; ++i)
                 if (pairs[i].bin <= high || pairs[i].dbin >= first)
                         pairs[nactive++] = pairs[i];
-        if (!nactive) return 0;
+        if (!nactive) return;
         // Bound conversion and product magnitudes by the largest entry
         // of each Hermite row. Very small components matter only relative
         // to the norm of the entire row.
@@ -617,10 +631,52 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         }
         // A higher-order product can become the new parent of an earlier group.
         for (int i = nmerged-1; i >= 0; --i) transfer_pair(merged[i], jvec, 0);
-        jengine_dot_Et(vj, jvec, rows.data(), ao_loc, bas, nbas, env, nthreads);
-        return 0;
-} catch (const std::bad_alloc&) {
-        return -1;
+}
+
+// Build the ordinary Coulomb potential through one extra Hermite order
+// so either center can be differentiated against it. A false return asks
+// the caller to use direct integrals before any gradient has been added.
+bool md_grad_j(double *grad, const double *dm, double jf, const int *loc, int natm,
+               const int *bas, int nbas, const double *env, const double *q, double tol, int lmax)
+{
+        std::vector<MDRow> rows(nbas);
+        int count[jk::kMaxL+1] = {};
+        size_t size = 0;
+        for (int i = 0; i < nbas; ++i) {
+                rows[i].loc = size;
+                int li = bas[i*BAS_SLOTS+ANG_OF];
+                ++count[li];
+                for (int l = 0; l <= lmax; ++l)
+                        size += count[l] * hermite_count(li+l+1);
+                if (size > INT32_MAX) return false; // MDPair::loc is a signed int.
+        }
+        int npair = nbas*(nbas+1)/2;
+        std::vector<MDPair> pairs(npair);
+        std::vector<double> rho(size), jvec(size);
+        grad_projection(pairs.data(), rho.data(), nullptr, dm, rows.data(), loc,
+                        bas, nbas, env, q, grad, natm, jf);
+        tol /= std::max(1., std::abs(jf));
+        // A pair can supply density to other pairs or receive a potential
+        // for its own derivative. Drop it only when both roles are small.
+        // This absolute cutoff precedes the statistical screen in md_eval_jvec.
+        double max_b = 0., sum_d = 0.;
+        for (const auto &pair : pairs) {
+                max_b = std::max(max_b, pair.bound);
+                sum_d += pair.density;
+        }
+        const double cutoff = tol / npair;
+        int keep = 0;
+        for (const auto &pair : pairs)
+                if (pair.density * max_b > cutoff || pair.bound * sum_d > cutoff)
+                        pairs[keep++] = pair;
+        if (!keep) return true;
+        // The gradient sums pair contributions per atom. Use the pair count
+        // for the coherent-sum error estimate in place of the AO count.
+        md_eval_jvec(pairs.data(), keep, rho.data(), jvec.data(), 2*lmax+1, keep,
+                     tol, omp_get_max_threads());
+        grad_projection(nullptr, rho.data(), jvec.data(), dm, rows.data(), loc,
+                        bas, nbas, env, q, grad, natm, jf);
+        return true;
 }
 
 } // namespace MD_SIMD

@@ -11,7 +11,6 @@ set(VHF_SHARED_AVX2_SRCS
   rsh.cpp
   hrr_sph.cpp
   driver_common.cpp
-  grad.cpp
 )
 
 set(VHF_AVX2_SRCS
@@ -30,7 +29,7 @@ set(VHF_AVX512_SRCS
   driver_avx512.cpp
 )
 
-set(MD_SRCS md_tensors.cpp md_contract_j.cpp md_driver.cpp)
+set(MD_SRCS md_tensors.cpp md_contract_j.cpp md_driver.cpp grad.cpp)
 add_library(md_avx2 OBJECT ${MD_SRCS})
 add_library(md_avx512 OBJECT ${MD_SRCS})
 

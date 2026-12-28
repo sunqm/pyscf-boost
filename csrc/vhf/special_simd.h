@@ -739,6 +739,14 @@ static inline void eval_rys(Vec x, Vec rho, Vec pref, Vec* roots, Vec* weights) 
     }
 }
 
+// Shared by the direct exchange and gradient drivers. Leave space
+// between axes when angular momentum is transferred in place.
+void compute_1d_rys_vrr_vec(
+    int LAB, int LCD, int Nr,
+    Vec vp, Vec vq, Vec vh2p, Vec vh2q,
+    const Vec PA[3], const Vec QC[3], const Vec PQ[3],
+    Vec raw_g, Vec* __restrict__ vrr_1d, int ax_stride);
+
 #if JK_SIMD_WIDTH == 4
 } // namespace jk_avx2
 #else

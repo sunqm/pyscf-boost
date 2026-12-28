@@ -59,4 +59,16 @@ JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
     build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio, table.get()});
 }
 
+using Grad = void(double*, const double*, int, double, double, double, double, const int*,
+                  int, const int*, int, const double*, const double*, double);
+Grad jk_grad_avx2, jk_grad_avx512;
+
+JK_EXPORT void jk_energy_per_atom(double* grad, const double* dm, int nspin,
+                                  double jf, double kf, double omega, double ratio, const int* loc,
+                                  int natm, const int* bas, int nbas,
+                                  const double* env, const double* q, double tol) {
+    auto build = boost_get_isa() == 2 ? jk_grad_avx512 : jk_grad_avx2;
+    build(grad, dm, nspin, jf, kf, omega, ratio, loc, natm, bas, nbas, env, q, tol);
+}
+
 } // extern "C"
