@@ -58,3 +58,15 @@ def test_jk_energy_per_atom_uhf(isa):
         ref = [2 * jk[:, i:j].sum(axis=1) for i, j in mol.aoslice_by_atom()[:, 2:]]
         grad = _jk_energy_per_atom(opt, dm, **kwargs)
         np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)
+
+
+def test_grad_j_i_shell(isa):
+    # Two i shells require Hermite order 13 per pair and an order-26 R tensor.
+    mol = gto.M(atom='He 0 0 0; He 1.13 1 2', unit='B',
+                basis={'He': [[0, [.7, 1.]], [6, [.7, 1.]]]}, verbose=0)
+    dm = np.random.default_rng(6865).normal(size=(mol.nao, mol.nao))
+    dm = (dm + dm.T) * .5
+    rows = np.einsum('xij,ij->xi', rhf.get_j(mol, dm), dm)
+    ref = [2 * rows[:, i:j].sum(axis=1) for i, j in mol.aoslice_by_atom()[:, 2:]]
+    grad = _jk_energy_per_atom(VHFOpt(mol, direct_scf_tol=0.), dm, k_factor=0.)
+    np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)

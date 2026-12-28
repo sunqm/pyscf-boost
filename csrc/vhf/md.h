@@ -11,6 +11,11 @@ namespace md {
 // the coordinate offset for the translated J geometry.
 enum { ANG_OF = 1, NPRIM_OF, NCTR_OF, PTR_EXP = 5, PTR_COEFF, PTR_BAS_COORD, BAS_SLOTS };
 
+// A gradient raises one center by one power. Both sides of the symmetric
+// J contraction use the same padded order for sources and potentials.
+constexpr int max_pair_order = 2*jk::kMaxL + 1;
+constexpr int max_r_order = 2*max_pair_order;
+
 constexpr int hermite_count(int l) { return (l+1)*(l+2)*(l+3)/6; }
 
 // For low orders store E[Hermite component][Cartesian AO pair] for
@@ -56,7 +61,8 @@ using JCache = std::shared_ptr<const PairBounds>;
 // Start of shell row i (all j <= i). pair counts primitive pair records,
 // loc counts doubles in rho and jvec.
 struct MDRow {
-        int pair, loc;
+        int pair;
+        size_t loc;
         double max_b, sum_d;
 };
 
@@ -70,7 +76,7 @@ struct MDPair {
         // source bin required by this target. priority only affects order.
         union { double density; int priority; };
         union { double bound; int dbin; };
-        int loc;  // Original rho/jvec offset, unchanged by sorting and pruning.
+        size_t loc;  // Original rho/jvec offset, unchanged by sorting and pruning.
         uint16_t l, bin;
 };
 
@@ -83,3 +89,24 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                      const double *env, const double *q, double *grad, int natm, double j_factor);
 
 } // namespace md
+
+namespace jk {
+
+using BuildGradJ = void(double* grad, const double* dm, double j_factor, const int* ao_loc,
+                        int natm, const int* bas, int nbas, const double* env,
+                        const double* pair_bounds, double tol);
+using BuildGradK = void(double* grad, const double* dm, int nspin, double k_factor,
+                        double omega, double ratio, const int* ao_loc, int natm,
+                        const int* bas, int nbas, const double* env,
+                        const double* pair_bounds, double tol);
+
+} // namespace jk
+
+namespace jk_avx2 {
+jk::BuildGradJ build_grad_j;
+jk::BuildGradK build_grad_k;
+}
+namespace jk_avx512 {
+jk::BuildGradJ build_grad_j;
+jk::BuildGradK build_grad_k;
+}

@@ -10,13 +10,18 @@ _lib.jk_grad_bounds.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
                                ctypes.c_int, ctypes.c_void_p]
 _lib.jk_grad_bounds.restype = None
 
-_contract = _lib.jk_energy_per_atom
-_contract.argtypes = [
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_double,
-    ctypes.c_double, ctypes.c_double, ctypes.c_void_p, ctypes.c_int,
+_lib.jk_build_grad_j.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p, ctypes.c_int,
     ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
 ]
-_contract.restype = None
+_lib.jk_build_grad_j.restype = None
+
+_lib.jk_build_grad_k.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_double,
+    ctypes.c_double, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
+]
+_lib.jk_build_grad_k.restype = None
 
 
 def _build_grad_data(vhfopt):
@@ -117,18 +122,19 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     dms = np.stack([coeff @ (coeff @ d).T for d in dms])
     grad = np.zeros((mol.natm, 3))
 
-    def accumulate(w, j_factor, k_factor, ratio=0.):
-        if j_factor == 0 and k_factor == 0:
-            return
-        # Native screening includes k_factor. For a mixed build k_factor contains the
-        # short-range factor, so allow for a larger long-range coefficient.
-        _contract(grad.ctypes, dms.ctypes, len(dms), j_factor, k_factor, w, ratio, loc.ctypes,
-                  mol.natm, bas.ctypes, len(bas),
-                  env.ctypes, q.ctypes, tol / max(1., abs(ratio)))
+    if j_factor != 0:
+        total_dm = dms[0] if len(dms) == 1 else dms[0] + dms[1]
+        _lib.jk_build_grad_j(grad.ctypes, total_dm.ctypes, j_factor, loc.ctypes, mol.natm,
+                             bas.ctypes, len(bas), env.ctypes, q.ctypes, tol)
+        del total_dm
 
-    # Each native call adds one operator to grad. Only the input density
-    # transform and primitive bounds are shared between J and K.
-    accumulate(0, j_factor, 0)
     for w, ratio, factor in terms:
-        accumulate(w, 0, k_factor * factor, ratio)
+        exchange_factor = k_factor * factor
+        if exchange_factor == 0:
+            continue
+        # Mixed exchange factors out the short-range coefficient. Allow
+        # for a larger long-range coefficient in the screening threshold.
+        _lib.jk_build_grad_k(grad.ctypes, dms.ctypes, len(dms), exchange_factor, w, ratio,
+                             loc.ctypes, mol.natm, bas.ctypes, len(bas), env.ctypes, q.ctypes,
+                             tol / max(1., abs(ratio)))
     return grad

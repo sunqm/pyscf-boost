@@ -11,9 +11,9 @@ namespace md {
 constexpr int index_start(int l) { return l*(l+1)*(l+2)*(l+3)/24 - l; }
 
 inline constexpr auto prev_index = [] {
-        std::array<uint16_t, index_start(4*jk::kMaxL+1)> indices{};
+        std::array<uint16_t, index_start(md::max_r_order+1)> indices{};
         int i = 0;
-        for (int l = 1; l <= 4*jk::kMaxL; ++l)
+        for (int l = 1; l <= md::max_r_order; ++l)
         for (int x = 0; x <= l; ++x)
         for (int y = 0; y <= l-x; ++y)
         for (int z = 0; z <= l-x-y; ++z) {
@@ -71,9 +71,9 @@ static void eval_boys_simd(Vec *boys, int l, Vec a, Vec fac, Vec *rpq)
         case 11: eval_boys<11>(t, boys); break;
         case 12: eval_boys<12>(t, boys); break;
         default:
-                // Only total orders 13–24 exceed the shared SIMD table.
+                // Total orders above 12 exceed the shared SIMD table.
                 for (int lane = 0; lane < kSimdW; ++lane) {
-                        double tmp[4*jk::kMaxL+1];
+                        double tmp[md::max_r_order+1];
                         high_boys(tmp, t[lane], l);
                         for (int i = 0; i <= l; ++i) boys[i][lane] = tmp[i];
                 }
@@ -120,7 +120,7 @@ static void iter_Rt_n_simd(Vec *out, Vec *Rt, Vec rx, Vec ry, Vec rz, int l)
 void get_R_tensor_simd(Vec *Rt, int l, Vec a, Vec fac, Vec *rpq, Vec *buf)
 {
         // The fixed kernels handle orders 0 through 4.
-        Vec boys[4*jk::kMaxL+1];
+        Vec boys[md::max_r_order+1];
         eval_boys_simd(boys, l, a, fac, rpq);
         if (l == 5) return recurrence<5>(Rt, boys, rpq);
 

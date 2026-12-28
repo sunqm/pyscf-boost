@@ -59,16 +59,20 @@ JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
     build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio, table.get()});
 }
 
-using Grad = void(double*, const double*, int, double, double, double, double, const int*,
-                  int, const int*, int, const double*, const double*, double);
-Grad jk_grad_avx2, jk_grad_avx512;
+JK_EXPORT void jk_build_grad_j(double* grad, const double* dm, double j_factor, const int* ao_loc,
+                               int natm, const int* bas, int nbas, const double* env,
+                               const double* pair_bounds, double tol) {
+    jk_tables::prepare_boys();
+    auto build = boost_get_isa() == 2 ? jk_avx512::build_grad_j : jk_avx2::build_grad_j;
+    build(grad, dm, j_factor, ao_loc, natm, bas, nbas, env, pair_bounds, tol);
+}
 
-JK_EXPORT void jk_energy_per_atom(double* grad, const double* dm, int nspin,
-                                  double j_factor, double k_factor, double omega, double ratio, const int* loc,
-                                  int natm, const int* bas, int nbas,
-                                  const double* env, const double* q, double tol) {
-    auto build = boost_get_isa() == 2 ? jk_grad_avx512 : jk_grad_avx2;
-    build(grad, dm, nspin, j_factor, k_factor, omega, ratio, loc, natm, bas, nbas, env, q, tol);
+JK_EXPORT void jk_build_grad_k(double* grad, const double* dm, int nspin, double k_factor,
+                               double omega, double ratio, const int* ao_loc, int natm,
+                               const int* bas, int nbas, const double* env,
+                               const double* pair_bounds, double tol) {
+    auto build = boost_get_isa() == 2 ? jk_avx512::build_grad_k : jk_avx2::build_grad_k;
+    build(grad, dm, nspin, k_factor, omega, ratio, ao_loc, natm, bas, nbas, env, pair_bounds, tol);
 }
 
 } // extern "C"

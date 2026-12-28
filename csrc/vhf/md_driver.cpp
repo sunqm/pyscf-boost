@@ -40,7 +40,8 @@ static size_t product_slot(const MDPair *p, const MDPair *pairs, const int *tabl
 }
 
 struct MergedPair {
-        int loc, l, parent, order;
+        size_t loc, parent;
+        int l, order;
         double scale;
 };
 
@@ -68,8 +69,8 @@ struct PairGroup {
         size_t offset;
         Vec *data;
         F32 *data32;
-        int8_t sign[hermite_count(2*jk::kMaxL)];
-        uint16_t *index[2*jk::kMaxL+1];
+        int8_t sign[hermite_count(max_pair_order)];
+        uint16_t *index[max_pair_order+1];
 };
 
 // Map pairs of Hermite indices directly into the packed R tensor.
@@ -236,7 +237,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                         }
                         q->density += p->density;
                         q->bound = std::max(q->bound, p->bound);
-                        MergedPair m = {p->loc, p->l, q->loc, q->l, p->scale/q->scale};
+                        MergedPair m = {p->loc, q->loc, p->l, q->l, p->scale/q->scale};
                         transfer_pair(m, rho, 1);
                         merged[nmerged++] = m;
                 } else {
@@ -385,7 +386,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
         int *ends = counts + nkeys;
         int *stops = ends + 2*(lmax+1)*width;
         pairs = sorted;
-        PairGroup groups[2*jk::kMaxL+1] = {};
+        PairGroup groups[max_pair_order+1] = {};
         size_t nvec = 0, nblock = 0, nfloat = 0;
         for (int l = 0, end = 0; l <= lmax; ++l) {
                 PairGroup *g = groups + l;
@@ -444,7 +445,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
         }
         // A packed derivative offset depends only on the two angular
         // orders. Fixed rows use compile-time offsets and need no table.
-        static thread_local std::vector<uint16_t> indices[2*jk::kMaxL+1][2*jk::kMaxL+1];
+        static thread_local std::vector<uint16_t> indices[max_pair_order+1][max_pair_order+1];
         for (int a = 4; a <= lmax; ++a)
         for (int b = a == 4 ? 3 : 0; b <= a; ++b)
                 if (groups[a].count && groups[b].count) {
@@ -634,27 +635,28 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
 }
 
 // Build the ordinary Coulomb potential through one extra Hermite order
-// so either center can be differentiated against it. A false return asks
-// the caller to use direct integrals before any gradient has been added.
-bool md_grad_j(double *grad, const double *dm, double j_factor, const int *loc, int natm,
-               const int *bas, int nbas, const double *env, const double *q, double tol, int lmax)
+// so either center can be differentiated against it.
+void build_grad_j(double *grad, const double *total_dm, double j_factor, const int *ao_loc,
+                  int natm, const int *bas, int nbas, const double *env,
+                  const double *pair_bounds, double tol)
 {
+        int lmax = 0;
         std::vector<MDRow> rows(nbas);
         int count[jk::kMaxL+1] = {};
         size_t size = 0;
         for (int i = 0; i < nbas; ++i) {
                 rows[i].loc = size;
                 int li = bas[i*BAS_SLOTS+ANG_OF];
+                lmax = std::max(lmax, li);
                 ++count[li];
                 for (int l = 0; l <= lmax; ++l)
                         size += count[l] * hermite_count(li+l+1);
-                if (size > INT32_MAX) return false; // MDPair::loc is a signed int.
         }
         int npair = nbas*(nbas+1)/2;
         std::vector<MDPair> pairs(npair);
         std::vector<double> rho(size), jvec(size);
-        grad_projection(pairs.data(), rho.data(), nullptr, dm, rows.data(), loc,
-                        bas, nbas, env, q, grad, natm, j_factor);
+        grad_projection(pairs.data(), rho.data(), nullptr, total_dm, rows.data(), ao_loc,
+                        bas, nbas, env, pair_bounds, grad, natm, j_factor);
         tol /= std::max(1., std::abs(j_factor));
         // A pair can supply density to other pairs or receive a potential
         // for its own derivative. Drop it only when both roles are small.
@@ -669,14 +671,13 @@ bool md_grad_j(double *grad, const double *dm, double j_factor, const int *loc, 
         for (const auto &pair : pairs)
                 if (pair.density * max_b > cutoff || pair.bound * sum_d > cutoff)
                         pairs[keep++] = pair;
-        if (!keep) return true;
+        if (!keep) return;
         // The gradient sums pair contributions per atom. Use the pair count
         // for the coherent-sum error estimate in place of the AO count.
         md_eval_jvec(pairs.data(), keep, rho.data(), jvec.data(), 2*lmax+1, keep,
                      tol, omp_get_max_threads());
-        grad_projection(nullptr, rho.data(), jvec.data(), dm, rows.data(), loc,
-                        bas, nbas, env, q, grad, natm, j_factor);
-        return true;
+        grad_projection(nullptr, rho.data(), jvec.data(), total_dm, rows.data(), ao_loc,
+                        bas, nbas, env, pair_bounds, grad, natm, j_factor);
 }
 
 } // namespace MD_SIMD

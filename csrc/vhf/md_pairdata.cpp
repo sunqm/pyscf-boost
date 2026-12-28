@@ -173,7 +173,7 @@ static void project(int li, int lj, const double *E, const double *in, double *o
         for (int jx = lj; jx >= 0; --jx) {
                 int mx = ix+jx+(grad && axis == 0), rem = l-mx;
                 const double *ex = E + (ix*(lj+1)+jx)*(l+1);
-                double yz[2*jk::kMaxL+2][2*jk::kMaxL+2];
+                double yz[max_pair_order+1][max_pair_order+1];
                 for (int u = 0; u <= rem; ++u)
                         std::fill_n(yz[u], rem-u+1, 0.);
                 if constexpr (backward) {
@@ -230,7 +230,7 @@ static double angular_factor(int l)
 // (tuv|tuv) = 2*pi^2.5 / (p^2 sqrt(2p)) * p^n * (2t-1)!!(2u-1)!!(2v-1)!!/(2n+1).
 static void hermite_norm(double *norm, int l, double p)
 {
-        double df[2*jk::kMaxL+2];
+        double df[max_pair_order+1];
         df[0] = 1.;
         for (int i = 1; i <= l; ++i) df[i] = df[i-1] * (2*i-1) * p;
         double f = jk::k2Pi52 / (p*p*sqrt(2*p));
@@ -287,7 +287,7 @@ constexpr int max_e = e_size(jk::kMaxL, jk::kMaxL);
 static void pair_norms(double *q, int li, int lj, double ai, double aj,
                        const double *ri, const double *rj, double cc)
 {
-        constexpr int N = 2*jk::kMaxL+2;
+        constexpr int N = max_pair_order+1;
         double E[e_size(jk::kMaxL+1,jk::kMaxL)];
         get_E_cart_components(E, li+1, lj, ai, aj, ri, rj);
         int step = li+lj+2, row = (lj+1)*step;
@@ -565,11 +565,12 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
         // potential  null       atomic derivatives accumulated into grad
 #pragma omp parallel for schedule(dynamic) reduction(+:grad[:3*natm])
         for (int i = 0; i < nbas; ++i) {
-                int off = rows[i].loc;
+                size_t off = rows[i].loc;
                 for (int j = 0; j <= i; ++j) {
                         const int *a = bas+i*BAS_SLOTS, *b = bas+j*BAS_SLOTS;
                         const int li = a[ANG_OF], lj = b[ANG_OF], l = li+lj+1;
-                        const int n = hermite_count(l), pos = off;
+                        const int n = hermite_count(l);
+                        const size_t pos = off;
                         off += n;
                         int ij = i*(i+1)/2+j;
                         if (q[2*ij] == 0.) continue;
@@ -607,7 +608,7 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                                         double f = jk::k2Pi52 / (p*p*sqrt(2*p));
                                         source = sqrt(f*low_norm2(rho+pos, 1, l, p));
                                 } else {
-                                        double norm[hermite_count(2*jk::kMaxL)];
+                                        double norm[hermite_count(max_pair_order)];
                                         hermite_norm(norm, l, p);
                                         for (int t = 0; t < n; ++t) source += std::abs(rho[pos+t])*norm[t];
                                 }
@@ -624,7 +625,7 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                         // compute the first center explicitly and assign the remainder
                         // to the second. The two triangular pair sums each supply a
                         // factor of two, with diagonal halves already in pair.scale.
-                        double drho[hermite_count(2*jk::kMaxL)];
+                        double drho[hermite_count(max_pair_order)];
                         for (int x = 0; x < 3; ++x) {
                                 double both = 0., first = 0.;
                                 for (int t = 0; t < l; ++t)
