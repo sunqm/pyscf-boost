@@ -4,7 +4,9 @@ import ctypes
 
 import numpy as np
 from pyscf.dft import numint as _ni
+from pyscf.grad import rks
 
+from pyscf_boost.dft._patch import _OriginalNumInt
 from pyscf_boost.dft.gen_grid import _make_radii_adjust_table, libdft
 from pyscf_boost.dft.numint import _XC_FIELDS, _cached_functional, _check_inputs, _dm_factors
 
@@ -45,3 +47,25 @@ def _exc_full_response(ni, mol, grids, xc_code, dms, hermi, nspin):
         atoms.ctypes, adjust.ctypes, *xc_args, pos.ctypes, table.ctypes, grad.ctypes,
     )
     return grad, 0
+
+
+def get_nlc_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
+                              max_memory=2000, verbose=None):
+    """Return (dE_VV10/dR, 0) including grid motion and weight response.
+
+    The (natm, 3) derivative is at fixed real symmetric AO density. For
+    unrestricted inputs, VV10 depends on the sum of both spin densities.
+    """
+    dm = np.asarray(dms).reshape(-1, mol.nao, mol.nao)
+    assert len(dm) in (1, 2) and hermi == 1
+    dm = dm[0] if len(dm) == 1 else dm[0] + dm[1]
+
+    # Boosted NumInt lacks the AO and density evaluators used by PySCF.
+    ref = _OriginalNumInt()
+    ref.cutoff = ni.cutoff
+    grad, vmat = rks.get_nlc_vxc_full_response(
+        ref, mol, grids, xc_code, dm, relativity, hermi, max_memory, verbose)
+    # PySCF differentiates one AO factor and leaves the NLC coefficient out.
+    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
+        grad[ia] += 2 * np.einsum('xij,ji->x', vmat[:, p0:p1], dm[:, p0:p1])
+    return grad * ni.nlc_coeff(xc_code)[0][1], 0

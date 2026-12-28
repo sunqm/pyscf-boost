@@ -3,9 +3,10 @@ import pytest
 from pyscf import dft, gto, scf
 from pyscf.grad import rks
 
+from pyscf_boost.dft._patch import _OriginalGrids, _OriginalNumInt
 from pyscf_boost.dft.gen_grid import Grids
 from pyscf_boost.dft.numint import NumInt
-from pyscf_boost.grad.rks import get_exc_full_response
+from pyscf_boost.grad.rks import get_exc_full_response, get_nlc_exc_full_response
 from pyscf_boost.tests.test_isa import isa
 
 
@@ -65,3 +66,25 @@ def test_fractional_occupations():
     projected, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', dm)
     direct, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', np.asarray(dm))
     np.testing.assert_allclose(projected, direct, atol=1e-9, rtol=0)
+
+
+def test_vv10_full_response():
+    mol = gto.M(atom='H 0 0 0; F 0 0 1', basis='sto-3g', verbose=0)
+    dm = scf.RHF(mol).run().make_rdm1()
+    grids = Grids(mol)
+    grids.level = 0
+    xc = '0.5*VV10'
+    grad, extra = get_nlc_exc_full_response(NumInt(), mol, grids, xc, dm)
+
+    def energy(dz):
+        coords = mol.atom_coords()
+        coords[1, 2] += dz
+        displaced = mol.set_geom_(coords, unit='Bohr', inplace=False)
+        grid = _OriginalGrids(displaced)
+        grid.level = 0
+        return _OriginalNumInt().nr_nlc_vxc(displaced, grid.build(), xc, dm)[1]
+
+    h = 1e-4
+    assert extra == 0
+    np.testing.assert_allclose(grad.sum(axis=0), 0, atol=1e-10)
+    np.testing.assert_allclose(grad[1, 2], (energy(h) - energy(-h)) / (2*h), atol=1e-8)
