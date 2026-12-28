@@ -362,6 +362,7 @@ def test_separate_grid_operations(mol, isa):
 def test_incremental_xc_matrix(mol, isa, monkeypatch):
     g = native_grids(mol)
     ni = dft.numint.NumInt()
+    native = numint.NumInt()
     dm = scf.hf.init_guess_by_minao(mol)
     integrate = numint.libdft.dft_integrate
     updates = []
@@ -375,18 +376,19 @@ def test_incremental_xc_matrix(mol, isa, monkeypatch):
         for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm),
                            (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             updates.clear()
-            for scale in (1., .9, .999999, .999999):
-                result = fn(ni, mol, g, xc, d*scale)
+            for scale, incremental in ((1., True), (.9, True), (.99, False),
+                                       (.999999, True), (.999999, True)):
+                result = fn(native, mol, g, xc, d*scale, incremental_xc=incremental)
                 expected = ref(ni, mol, g, xc, d*scale)
                 for a, b in zip(result, expected):
                     np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
                 result[2].fill(0.)  # A caller can overwrite the returned matrix.
-            result = fn(ni, mol, g, xc, d, max_memory=0)
-            assert updates == [False, True, True, True, True]
+            result = fn(native, mol, g, xc, d, max_memory=0)
+            assert updates == [False, True, False, True, True, False]
             np.testing.assert_allclose(result[2], ref(ni, mol, g, xc, d)[2], rtol=0, atol=1e-10)
-    fn(dft.numint.NumInt(), mol, g, xc, d)
+    fn(numint.NumInt(), mol, g, xc, d, incremental_xc=True)
     assert not updates[-1]
-    fn(ni, mol, native_grids(mol), xc, d)
+    fn(native, mol, native_grids(mol), xc, d, incremental_xc=True)
     assert not updates[-1]
 
 
@@ -584,3 +586,45 @@ def test_vv10_separated_dimer(isa):
     n_ref, _, v_ref = dft.numint.NumInt().nr_nlc_vxc(*args)
     assert abs(n - n_ref) < 1e-10
     assert np.max(np.abs(v - v_ref)) < 1e-10
+
+
+@pytest.mark.parametrize('unrestricted', [False, True])
+def test_rsh_veff(mol, unrestricted):
+    from pyscf_boost.scf import _patch as scf_patch, vhf
+
+    def make_ks():
+        mf = (dft.UKS if unrestricted else dft.RKS)(mol, xc='CAM-B3LYP')
+        mf.grids.level = 0
+        return mf
+
+    dm = scf.hf.init_guess_by_minao(mol)
+    if unrestricted:
+        dm = np.array([dm*.6, dm*.4])
+    ref = make_ks()
+    first = ref.get_veff(dm=dm)
+    energy, coeff = ref.eig(ref.get_hcore() + first, ref.get_ovlp())
+    updated_dm = ref.make_rdm1(coeff, ref.get_occ(energy, coeff))
+    updated = ref.get_veff(dm=updated_dm)
+
+    scf_patch.enable()
+    _patch.enable()
+    try:
+        mf = make_ks()
+        with patch.object(numint.libdft, 'dft_integrate', wraps=numint.libdft.dft_integrate) as integrate, \
+                patch.object(vhf, 'get_j', wraps=vhf.get_j) as j, patch.object(vhf, 'get_k', wraps=vhf.get_k) as k:
+            v = mf.get_veff(dm=dm)
+            v1 = mf.get_veff(dm=updated_dm, dm_last=dm, vhf_last=v)
+            mf.direct_scf = False
+            mf.get_veff(dm=updated_dm, dm_last=dm, vhf_last=v)
+        assert [call.args[-2] is not None for call in integrate.call_args_list] == [False, True, False]
+        assert j.call_count == k.call_count == 3
+        assert j.call_args.args[1].ndim == 2
+        np.testing.assert_allclose(k.call_args_list[1].args[1], updated_dm - dm)
+        assert mf.grids._coords is None
+        for actual, expected in ((v, first), (v1, updated)):
+            for key in ('vj', 'vk', 'ecoul', 'exc'):
+                np.testing.assert_allclose(getattr(actual, key), getattr(expected, key), rtol=0, atol=1e-10)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)
+    finally:
+        _patch.disable()
+        scf_patch.disable()

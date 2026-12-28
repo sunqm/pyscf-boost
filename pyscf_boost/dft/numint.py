@@ -52,7 +52,7 @@ def _grid_args(self, mol, grids, dm, v):
             ni.NBINS, ctypes.c_double(grids.cutoff), ctypes.c_double(self.cutoff))
 
 
-def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
+def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks, incremental_xc):
     _check_inputs(self, mol, grids, xc_code, dm, hermi)
     v = np.empty(dm.shape, dtype=np.float64)
     grid_args = _grid_args(self, mol, grids, dm, v)
@@ -70,11 +70,9 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
         next_wv = np.empty((len(screen), spin, nc, PANEL_SIZE))
         cache_v = prev_v if (prev_v is not None and prev_v.shape == dm.shape) else np.empty(dm.shape, dtype=np.float64)
     else:
-        # Incremental update: alias prev_wv and next_wv to update panel derivatives
-        # in place without allocating a second full-grid buffer (75-335 MB on large
-        # grids). cache_v stays separate from the returned v because PySCF may
-        # modify v in place when adding J/K.
-        prev_wv_arg = prev_wv.ctypes
+        # A null history pointer forces a full contraction. Both modes overwrite
+        # the cached derivatives and matrix in place for the next call.
+        prev_wv_arg = prev_wv.ctypes if incremental_xc else None
         next_wv = prev_wv
         cache_v = prev_v
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
@@ -89,15 +87,17 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
 
 
 def nr_rks(self, mol, grids, xc_code, dms, relativity=0, hermi=1,
-           max_memory=2000, verbose=None):
+           max_memory=2000, verbose=None, *, incremental_xc=False):
     assert dms.ndim == 2
-    return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=True)
+    return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=True,
+                          incremental_xc=incremental_xc)
 
 
 def nr_uks(self, mol, grids, xc_code, dms, relativity=0, hermi=1,
-           max_memory=2000, verbose=None):
+           max_memory=2000, verbose=None, *, incremental_xc=False):
     assert dms.ndim == 3 and dms.shape[0] == 2
-    return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=False)
+    return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=False,
+                          incremental_xc=incremental_xc)
 
 
 def nr_nlc_vxc(self, mol, grids, xc_code, dm, relativity=0, hermi=1,
