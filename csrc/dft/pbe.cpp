@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "pw92.h"
 #include <cmath>
 
 namespace DFT_SIMD {
@@ -31,21 +32,6 @@ inline Energy exchange(double d, double g, double kf, double xfrac) {
     return {ex, (4.0 * ex - 8.0 * s * dx) / 3.0, d * dx * xs};
 }
 
-struct Uniform {
-    double e, dn; // energy and derivative with respect to log(d)
-};
-
-inline Uniform pw92(double rs, double root_rs, double A, double alpha,
-                    double b1, double b2, double b3, double b4) {
-    const double q = 2.0 * A * (b1 * root_rs + b2 * rs + b3 * root_rs * rs + b4 * rs * rs);
-    const double dq = 2.0 * A * (b1 * root_rs + 2.0 * b2 * rs + 3.0 * b3 * root_rs * rs + 4.0 * b4 * rs * rs);
-    const double l = std::log(1.0 + 1.0 / q);
-    return {
-        -2.0 * A * (1.0 + alpha * rs) * l,
-        (A / 3.0) * (2.0 * alpha * rs * l - (1.0 + alpha * rs) * dq / (q * (1.0 + q))),
-    };
-}
-
 template <bool spin>
 void evaluate(int n, double xfrac, const double *rho, const double *sigma, double *out) {
     double *v = out + n;
@@ -58,8 +44,6 @@ void evaluate(int n, double xfrac, const double *rho, const double *sigma, doubl
         // In atomic units kF = (3*pi^2*d)^(1/3), rs = (3/(4*pi*d))^(1/3).
         const double kf = 3.093667726280136 * root;
         const double rs = 0.6203504908994001 / root;
-        const double root_rs = std::sqrt(rs);
-        Uniform pw = pw92(rs, root_rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294);
         double a = 1.0, b = 1.0, ca = 1.0, cb = 1.0, phi = 1.0, dphi = 0.0, dpz = 0.0;
         if constexpr (spin) {
             // a and b are 1 +/- zeta. Interpolate the PW92 spin states.
@@ -69,21 +53,8 @@ void evaluate(int n, double xfrac, const double *rho, const double *sigma, doubl
             cb = std::exp(std::log(b) / 3.0);
             phi = 0.5 * (ca * ca + cb * cb);
             dphi = (1.0 / ca - 1.0 / cb) / 3.0;
-            const double zeta = 0.5 * (a - b);
-            const double z3 = zeta * zeta * zeta;
-            const double z4 = z3 * zeta;
-            constexpr double c = 0.51984209978974638;
-            constexpr double fzz = 1.7099209341613656;
-            const double f = (a * ca + b * cb - 2.0) / c;
-            const double df = 4.0 * (ca - cb) / (3.0 * c);
-            const Uniform pol = pw92(rs, root_rs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517);
-            const Uniform st = pw92(rs, root_rs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671);
-            const double gap = pol.e - pw.e + st.e / fzz;
-            const double mix = z4 * gap - st.e / fzz;
-            dpz = df * mix + 4.0 * f * z3 * gap;
-            pw.e += f * mix;
-            pw.dn += f * (z4 * (pol.dn - pw.dn + st.dn / fzz) - st.dn / fzz);
         }
+        const Uniform pw = uniform_pw92<spin>(rs, a, b, ca, cb, dpz);
         // Differentiate H through t^2 and its dependence on the
         // uniform-gas energy and spin-scaling factor phi.
         const double ts = pi / (16.0 * kf * d * d * phi * phi);

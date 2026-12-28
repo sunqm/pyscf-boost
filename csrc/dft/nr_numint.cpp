@@ -365,9 +365,13 @@ static void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn,
     // A declined panel uses LibXC for all its components.
     if (local_xc == LocalXC::R2SCAN) {
         if (r2scan(B, density, sigma, tau, raw, ns)) nfn = 0;
+    } else if (local_xc == LocalXC::WB97MV) {
+        if (wb97mv(B, density, sigma, tau, raw, ns)) nfn = 0;
     } else if (local_xc != LocalXC::LibXC && use_local_gga(density, ns)) {
-        if (local_xc == LocalXC::B3LYP)
-            b3lyp(B, density, sigma, raw, ns);
+        if (local_xc == LocalXC::B3LYP || local_xc == LocalXC::CAMB3LYP)
+            b3lyp(B, local_xc, density, sigma, raw, ns);
+        else if (local_xc == LocalXC::WB97X || local_xc == LocalXC::WB97XD || local_xc == LocalXC::WB97XV)
+            wb97x(B, local_xc, density, sigma, raw, ns);
         else
             pbe(B, local_xc == LocalXC::PBE0 ? 0.75 : 1.0, density, sigma, raw, ns);
         nfn = 0;

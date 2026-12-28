@@ -11,7 +11,11 @@ from .gen_grid import PANEL_SIZE, Grids, libdft
 
 _XC_FIELDS = {'LDA': 1, 'GGA': 4, 'MGGA': 5}
 # LocalXC in dispatch.h reserves zero for LibXC.
-_LOCAL_XC = {'pbe': 1, 'pbe0': 2, 'b3lyp': 3, 'r2scan': 4}
+_LOCAL_XC = {'pbe': 1, 'pbe0': 2, 'b3lyp': 3, 'r2scan': 4,
+             'wb97m-v': 5, 'wb97mv': 5, 'wb97m_v': 5,
+             'wb97x': 6, 'wb97x-d': 7, 'wb97xd': 7, 'wb97x_d': 7,
+             'wb97x-v': 8, 'wb97xv': 8, 'wb97x_v': 8,
+             'cam-b3lyp': 9, 'camb3lyp': 9, 'cam_b3lyp': 9}
 
 
 @lru_cache(100)
@@ -30,7 +34,7 @@ def _cached_functional(xc_code, spin):
 
 def _check_inputs(self, mol, grids, xc_code, dm, hermi):
     assert dm.dtype == np.float64
-    assert dm.a.flags.c_contiguous
+    assert dm.flags.c_contiguous
     assert mol._bas[:, ANG_OF].max(initial=0) <= 6
     assert isinstance(grids, Grids), 'NumInt requires a native pyscf_boost grid'
     assert hermi == 1

@@ -34,7 +34,7 @@ using BuildNativeGrid = int(
         double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets);
 
 // Matches _LOCAL_XC in numint.py.
-enum class LocalXC : int { LibXC = 0, PBE, PBE0, B3LYP, R2SCAN };
+enum class LocalXC : int { LibXC = 0, PBE, PBE0, B3LYP, R2SCAN, WB97MV, WB97X, WB97XD, WB97XV, CAMB3LYP };
 
 // A density consumer can save additional fields while panel AOs are live.
 using StorePanel = void(int panel, int matrix_nao, int active_nao,
@@ -71,6 +71,8 @@ VV10 eval_vv10;
 
 namespace DFT_SIMD {
 void pbe(int, double, const double *, const double *, double *, int);
-void b3lyp(int, const double *, const double *, double *, int);
+void b3lyp(int, LocalXC, const double *, const double *, double *, int);
+void wb97x(int, LocalXC, const double *, const double *, double *, int);
+int wb97mv(int, const double *, const double *, const double *, double *, int);
 int r2scan(int, const double *, const double *, const double *, double *, int);
 }

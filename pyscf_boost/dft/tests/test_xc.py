@@ -396,7 +396,8 @@ def test_numint(mol, cart, isa):
     dm = scf.hf.init_guess_by_minao(mol)
     ni = dft.numint.NumInt()
     g = native_grids(mol)
-    for xc in ('LDA', 'LDA,VWN', 'pbe,pbe', 'PBE0', 'B3LYP', 'WB97X', 'r2scan,r2scan', 'WB97M_V'):
+    for xc in ('LDA', 'LDA,VWN', 'pbe,pbe', 'PBE0', 'B3LYP', 'WB97X', 'WB97X-D', 'WB97X-V',
+               'r2scan,r2scan', 'WB97M_V', 'CAM-B3LYP'):
         for fn, ref, d in [(numint.nr_rks, dft.numint.nr_rks, dm),
                            (numint.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
             expected = ref(ni, mol, g, xc, d)
@@ -417,7 +418,8 @@ def test_angular_shells(isa, cart):
     c = np.random.default_rng(197).normal(size=(2, mol.nao, 3)) * .08
     c[1, :mol.nao//3] = 0
     dm = c @ c.transpose(0, 2, 1)
-    for xc in ('LDA,VWN', 'PBE', 'pbe0', 'b3lyp', 'R2SCAN'):
+    for xc in ('LDA,VWN', 'PBE', 'pbe0', 'b3lyp', 'R2SCAN', 'camb3lyp',
+               'wb97m-v', 'wb97x', 'wb97xd', 'wb97xv'):
         expected = dft.numint.nr_uks(ni, mol, g, xc, dm)
         actual = numint.nr_uks(ni, mol, g, xc, dm)
         for x, y in zip(expected, actual):

@@ -1,5 +1,4 @@
-#include "dispatch.h"
-#include <cmath>
+#include "range_exchange.h"
 
 namespace DFT_SIMD {
 namespace {
@@ -11,6 +10,7 @@ struct Exchange {
 
 // Spin-channel energy per electron and derivatives of rho * e.
 // Differentiate in x^2 = sigma / rho^(8/3) to keep the limit at x=0 finite.
+template<bool cam>
 inline Exchange exchange(double rho, double root, double sigma) {
     constexpr double beta = 0.0042;
     const double inv = 1.0 / (rho * root);
@@ -18,8 +18,20 @@ inline Exchange exchange(double rho, double root, double sigma) {
     const double x = std::sqrt(x2);
     const double r = std::sqrt(1.0 + x2);
     const double t = 3.0 * beta * x * std::log(x + r);
-    const double f = 0.72 * beta / (1.0 + 2.0 * t);
+    const double f = (cam ? 1. : 0.72) * beta / (1.0 + 2.0 * t);
     const double df = f * (1.0 + t - 3.0 * beta * x2 / r) / (1.0 + 2.0 * t);
+    if constexpr (cam) {
+        // CAM-B3LYP combines 35% B88 and 46% short-range ITYH exchange.
+        // k_GGA is proportional to rho^(1/3) / sqrt(B88 enhancement).
+        // Its gradient dependence contributes -dlogk/2 to the B88 derivative.
+        constexpr double pi = 3.14159265358979323846;
+        const double b88 = 0.9305257363491000 + x2*f;
+        const auto sr = exchange_attenuation(root*std::sqrt(4.5*pi/b88), 0.33);
+        const double mix = 0.35 + 0.46*sr.value;
+        const double e = -root*b88*mix;
+        const double dx = df*(mix - 0.23*sr.dlogk);
+        return {e, (4*e + root*(8*x2*dx - 0.46*b88*sr.dlogk))/3, -inv*dx};
+    }
     const double e = -root * (0.8 * 0.9305257363491000 + x2 * f);
     return {e, (4.0 / 3.0) * (e + 2.0 * root * x2 * df), -inv * df};
 }
@@ -28,7 +40,8 @@ struct Gas {
     double e, dn;
 };
 
-// VWN-RPA at x = sqrt(rs), with dn = d e / d log(rho).
+// VWN at x = sqrt(rs), with dn = d e / d log(rho).
+template<bool cam>
 inline Gas vwn(double x, double A, double b, double c, double x0) {
     const double q2 = 4.0 * c - b * b;
     const double m = b * x0 / (x0 * (x0 + b) + c);
@@ -38,14 +51,15 @@ inline Gas vwn(double x, double A, double b, double c, double x0) {
     // the leading term is bounded by 0.059^12/13 < 1.4e-16.
     const double inv = 1.0 / (2.0 * x + b);
     const double t2 = q2 * inv * inv;
-    const double angle_over_q = inv * (1.0 - t2 * (1.0/3 - t2 * (1.0/5
+    const double angle_over_q = cam ? std::atan(std::sqrt(q2)*inv)/std::sqrt(q2)
+                                    : inv * (1.0 - t2 * (1.0/3 - t2 * (1.0/5
         - t2 * (1.0/7 - t2 * (1.0/9 - t2/11)))));
     const double e = std::log(x * x / X) - m * std::log((x - x0) * (x - x0) / X)
                    + 2.0 * (b - m * (2.0 * x0 + b)) * angle_over_q;
     return {A * e, -A * (c - b * x0 * x / (x - x0)) / (3.0 * X)};
 }
 
-template<bool spin>
+template<bool spin, bool cam>
 void evaluate(int n, const double *rho, const double *sigma, double *out) {
     double *vrho = out + n;
     double *vsigma = vrho + (spin ? 2 * n : n);
@@ -67,15 +81,27 @@ void evaluate(int n, const double *rho, const double *sigma, double *out) {
         const double h = a * b;
         const double dh = b - a;
         const double x = std::sqrt(0.6203504908994001 * r);
-        Gas gas = vwn(x, 0.0310907, 13.0720, 42.7198, -0.409286);
+        // CAM-B3LYP uses VWN5, including spin stiffness. B3LYP uses VWN-RPA.
+        Gas gas = cam ? vwn<true>(x, 0.0310907, 3.72744, 12.9352, -0.10498)
+                      : vwn<false>(x, 0.0310907, 13.0720, 42.7198, -0.409286);
         double gas_z = 0.0;
         if constexpr (spin) {
-            const Gas pol = vwn(x, 0.01554535, 20.1231, 101.578, -0.743294);
+            const Gas pol = cam ? vwn<true>(x, 0.01554535, 7.06042, 18.0578, -0.325)
+                                : vwn<false>(x, 0.01554535, 20.1231, 101.578, -0.743294);
             constexpr double norm = 1.9236610509315362; // 1 / (2^(4/3) - 2)
             const double f = norm * (a * ca + b * cb - 2.0);
-            gas_z = (4.0 / 3.0) * norm * (ca - cb) * (pol.e - gas.e);
-            gas.e += f * (pol.e - gas.e);
-            gas.dn += f * (pol.dn - gas.dn);
+            double gap = pol.e - gas.e, gap_n = pol.dn - gas.dn;
+            if constexpr (cam) {
+                const Gas st = vwn<true>(x, -0.01688686394038963, 1.13107, 13.0045, -0.0047584);
+                constexpr double fpp = 1.7099209341613656;
+                const double z = a - 1, z3 = z*z*z, z4 = z*z3;
+                gas_z = 4*f*z3*(gap - st.e/fpp);
+                gap = z4*gap + (1-z4)*st.e/fpp;
+                gap_n = z4*gap_n + (1-z4)*st.dn/fpp;
+            }
+            gas_z += (4.0 / 3.0) * norm * (ca - cb) * gap;
+            gas.e += f * gap;
+            gas.dn += f * gap_n;
         }
 
         // LYP is linear in the three gradient invariants. Collect their
@@ -107,9 +133,9 @@ void evaluate(int n, const double *rho, const double *sigma, double *out) {
         const double vc = ec + 0.19 * gas.dn + A * lyp_n;
         const double sc = A * omega * inv * r;
         constexpr double half_root = 0.7937005259840998; // 2^(-1/3)
-        const Exchange xa = exchange(ra, half_root * root * ca, aa);
+        const Exchange xa = exchange<cam>(ra, half_root * root * ca, aa);
         if constexpr (spin) {
-            const Exchange xb = exchange(rb, half_root * root * cb, bb);
+            const Exchange xb = exchange<cam>(rb, half_root * root * cb, bb);
             const double kinetic_z = -(4.0 / 3.0) * cf * (ta * ca - tb * cb);
             const double grad_z = inv * inv * (
                 dh * (ga * aa + gab * ab + gb * bb)
@@ -131,10 +157,13 @@ void evaluate(int n, const double *rho, const double *sigma, double *out) {
 }
 } // namespace
 
-void b3lyp(int n, const double *rho, const double *sigma, double *out, int ns) {
-    if (ns == 1)
-        evaluate<false>(n, rho, sigma, out);
-    else
-        evaluate<true>(n, rho, sigma, out);
+void b3lyp(int n, LocalXC xc, const double *rho, const double *sigma, double *out, int ns) {
+    if (xc == LocalXC::CAMB3LYP) {
+        if (ns == 1) evaluate<false, true>(n, rho, sigma, out);
+        else evaluate<true, true>(n, rho, sigma, out);
+    } else {
+        if (ns == 1) evaluate<false, false>(n, rho, sigma, out);
+        else evaluate<true, false>(n, rho, sigma, out);
+    }
 }
 } // namespace DFT_SIMD

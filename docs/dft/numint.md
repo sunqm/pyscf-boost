@@ -26,7 +26,7 @@ bounds while the panel is available.
 | Local sparsity | PySCF labels on 56-point blocks, compact active shells and screened shell pairs | Native 64-point panels, radial estimates, adaptive density screening and pointwise Cauchy-Schwarz matrix screening |
 | AO evaluation | Vectorized primitive contraction with PySCF shell iterators | Native Cartesian and real spherical values and gradients over 64 points |
 | Density and matrix | Packed submatrices, 24-row density bands, 48-row matrix bands and BLAS `dgemm` | Native AVX2 and AVX-512 kernels with density bands selected by functional and spin |
-| Functional | Batched Python `eval_xc_eff` calls between contractions | Panel-local derivative conversion, specialized PBE, PBE0, B3LYP and r²SCAN kernels, and direct LibXC calls |
+| Functional | Batched Python `eval_xc_eff` calls between contractions | Evaluate and weight XC derivatives within each panel |
 | Parallel accumulation | Shared XC matrix with row locks | Rectangular spatial-pocket matrices over Hilbert chunks of up to 48 panels with shell-locked `vpairs` flush and sparse finalization |
 
 Individual gains below compare each change with its immediate baseline on representative samples. Their effects overlap.
@@ -51,6 +51,7 @@ Individual gains below compare each change with its immediate baseline on repres
   Start with the largest absolute contraction coefficient. For $\alpha R_{\min}^2\ge2$, tighten it using the relative decay of the other primitives. Use the usual $s,p$ normalization and the addition-theorem factor $F_l=\sqrt{(2l+1)/(4\pi)}$ for spherical $l\ge2$. Cartesian $l\ge2$ retains a unit factor. The estimate ignores angular nodes and is an empirical screen for values and derivatives.
 - **Replace products by label sums.** With $N$ logarithmic bins and grid cutoff $\epsilon$, the continuous label is $N-N\log A/\log\epsilon$ for the usual small cutoffs. Drop nonpositive labels and store each surviving label as one plus its integer part, capped at 255, in a byte. Discard a shell if it cannot pair even with the strongest shell. Counting-sort active AOs by descending label while evaluating shells in atom order. For a given row $i$, all eligible partners satisfying $s_i+s_j\ge T$ form a contiguous prefix. This turns a sparse panel into a sequence of short dense contractions.
 - **Distinguish density and potential screening.** Write $S_{IJ}=\exp(-\mathrm{get\_overlap\_cond}_{IJ})$ and $D^\max_{IJ}=\max_{\mu\in I,\nu\in J}|D_{\mu\nu}|$. For each spin, mask density blocks using $S_{IJ}D^\max_{IJ}$ once per call. Apply the geometry-only $S_{IJ}$ screen to the final XC matrix. A small density coefficient alone cannot rule out a potential matrix element.
+
 ### Atomic density imbalance
 
 For each spin $s$, `screen_density` estimates the density matrix magnitude
@@ -185,8 +186,10 @@ $$V_{ij}=\sum_g\left[u_g\phi_i\phi_j+
 
 For LDA only the first term contributes. LibXC receives the density for each spin and the matrix kernel contracts $\phi_i$ with $u_g\phi_j$ over 64 points. The incremental cache stores one weighted derivative per point and spin. The last term vanishes for GGA. The two gradient terms explain why screening on sampled AO values alone can lose significant contributions.
 
-- **Evaluate the functional while the panel is resident.** Form $\sigma$ from the gradient dot products, including the mixed-spin term for UKS. The short names `pbe`, `pbe0`, `b3lyp` and `r2scan` select native kernels case-insensitively. The [PBE kernel](../../csrc/dft/pbe.cpp) uses full PBE correlation and 100% or 75% PBE exchange for PBE or PBE0, respectively. The [B3LYP kernel](../../csrc/dft/b3lyp.cpp) combines 80% Slater exchange, 72% of the B88 gradient correction, 19% VWN-RPA and 81% LYP correlation. The SCF driver adds exact exchange for both hybrids. The [r²SCAN kernel](../../csrc/dft/r2scan.cpp) evaluates the kinetic term and its derivatives. Both instruction sets and both spin modes are built into `libdft_boost`.
-- **Preserve LibXC behavior.** Use local kernels only for recognized, unmodified system functionals. Very low densities, near-total spin polarization and sensitive r²SCAN kinetic-energy limits return the panel to LibXC. Other supported functionals, including explicit comma-separated expressions, ωB97X-V and ωB97M-V, use LibXC. Convert the derivatives with respect to $\sigma$ into Cartesian gradient derivatives and apply the quadrature weights in the same worker.
+For GGA and meta-GGA, the worker forms $\sigma$ from gradient dot products,
+including the mixed-spin term for UKS. It converts derivatives with respect
+to $\sigma$ into Cartesian gradient derivatives and applies the quadrature
+weights while the panel is still in cache.
 
 ### 5.2 Cauchy–Schwarz screening
 
