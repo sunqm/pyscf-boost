@@ -60,4 +60,6 @@ vj, vk = get_jk(mol, dm)
 ```
 
 Use `get_j(mol, dm)` or `get_k(mol, dm)` when only one matrix is needed.
-See the [changelog](CHANGELOG.md) for direct API changes in 0.2.0.
+For range-separated exchange, pass `omega`, `sr_factor` and `lr_factor` to
+`get_k` or `get_jk`. The Coulomb matrix always uses the full-range interaction.
+See the [changelog](CHANGELOG.md) for release notes.
