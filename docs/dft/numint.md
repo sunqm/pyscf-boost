@@ -4,6 +4,22 @@ The accelerated path builds the electron count, semilocal XC energy and symmetri
 
 The central optimization is to **process one spatially compact panel at a time**. A worker evaluates the active AOs once, contracts the density, evaluates the functional and builds the panel's contribution to the XC matrix before reusing its scratch space. Both spin channels share AO values and any required derivatives.
 
+The native `integrate` driver also supports separate grid operations. The two
+matrix pointers select the work. Grid fields use panel, spin, component and
+point order, with 64 points per panel.
+
+| Density matrix | Output matrix | Grid fields |
+|---|---|---|
+| Supplied | Supplied | Write weighted XC derivatives during fused integration |
+| Supplied | Null | Write density and its requested derivatives without calling XC |
+| Null | Supplied | Read weighted derivatives and contract them into the matrix |
+
+For matrix-only calls, multiply each component by the quadrature weight
+and zero the padded lanes. Gradient components are derivatives with respect
+to the Cartesian density gradient. [VV10](vv10.md) uses the separate calls
+with a nonlocal evaluation between them. Its density callback also saves AO
+bounds while the panel is available.
+
 | Stage | Initial implementation in `3816e49` | Current implementation |
 |---|---|---|
 | Grid generation | Native Becke partition and Hilbert ordering | Retains both and reuses packed grid data across calls |
@@ -35,9 +51,32 @@ Individual gains below compare each change with its immediate baseline on repres
   Start with the largest absolute contraction coefficient. For $\alpha R_{\min}^2\ge2$, tighten it using the relative decay of the other primitives. Use the usual $s,p$ normalization and the addition-theorem factor $F_l=\sqrt{(2l+1)/(4\pi)}$ for spherical $l\ge2$. Cartesian $l\ge2$ retains a unit factor. The estimate ignores angular nodes and is an empirical screen for values and derivatives.
 - **Replace products by label sums.** With $N$ logarithmic bins and grid cutoff $\epsilon$, the continuous label is $N-N\log A/\log\epsilon$ for the usual small cutoffs. Drop nonpositive labels and store each surviving label as one plus its integer part, capped at 255, in a byte. Discard a shell if it cannot pair even with the strongest shell. Counting-sort active AOs by descending label while evaluating shells in atom order. For a given row $i$, all eligible partners satisfying $s_i+s_j\ge T$ form a contiguous prefix. This turns a sparse panel into a sequence of short dense contractions.
 - **Distinguish density and potential screening.** Write $S_{IJ}=\exp(-\mathrm{get\_overlap\_cond}_{IJ})$ and $D^\max_{IJ}=\max_{\mu\in I,\nu\in J}|D_{\mu\nu}|$. For each spin, mask density blocks using $S_{IJ}D^\max_{IJ}$ once per call. Apply the geometry-only $S_{IJ}$ screen to the final XC matrix. A small density coefficient alone cannot rule out a potential matrix element.
-- **Adapt to weak fragments.** Sum shell-pair density maxima by atom and take the minimum $a$ over atoms and spins. For a nominal cutoff $c$, start with $c_D=c\max(c,\min(1,a)^3)$. Lower the panel threshold to accommodate the largest density element. When trimming the ends of packed rows, use individual coefficients with a ten-bin safety margin.
-- **Protect low-density regions.** If an atom's bound falls below 1% of the largest in its spin channel, keep the native panels, disable coefficient trimming and tighten the density cutoff to at most $c^2$. A negative spin density or kinetic energy density triggers a second contraction with all active panel pairs before functional evaluation.
-- **Check for negative values with SIMD comparisons.** Compare each 64-point density field against zero and combine the lane masks. Include the kinetic energy density for meta-GGA. In a single-thread benchmark on nonnegative panels, the GGA and meta-GGA RKS and UKS checks took 6–21 ns on AVX2 and 4–14 ns on AVX-512, down from 61–168 ns with the previous minimum reduction. Full PBE and r²SCAN calls on water/cc-pVDZ with a (99, 590) grid took 0.2–1.8% less time across both ISAs (median of six calls after warmup). On penicillin V/def2-SVP with the same grid, AVX-512 PBE RKS and r²SCAN UKS timings differed by less than 1% in opposite directions (two calls each). All ten comparisons gave bitwise-identical counts, energies and XC matrices.
+### Atomic density imbalance
+
+For each spin $s$, `screen_density` estimates the density matrix magnitude
+on atom $A$ by summing the absolute maxima of its shell-pair blocks,
+
+$$P_{A,s}=\sum_{I\in A}\sum_J D^{\max,s}_{IJ}.$$
+
+The `imbalanced` flag is set if any spin satisfies
+$\min_A P_{A,s}<0.01\max_A P_{A,s}$. The comparison is between atoms
+within a spin channel. A uniform rescaling of either spin leaves its
+relative atomic magnitudes unchanged.
+
+For a nominal cutoff $c$ and $a=\min_{A,s}P_{A,s}$, the usual density
+cutoff is $c_D=c\max(c,\min(1,a)^3)$. The panel threshold also accounts
+for the largest density element. Trimming the ends of packed rows uses
+individual coefficients with a ten-bin safety margin.
+
+On a weak fragment, cancellation can make small coefficients important.
+When `imbalanced` is set, the entire call uses $c_D=c^2$, keeps the packed
+row tails, disables pointwise Cauchy–Schwarz matrix screening and uses
+FP64 for both density and XC matrix contractions. Shell screening remains
+active.
+
+VV10 computes the flag from the spin-summed density matrix. Its separate
+matrix pass receives the same flag because it has no density matrix from
+which to recompute it. The VV10 pair kernel makes its own precision decisions.
 
 ---
 
@@ -131,7 +170,6 @@ For a mixed band, `pack_density_band` gathers the coefficients in FP64. Only the
 
 - For meta-GGA, keep the band in FP64 if any partial $\rho$ or $\tau$ in either participating spin is below $10^{-5}$. This empirical check uses $\rho$ before doubling, so the first band always runs in FP64.
 - The atomic imbalance check in section 2 disables mixed precision for both density and matrix contractions for the entire call.
-- If a panel produces negative $\rho$ or $\tau$, repeat its density contraction in FP64 without panel pair-bin screening or coefficient trimming. The active AO prefix and global density mask remain in effect.
 
 ---
 
@@ -312,7 +350,7 @@ Each timing compares a variant with the implementation used as its baseline. Per
 | Clamp every Gaussian argument or implement polynomial range reduction using `nearbyint` | Clamping cost 0.75% in the earlier exponential path. Scalar rounding cost 18.88% in the polynomial prototype. For nonnegative arguments, adding one half before truncation avoided scalar rounding. Verify vectorization and accuracy together when changing the polynomial. |
 | Cache squared distances for single primitives or consume contracted radial factors after a 32-point callback | Extra loads and callback traffic outweighed the arithmetic saved. The revised implementation evaluated complete 64-point spherical panels through $g$. Benchmark the complete shell loop, including conversion and stores. |
 | Eliminate the primitive buffer for singly contracted shells | Both conditional initialization and preclearing led to scalar code and cost 6.5–7%. Separating the loop and declaring disjoint outputs restored SIMD but gave no repeatable gain. Confirm a memory bottleneck before adding another specialization. |
-| Force SIMD in the earlier negative-density reduction | The inlined check enlarged the worker and cost 0.58%. An out-of-line version was neutral on repeat. The current implementation combines comparison masks directly. |
+| Force SIMD in the earlier negative-density reduction | The inlined check enlarged the worker and cost 0.58%. An out-of-line version was neutral on repeat. The density contraction now assumes nonnegative density and kinetic energy density and skips the check entirely. |
 
 ### Contraction, fusion and symmetry
 

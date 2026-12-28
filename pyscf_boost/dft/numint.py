@@ -28,27 +28,35 @@ def _cached_functional(xc_code, spin):
     return functional, args
 
 
-def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
+def _check_inputs(self, mol, grids, xc_code, dm, hermi):
+    assert dm.dtype == np.float64
+    assert dm.a.flags.c_contiguous
     assert mol._bas[:, ANG_OF].max(initial=0) <= 6
     assert isinstance(grids, Grids), 'NumInt requires a native pyscf_boost grid'
-    if grids.weights is None:
-        grids.build()
+    assert hermi == 1
     assert self.omega is None
     assert isinstance(xc_code, str)
     assert self.libxc is libxc
-    assert hermi == 1
 
-    ao_loc = mol.ao_loc_nr()
-    cutoff = self.cutoff
 
-    if is_rks:
-        spin = 1
-    else:
-        spin = 2
+def _grid_args(self, mol, grids, dm, v):
+    if grids.weights is None:
+        grids.build()
+    return (int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
+            mol.ao_loc_nr().ctypes, dm.ctypes, v.ctypes, grids.size, grids._panels.ctypes,
+            grids.weights.ctypes, grids._screen.ctypes, grids._overlap.ctypes, grids._vpairs.ctypes,
+            ni.NBINS, ctypes.c_double(grids.cutoff), ctypes.c_double(self.cutoff))
+
+
+def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
+    _check_inputs(self, mol, grids, xc_code, dm, hermi)
+    v = np.empty(dm.shape, dtype=np.float64)
+    grid_args = _grid_args(self, mol, grids, dm, v)
+    spin = 1 if is_rks else 2
     functional, xc_args = _cached_functional(xc_code, spin)
     nc = _XC_FIELDS[functional.xc_type]
     screen = grids._screen
-    key = (xc_code, spin, cutoff)
+    key = (xc_code, spin, self.cutoff)
     prev_screen, prev_key, prev_wv, prev_v = getattr(self, '_xc_matrix_cache', (None,)*4)
     if prev_screen is not screen or prev_key != key:
         # Fresh build: allocate a new weighted-derivative history buffer and reuse
@@ -65,18 +73,11 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
         prev_wv_arg = prev_wv.ctypes
         next_wv = prev_wv
         cache_v = prev_v
-    v = np.empty(dm.shape, dtype=np.float64)
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
     totals = np.zeros(3)
     pos, table = grids._ao_norms
-    libdft.dft_integrate(
-        spin, nc, int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes, mol._env.ctypes,
-        ao_loc.ctypes, dm.ctypes, v.ctypes, grids.size, grids._panels.ctypes,
-        grids.weights.ctypes, screen.ctypes, grids._overlap.ctypes, grids._vpairs.ctypes,
-        ni.NBINS, ctypes.c_double(grids.cutoff),
-        ctypes.c_double(cutoff), *xc_args, pos.ctypes, table.ctypes,
-        totals.ctypes, cache_v.ctypes, prev_wv_arg, next_wv.ctypes)
-    # PySCF may modify the returned matrix in place when adding J/K.
+    libdft.dft_integrate(spin, nc, *grid_args, *xc_args, pos.ctypes, table.ctypes,
+                         totals.ctypes, cache_v.ctypes, prev_wv_arg, next_wv.ctypes)
     self._xc_matrix_cache = (screen, key, next_wv, cache_v)
     if is_rks:
         return totals[0], totals[2], v
@@ -85,27 +86,56 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks):
 
 def nr_rks(self, mol, grids, xc_code, dms, relativity=0, hermi=1,
            max_memory=2000, verbose=None):
-    assert dms.dtype == np.float64
     assert dms.ndim == 2
     return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=True)
 
 
 def nr_uks(self, mol, grids, xc_code, dms, relativity=0, hermi=1,
            max_memory=2000, verbose=None):
-    assert dms.dtype == np.float64
     assert dms.ndim == 3 and dms.shape[0] == 2
     return _integrate_vxc(self, mol, grids, xc_code, dms, hermi, is_rks=False)
 
 
+def nr_nlc_vxc(self, mol, grids, xc_code, dm, relativity=0, hermi=1,
+               max_memory=2000, verbose=None):
+    # UKS supplies the spin-summed density matrix.
+    assert dm.ndim == 2
+    _check_inputs(self, mol, grids, xc_code, dm, hermi)
+    v = np.empty_like(dm)
+    grid_args = _grid_args(self, mol, grids, dm, v)
+    # Each row holds the VV10 damping parameter, gradient coefficient and scale.
+    params = np.array([(b, c, f) for (b, c), f in self.nlc_coeff(xc_code)], dtype=np.float64)
+    pos, table = grids._ao_norms
+    totals = np.zeros(3)
+    wv = np.empty((len(grids._screen), 4, PANEL_SIZE))
+    libdft.dft_vv10(*grid_args, pos.ctypes, table.ctypes, len(params), params.ctypes,
+                    int(self.vv10_coarse_graining), totals.ctypes, wv.ctypes)
+    return totals[0], totals[2], v
+
+
 class NumInt(ni.NumInt):
-    """Molecular RKS and UKS integration with PySCF's LibXC metadata queries."""
+    """Molecular RKS and UKS integration with PySCF's LibXC metadata queries.
+
+    Attributes
+    ----------
+    vv10_coarse_graining : bool
+        Experimental coarse-graining of weak VV10 interactions. Each group
+        of four grid points shares one representative, replacing 16 pair
+        evaluations by one. Accuracy depends on grid ordering and the
+        statistical error estimate gives no strict matrix error bound.
+        Set to False to evaluate retained pairs individually. Screening
+        and mixed precision remain active.
+    """
+
+    vv10_coarse_graining = False
 
     nr_rks = nr_rks
     nr_uks = nr_uks
 
     nr_vxc = get_vxc = nr_fxc = get_fxc = NotImplemented
     nr_rks_fxc = nr_uks_fxc = nr_rks_fxc_st = NotImplemented
-    nr_nlc_vxc = nr_sap = nr_sap_vxc = NotImplemented
+    nr_nlc_vxc = nr_nlc_vxc
+    nr_sap = nr_sap_vxc = NotImplemented
     cache_xc_kernel = cache_xc_kernel1 = NotImplemented
     eval_xc = eval_xc1 = eval_xc_eff = NotImplemented
     make_mask = eval_ao = block_loop = NotImplemented

@@ -1,6 +1,7 @@
 #include "../common/cpu_isa.h"
 #include "dispatch.h"
 #include <cstdint>
+#include <vector>
 
 // Python sizes the panel buffers before dispatch. Both builds must agree
 // on the panel size even though they process different SIMD widths.
@@ -37,10 +38,40 @@ extern "C" void dft_integrate(
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
-        double *totals, double *cache_v, const double *prev_wv, double *next_wv) {
-    auto fn = boost_get_isa() == 2 ? dft_avx512::integrate : dft_avx2::integrate;
-    fn(ns, nc, cart, nbas, atm, bas, env, ao_loc, dm, vs, size, coords, weights,
-       mask, overlap, vpairs, bins, grid_cutoff, cutoff,
-       local_xc, lda, gga, MGGA(mgga), nfn, xc, nvar, fac, offsets, stats,
-       totals, cache_v, prev_wv, next_wv);
+        double *totals, double *cache_v, const double *prev_wv, double *grid_fields) {
+    auto integrate = boost_get_isa() == 2 ? dft_avx512::integrate : dft_avx2::integrate;
+    bool imbalanced = false;
+    integrate(ns, nc, cart, nbas, atm, bas, env, ao_loc, dm, vs,
+              size, coords, weights, mask, overlap, vpairs, bins, grid_cutoff, cutoff,
+              local_xc, lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats,
+              totals, cache_v, prev_wv, grid_fields, nullptr, imbalanced);
+}
+
+extern "C" void dft_vv10(
+        int cart, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm, double *vs,
+        int size, const double *coords, const double *weights, const uint8_t *mask,
+        const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
+        double cutoff, const int64_t *offsets, float *stats, int n_nlc_terms, const double *params,
+        int coarse_graining, double *totals, double *wv) {
+    const bool avx512 = boost_get_isa() == 2;
+    auto integrate = avx512 ? dft_avx512::integrate : dft_avx2::integrate;
+    auto eval_vv10 = avx512 ? dft_avx512::eval_vv10 : dft_avx2::eval_vv10;
+    auto store = avx512 ? dft_avx512::vv10_panel : dft_avx2::vv10_panel;
+
+    // Both passes use spin-summed GGA fields and the same density screening
+    // decision. Neither evaluates a semilocal functional or keeps matrix history.
+    bool imbalanced = false;
+    auto run = [&](const double *density_matrix, double *matrix, double *fields,
+                   StorePanel *store_panel) {
+        integrate(1, 4, cart, nbas, atm, bas, env, ao_loc, density_matrix, matrix,
+                  size, coords, weights, mask, overlap, vpairs, bins, grid_cutoff, cutoff,
+                  LocalXC::LibXC, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                  offsets, stats, totals, vs, nullptr, fields, store_panel, imbalanced);
+    };
+    const int nb = (size + DFT_PANEL_SIZE - 1) / DFT_PANEL_SIZE;
+    std::vector<double> rho(size_t(nb) * vv10_fields * DFT_PANEL_SIZE);
+    run(dm, nullptr, rho.data(), store);
+    eval_vv10(size, coords, weights, n_nlc_terms, params, rho.data(), wv, totals, coarse_graining);
+    run(nullptr, vs, wv, nullptr);
 }

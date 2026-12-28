@@ -36,6 +36,14 @@ using BuildNativeGrid = int(
 // Matches _LOCAL_XC in numint.py.
 enum class LocalXC : int { LibXC = 0, PBE, PBE0, B3LYP, R2SCAN };
 
+// A density consumer can save additional fields while panel AOs are live.
+using StorePanel = void(int panel, int matrix_nao, int active_nao,
+                        const double *ao, const double *den, double *out);
+constexpr int vv10_fields = 6;
+using VV10 = void(int size, const double *coords, const double *weights, int n_nlc_terms,
+                  const double *params, const double *rho, double *wv, double *totals,
+                  bool group_points);
+
 using Integrate = void(
         int ns, int nc, int cart, int nbas, const int *atm, const int *bas,
         const double *env, const int *ao_loc, const double *dm, double *vs,
@@ -44,16 +52,21 @@ using Integrate = void(
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
-        double *totals, double *cache_v, const double *prev_wv, double *next_wv);
+        double *totals, double *cache_v, const double *prev_wv, double *fields,
+        StorePanel *store_panel, bool &imbalanced);
 
 namespace dft_avx2 {
 BuildNativeGrid build_native_grid;
 Integrate integrate;
+StorePanel vv10_panel;
+VV10 eval_vv10;
 }
 
 namespace dft_avx512 {
 BuildNativeGrid build_native_grid;
 Integrate integrate;
+StorePanel vv10_panel;
+VV10 eval_vv10;
 }
 
 namespace DFT_SIMD {

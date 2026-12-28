@@ -523,7 +523,7 @@ static inline __m256 load8(const double *p) {
 
 template<class T>
 static void transpose_f32(int n, int m, const T *src, float *dst, int ld,
-                          int pitch=DFT_PANEL_SIZE, const int *perm=nullptr) {
+                          int pitch=B, const int *perm=nullptr) {
     for (int j = 0; j < n; j += 8) {
         const T *col[8];
         for (int r = 0; r < 8; ++r) {
@@ -671,15 +671,6 @@ static inline int shrink_limit(const uint8_t *ao_bins, int bins, int row, int j)
     return j;
 }
 
-static bool has_negative_density(const double *den, int ns, int nc) {
-    for (int spin = 0; spin < ns; ++spin) {
-        const double *rho = den + spin * nc * B;
-        if (any_negative(rho) || (nc == mgga_nvars && any_negative(rho + 4 * B)))
-            return true;
-    }
-    return false;
-}
-
 static inline void store_pair(double *dst, __m128d x) { _mm_storeu_pd(dst, x); }
 static inline void store_pair(float *dst, __m128d x) {
     const __m128 pair = _mm_cvtpd_ps(x);
@@ -687,11 +678,11 @@ static inline void store_pair(float *dst, __m128d x) {
 }
 
 // Pack a horizontal band [i0, i0 + width) of the density matrix into tile,
-// trimming negligible coefficients on pass 0 and halving the diagonal block
+// trimming negligible coefficients and halving the diagonal block
 // for LDA and meta-GGA. Returns the maximum active column extent across the band.
 template<class T>
 static int pack_density_band(int i0, int width, int ld, int &end, int before,
-                             int nc, int group, int nao, int bins, bool trim,
+                             int nc, int group, int nao, int bins,
                              const double *threshold, const int *ao_index,
                              const uint8_t *ao_bins, const double *dm, T *tile) {
     int max_extent = 0;
@@ -702,12 +693,10 @@ static int pack_density_band(int i0, int width, int ld, int &end, int before,
         auto row_end = [&](int row_idx, const double *row) {
             end = shrink_limit(ao_bins, bins, row_idx, end);
             int stop = std::min(end, ld);
-            if (trim) {
-                while (stop > extent &&
-                       std::abs(row[ao_index[stop - 1]]) <
-                       threshold[ao_bins[row_idx] + ao_bins[stop - 1]]) {
-                    --stop;
-                }
+            while (stop > extent &&
+                   std::abs(row[ao_index[stop - 1]]) <
+                   threshold[ao_bins[row_idx] + ao_bins[stop - 1]]) {
+                --stop;
             }
             extent = std::max(extent, stop);
             return stop;
@@ -856,7 +845,7 @@ static void gga_product(int i0, int width, int k, int ld, int bins, const uint8_
 
 // Form rho and, when requested, its gradient and tau. GGA handles one spin
 // at a time. LDA and meta-GGA reduce both spins in the same density tile.
-__attribute__((noinline)) static void eval_panel_density(int n, int nc, int group, int nao, int bins, bool trim,
+__attribute__((noinline)) static void eval_panel_density(int n, int nc, int group, int nao, int bins,
                                const double *threshold, const int *ao_index,
                                const uint8_t *ao_bins, const double *ao, const double *dm,
                                double *rho_out, vector<double> &work,
@@ -914,7 +903,7 @@ __attribute__((noinline)) static void eval_panel_density(int n, int nc, int grou
         }
         auto pack = [&](auto *dst) {
             int k = pack_density_band(i0, width, ld, end, before, nc, group, nao, bins,
-                                      trim, threshold, ao_index, ao_bins, dm, dst);
+                                      threshold, ao_index, ao_bins, dm, dst);
             if (width < band)
                 std::fill(dst + width * group * ld, dst + padded_d(width * group) * ld, 0);
             return k;
@@ -1071,7 +1060,9 @@ static void mgga_scores(int n, const T *ao, const double *wv, Save save) {
         const double *w = wv + u * 5 * B;
 #pragma omp simd
         for (int g = 0; g < B; ++g) {
-            const double q = std::sqrt(w[B+g]*w[B+g] + w[2*B+g]*w[2*B+g] + w[3*B+g]*w[3*B+g]);
+            const double q = std::sqrt(w[B+g]*w[B+g]
+                                     + w[2*B+g]*w[2*B+g]
+                                     + w[3*B+g]*w[3*B+g]);
             c0[u][g] = std::abs(w[g]) + q;
             cg[u][g] = 0.5 * std::abs(w[4*B+g]) + q;
         }
@@ -1111,7 +1102,8 @@ static void weight_ket(int nc, int stride, const T *wv, const T *ao_base,
                 const T gy = ket[2 * B + g];
                 const T gz = ket[3 * B + g];
                 const T wt = T(0.5) * wv[4 * B + g];
-                dst[g]         = wv[g] * val + wv[B + g] * gx + wv[2 * B + g] * gy + wv[3 * B + g] * gz;
+                dst[g]         = wv[g] * val + wv[B + g] * gx
+                                        + wv[2 * B + g] * gy + wv[3 * B + g] * gz;
                 dst[B + g]     = wt * gx + wv[B + g] * val;
                 dst[2 * B + g] = wt * gy + wv[2 * B + g] * val;
                 dst[3 * B + g] = wt * gz + wv[3 * B + g] * val;
@@ -1160,11 +1152,13 @@ static void weight_ket_uks(int nc, const T *wv0, const T *wv1, const T *ao_base,
                 const T gz = k[3 * B + g];
                 const T wt0 = T(0.5) * wv0[4 * B + g];
                 const T wt1 = T(0.5) * wv1[4 * B + g];
-                d0[g]         = wv0[g] * val + wv0[B + g] * gx + wv0[2 * B + g] * gy + wv0[3 * B + g] * gz;
+                d0[g]         = wv0[g] * val + wv0[B + g] * gx
+                                       + wv0[2 * B + g] * gy + wv0[3 * B + g] * gz;
                 d0[B + g]     = wt0 * gx + wv0[B + g] * val;
                 d0[2 * B + g] = wt0 * gy + wv0[2 * B + g] * val;
                 d0[3 * B + g] = wt0 * gz + wv0[3 * B + g] * val;
-                d1[g]         = wv1[g] * val + wv1[B + g] * gx + wv1[2 * B + g] * gy + wv1[3 * B + g] * gz;
+                d1[g]         = wv1[g] * val + wv1[B + g] * gx
+                                       + wv1[2 * B + g] * gy + wv1[3 * B + g] * gz;
                 d1[B + g]     = wt1 * gx + wv1[B + g] * val;
                 d1[2 * B + g] = wt1 * gy + wv1[2 * B + g] * val;
                 d1[3 * B + g] = wt1 * gz + wv1[3 * B + g] * val;
@@ -1197,7 +1191,7 @@ static inline void prepare_pocket_span(int pocket_rows, int pocket_cols, int n_a
                                        const int *pocket_idx, const int *pocket_end,
                                        double *&v, vector<double> &pocket_buf,
                                        int &zeroed_rows, int &active_cols) {
-    if (!bra_act || !n_act) return;
+    if (bra_act == 0) return;
     int max_c = 0;
     for (int r = 0; r < bra_act; ++r)
         if (pocket_idx[r] > max_c) max_c = pocket_idx[r];
@@ -1224,11 +1218,7 @@ static inline void prepare_pocket_span(int pocket_rows, int pocket_cols, int n_a
 // cols/2 beta kets per tile, halving bra L2 streaming and AO loads in weight_ket.
 // GGA is excluded because its second bra field h_i is spin-dependent
 // (fusing GGA UKS saved <0.2% overall for +16 KB binary size).
-//
-// Returns true if the panel is handled (including when both spins screen to
-// zero); returns false if exactly one spin is active so the caller falls back
-// to single-spin eval_panel_matrix with full cols tile width.
-static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_cols,
+static void eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_cols,
                                   int grid_bins, int base_bins, double scale, float *packed, double limit,
                                   const float *ao32, int *splits,
                                   const int *ao_index, const int *ao_to_pocket,
@@ -1243,7 +1233,8 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
     constexpr int fields = 4 * B;
     const int depth = (nc == lda_nvars) ? B : fields;
 
-    double mag[2] = {0.0, 0.0};
+    double mag[2];
+    int bins_s[2] = {base_bins, base_bins}, bra_w[2] = {}, n_s[2] = {};
     for (int s = 0; s < 2; ++s) {
         const double *wvs = wv + s * nc * B;
         double m = 0.0;
@@ -1257,20 +1248,15 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
             }
         }
         mag[s] = m;
-    }
-    if (mag[0] == 0.0 && mag[1] == 0.0) return true;
-    if (mag[0] == 0.0 || mag[1] == 0.0) return false;
-
-    int bins_s[2], bra_w[2] = {0, 0}, n_s[2] = {n, n};
-    for (int s = 0; s < 2; ++s) {
-        bins_s[s] = base_bins + (mag[s] < 1.0 ? int(-scale * std::log(mag[s])) : 0);
+        if (m == 0.0) continue;
+        if (m < 1.0) bins_s[s] += int(-scale * std::log(m));
         while (bra_w[s] < n && 2 * ao_bins[bra_w[s]] >= bins_s[s]) ++bra_w[s];
-        if (bra_w[s]) {
+        if (bra_w[s] > 0) {
+            n_s[s] = n;
             while (ao_bins[n_s[s] - 1] + ao_bins[0] < bins_s[s]) --n_s[s];
         }
     }
-    if (!bra_w[0] && !bra_w[1]) return true;
-    if (!bra_w[0] || !bra_w[1]) return false;
+    if (bra_w[0] == 0 && bra_w[1] == 0) return;
 
     int n_max = std::max(n_s[0], n_s[1]);
     // Apply the cs_floor table to both spins together. The wider bra
@@ -1292,12 +1278,10 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
         const int mag_shift1 = (bins_s[1] - base_bins) / 2;
         const int tail_cap = (base_bins - 1) / 2;
         auto cap0 = [&](int r, uint8_t cs) -> uint8_t {
-            if (r >= n_s[0]) return 0;
             const int lim = std::min(int(ao_bins[r]) - mag_shift0, r < bra_w[0] ? 255 : tail_cap);
             return lim <= 0 ? 0 : std::min<uint8_t>(uint8_t(lim), cs);
         };
         auto cap1 = [&](int r, uint8_t cs) -> uint8_t {
-            if (r >= n_s[1]) return 0;
             const int lim = std::min(int(ao_bins[r]) - mag_shift1, r < bra_w[1] ? 255 : tail_cap);
             return lim <= 0 ? 0 : std::min<uint8_t>(uint8_t(lim), cs);
         };
@@ -1339,7 +1323,7 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
             if (std::min(mag[0], mag[1]) >= 1e-8) mgga_scores<2>(n_max, ao32, wv, save);
             else mgga_scores<2>(n_max, ao, wv, save);
         }
-        if (2 * max_cbin < base_bins) return true;
+        if (2 * max_cbin < base_bins) return;
         mp.prepare(max_cbin);
         const int min_cbin = std::max(1, base_bins - max_cbin);
         int n_cs = 0, bw_cs = 0;
@@ -1349,7 +1333,6 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
             n_cs += c;
             if (2 * b >= base_bins) bw_cs = n_cs;
         }
-        if (!bw_cs) return true;
         for (int r = 0; r < n_max; ++r) {
             const int b = raw_bins[r];
             if (b < min_cbin) continue;
@@ -1464,12 +1447,11 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
             }
             i0 += half_cols;
         } else {
-            // Only one spin remains active in the far tail: advance full cols width for it.
+            // Use the full tile width when only one spin is active, even from the first tile.
             const int s = k_s[0] ? 0 : 1;
             const int width = std::min(cols, n_s[s] - i0);
             const int k = (i0 < bra_w[s]) ? std::min(bra_w[s], i0 + width)
                                           : shrink_limit(act_bins, bins_s[s], i0, end_s[s]);
-            if (!k) break;
             const int split = mp.split(i0, k);
             weight_ket(nc, 0, wv + s * nc * B, act_perm ? ao : ao + i0 * ao_step,
                        weighted, width, act_perm ? act_perm + i0 : nullptr);
@@ -1490,13 +1472,12 @@ static bool eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
             i0 += width;
         }
     }
-    return true;
 }
 
 // Contract the weighted XC derivatives with the AO panel for one spin channel
 // using pointwise bilinear Cauchy-Schwarz screening, and scatter the local lower
 // triangle into the chunk's rectangular pocket matrix v (pocket_rows x pocket_cols).
-static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
+static void eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
                               int grid_bins, int base_bins, double scale, float *packed, double limit,
                               const float *ao32, int *splits,
                               const int *ao_index, const int *ao_to_pocket,
@@ -1524,13 +1505,13 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
 #pragma omp simd reduction(+:mag)
         for (int g = 0; g < B; ++g) mag += 1.5 * std::abs(wv[4 * B + g]);
     }
-    if (mag == 0.0) return false;
+    if (mag == 0.0) return;
 
     int bins = base_bins;
     if (mag < 1.0) bins += int(-scale * std::log(mag));
     int bra_width = 0;
     while (bra_width < n && 2 * ao_bins[bra_width] >= bins) ++bra_width;
-    if (!bra_width) return false;
+    if (!bra_width) return;
     while (ao_bins[n - 1] + ao_bins[0] < bins) --n;
 
     const int depth = (nc == lda_nvars) ? B : (nc == mgga_nvars ? fields : 2 * B);
@@ -1571,7 +1552,8 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
             for (int g = 0; g < B; ++g) {
                 const double hw0 = 0.5 * wv[g];
                 half_wv0[g] = hw0;
-                const double q = std::sqrt(wv[B + g] * wv[B + g] + wv[2 * B + g] * wv[2 * B + g]
+                const double q = std::sqrt(wv[B + g] * wv[B + g]
+                                         + wv[2 * B + g] * wv[2 * B + g]
                                          + wv[3 * B + g] * wv[3 * B + g]);
                 const double w = std::abs(hw0) + q;
                 w2[g] = w;
@@ -1625,7 +1607,7 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
             if (mag >= 1e-8) mgga_scores<1>(n, ao32, wv, save);
             else mgga_scores<1>(n, ao, wv, save);
         }
-        if (2 * max_cbin < base_bins) return false;
+        if (2 * max_cbin < base_bins) return;
         mp.prepare(max_cbin);
         const int min_cbin = std::max(1, base_bins - max_cbin);
         int n_cs = 0, bw_cs = 0;
@@ -1635,7 +1617,6 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
             n_cs += c;
             if (2 * b >= base_bins) bw_cs = n_cs;
         }
-        if (!bw_cs) return false;
         for (int r = 0; r < n; ++r) {
             const int b = raw_bins[r];
             if (b < min_cbin) continue;
@@ -1753,12 +1734,176 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
                 dest[i][pocket_idx[j]] += block[i * ldv + j];
         }
     }
-    return true;
 }
 
-// Integrate the current density matrices over nb panels of B points.
+// One worker reuses these allocations across chunks. Both spins share the
+// AO layout but can touch different extents of the accumulation buffer.
+struct MatrixBuffer {
+    int rows = 0, cols = 0, n_pshell = 0;
+    vector<int> ao_to_pocket, pocket_end, pshell_id, pshell_off, act_pshell;
+    vector<uint8_t> pbins;
+    vector<double> storage[2];
+    double *vp[2];
+    int zeroed_rows[2], active_cols[2];
+
+    MatrixBuffer(int nao, int nbas)
+        : ao_to_pocket(nao), pocket_end(nao), pshell_id(nbas), pshell_off(nbas),
+          act_pshell(nbas), pbins(nbas) {}
+};
+
+// Map global AO indices into the rectangular accumulation buffer for this chunk.
+//
+// Across panels in [p0, p1), every panel AO satisfies cs_bin <= ao_bins <= pbins[sh].
+// In eval_panel_matrix, row r requires ao_bins[r] + max_bin >= vbins and column
+// j < bra_width requires 2 * ao_bins[j] >= vbins. Sorting chunk shells by descending
+// pbins therefore guarantees:
+//   - every scattered row lands in [0, buf.rows)  (pbins[sh] + max_pbin >= vbins)
+//   - every scattered col lands in [0, buf.cols)  (2 * pbins[sh] >= vbins)
+//
+// pshell_id is populated in ascending global shell order (sh = 0..nbas-1) while
+// pshell_off holds the descending-pbins pocket offset. Because pshell_id is strictly
+// increasing, the flush loop (idx_w < idx_u => sh_j < sh_i) writes exclusively into
+// the lower triangle of vs under shell_locks[sh_i].
+static void prepare_matrix_buffer_layout(MatrixBuffer &buf, int p0, int p1, int nbas,
+                                         const int *ao_loc, const uint8_t *mask,
+                                         const int *lowest, int vbins) {
+    buf.rows = buf.cols = buf.n_pshell = 0;
+    for (int spin = 0; spin < 2; ++spin) {
+        buf.vp[spin] = nullptr;
+        buf.zeroed_rows[spin] = buf.active_cols[spin] = 0;
+    }
+    std::fill_n(buf.pbins.data(), nbas, uint8_t(0));
+    int max_pbin = 0;
+    for (int p = p0; p < p1; ++p) {
+        const uint8_t *sb = mask + size_t(p) * nbas;
+        const int low = lowest[p];
+        for (int sh = 0; sh < nbas; ++sh) {
+            const uint8_t b = sb[sh];
+            if (b >= low && b > buf.pbins[sh]) {
+                buf.pbins[sh] = b;
+                if (b > max_pbin) max_pbin = b;
+            }
+        }
+    }
+    const int min_vbin = std::max(1, vbins - max_pbin);
+    int bin_cnt[256] = {};
+    for (int sh = 0; sh < nbas; ++sh) {
+        const int b = buf.pbins[sh];
+        if (b >= min_vbin) bin_cnt[b] += ao_loc[sh + 1] - ao_loc[sh];
+    }
+    for (int b = 255; b >= min_vbin; --b) {
+        const int c = bin_cnt[b];
+        bin_cnt[b] = buf.rows;
+        buf.rows += c;
+        if (2 * b >= vbins) buf.cols = buf.rows;
+    }
+    if (buf.cols > 0) {
+        for (int sh = 0; sh < nbas; ++sh) {
+            const int b = buf.pbins[sh];
+            if (b < min_vbin) continue;
+            const int poff = bin_cnt[b];
+            const int len = ao_loc[sh + 1] - ao_loc[sh];
+            bin_cnt[b] += len;
+            buf.pshell_id[buf.n_pshell] = sh;
+            buf.pshell_off[buf.n_pshell] = poff;
+            ++buf.n_pshell;
+            const int g0 = ao_loc[sh];
+            for (int a = 0; a < len; ++a) {
+                buf.ao_to_pocket[g0 + a] = poff + a;
+                buf.pocket_end[poff + a] = poff + len;
+            }
+        }
+    }
+}
+
+static void flush_matrix_buffer(MatrixBuffer &buf, int ns, int nbas, const int *ao_loc,
+                                const uint8_t *vpairs, vector<omp_lock_t> &shell_locks, double *vs) {
+    const int nao = ao_loc[nbas];
+    const size_t matrix_size = size_t(nao) * nao;
+    // Symmetrize the active [0, ac)^2 core square in L1/L2 cache, then flush
+    // vpairs-admissible lower-triangle shell blocks for shells in [0, zr).
+    //
+    // Because pocket rows cover [0, zr) and pocket columns cover [0, ac) with ac <= zr:
+    //
+    //   u_in_cols (pi0 < ac)   w_in_cols (pj0 < ac)   Storage in vps
+    //   false                  false                  tail x tail: never written, skip
+    //   true                   true                   both halves summed in [0, ac)^2; contiguous
+    //   false                  true                   only forward block (pi0, pj0) written; contiguous
+    //   true                   false                  only transposed block (pj0, pi0) written; gather
+    for (int spin = 0; spin < ns; ++spin) {
+        const int zr = buf.zeroed_rows[spin];
+        const int ac = buf.active_cols[spin];
+        if (!ac) continue;
+        double *vps = buf.vp[spin];
+        for (int p = 0; p < ac; ++p) {
+            double *rp = vps + size_t(p) * buf.cols;
+            for (int q = 0; q < p; ++q) {
+                const double s = rp[q] + vps[size_t(q) * buf.cols + p];
+                rp[q] = s;
+                vps[size_t(q) * buf.cols + p] = s;
+            }
+        }
+        int n_act = 0;
+        for (int u = 0; u < buf.n_pshell; ++u)
+            if (buf.pshell_off[u] < zr) buf.act_pshell[n_act++] = u;
+        double *vs_spin = vs + spin * matrix_size;
+        for (int idx_u = 0; idx_u < n_act; ++idx_u) {
+            const int u = buf.act_pshell[idx_u];
+            const int sh_i = buf.pshell_id[u];
+            const int gi0 = ao_loc[sh_i];
+            const int ni = ao_loc[sh_i + 1] - gi0;
+            const int pi0 = buf.pshell_off[u];
+            const bool u_in_cols = (pi0 < ac);
+            const uint8_t *vp_row = vpairs + size_t(sh_i) * nbas;
+            if (!shell_locks.empty()) omp_set_lock(&shell_locks[sh_i]);
+            for (int idx_w = 0; idx_w < idx_u; ++idx_w) {
+                const int w = buf.act_pshell[idx_w];
+                const int pj0 = buf.pshell_off[w];
+                const bool w_in_cols = (pj0 < ac);
+                if (!u_in_cols && !w_in_cols) continue;
+                const int sh_j = buf.pshell_id[w];
+                if (!vp_row[sh_j]) continue;
+                const int gj0 = ao_loc[sh_j];
+                const int nj = ao_loc[sh_j + 1] - gj0;
+                if (w_in_cols) {
+                    // Both u_in_cols && w_in_cols (already summed in core square)
+                    // and !u_in_cols && w_in_cols (only forward row exists) are contiguous!
+                    for (int a = 0; a < ni; ++a) {
+                        double *dst = vs_spin + size_t(gi0 + a) * nao + gj0;
+                        const double *src = vps + size_t(pi0 + a) * buf.cols + pj0;
+#pragma omp simd
+                        for (int b = 0; b < nj; ++b) dst[b] += src[b];
+                    }
+                } else {
+                    // u_in_cols && !w_in_cols: only transposed block (pj0+b, pi0+a) exists.
+                    for (int b = 0; b < nj; ++b) {
+                        const double *src = vps + size_t(pj0 + b) * buf.cols + pi0;
+                        for (int a = 0; a < ni; ++a)
+                            vs_spin[size_t(gi0 + a) * nao + (gj0 + b)] += src[a];
+                    }
+                }
+            }
+            if (u_in_cols && vp_row[sh_i]) {
+                for (int a = 0; a < ni; ++a) {
+                    double *dst = vs_spin + size_t(gi0 + a) * nao + gi0;
+                    const double *src = vps + size_t(pi0 + a) * buf.cols + pi0;
+                    for (int b = 0; b <= a; ++b) dst[b] += src[b];
+                }
+            }
+            if (!shell_locks.empty()) omp_unset_lock(&shell_locks[sh_i]);
+        }
+    }
+}
+
+// Grid operations over nb panels of B points. The two matrix pointers
+// select the operation and the direction of the fields buffer.
+//   dm      vs      fields[nb][ns][nc][B]
+//   set     set     output weighted derivatives from the fused XC build
+//   set     null    output density, or custom layout supplied by store_panel
+//   null    set     input weighted derivatives for matrix construction
+//
 // Arrays use C order. ns is 1 for RKS or 2 for UKS. nc counts density
-// fields (rho for LDA, plus dx, dy, dz for GGA, plus tau for meta-GGA).
+// fields (1 for LDA, 4 for GGA, 5 for meta-GGA).
 //
 // Grid and screening inputs
 //   coords[nb][3][B]    Cartesian coordinates in bohr, padded to full panels
@@ -1767,6 +1912,10 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
 //   overlap, vpairs     Shell-pair overlap estimates and static XC mask
 //   bins                Logarithmic screening bins per grid cutoff interval
 //   grid_cutoff, cutoff Grid and density screening thresholds
+//   imbalanced          Indicates whether the density matrix is strongly uneven
+//                       across atoms. Enables conservative screening and FP64
+//                       contractions to protect weak-density fragments.
+//                       Set by the density pass and reused by the matrix pass.
 //
 // Basis and functional inputs
 //   atm, bas, env       libcint atom, shell and numerical data
@@ -1784,7 +1933,7 @@ static bool eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
 //                       total semilocal XC energy in slot 2
 //   vs[ns][nao][nao]    Uninitialized output buffer for the full symmetric XC matrices
 //   cache_v[ns][nao^2]  Stores vpairs-eligible lower-triangle XC entries across incremental calls
-//   prev_wv, next_wv    [nb][ns][nc][B] weighted XC derivatives (may alias for in-place update)
+//   prev_wv             Previous weighted derivatives, may alias fields in a fused build
 void integrate(
         int ns, int nc, int cart, int nbas, const int *atm, const int *bas,
         const double *env, const int *ao_loc, const double *dm, double *vs,
@@ -1793,7 +1942,10 @@ void integrate(
         double cutoff, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
-        double *totals, double *cache_v, const double *prev_wv, double *next_wv) {
+        double *totals, double *cache_v, const double *prev_wv, double *fields,
+        StorePanel *store_panel, bool &imbalanced) {
+    const bool build_density = dm != nullptr;
+    const bool build_matrix = vs != nullptr;
     const int nb = (size + B - 1) / B;
     // tol is an absolute RMS roundoff target, independent of the screening
     // cutoffs. Density and matrix products use separate estimates. For one
@@ -1808,50 +1960,53 @@ void integrate(
     const double matrix_limit = fp_scale * fp_scale / (double(nb) * depth);
     const int nao = ao_loc[nbas];
     const size_t matrix_size = size_t(nao) * nao;
-    const size_t spin_size = ns * matrix_size;
-    std::unique_ptr<double[]> dms(new double[spin_size]);
-    double max_dm;
-    bool imbalanced;
-    const double dcut = screen_density(ns, nbas, bas, ao_loc, dm, overlap, cutoff,
-                                       dms.get(), max_dm, imbalanced);
-
-    // The screened density changes on every call. Share the larger row
-    // norm across spin channels so both halves of a UKS tile use one split.
-    const bool mixed = !imbalanced;
-    vector<double> row_norm2(mixed ? nao : 0);
-    if (mixed) {
-        for (int i = 0; i < nao * ns; ++i) {
-            const double *row = dms.get() + size_t(i)*nao;
-            double sum = 0.;
-#pragma omp simd reduction(+:sum)
-            for (int j = 0; j < nao; ++j) sum += row[j]*row[j];
-            row_norm2[i % nao] = std::max(row_norm2[i % nao], sum);
-        }
-    }
     // A product of two AO amplitudes adds their logarithmic labels.
     // Large coefficients can rescue a pair below the nominal density cutoff.
     const double bin_scale = -bins / std::log(std::min(grid_cutoff, .1));
     auto pair_bins = [&](double tol) {
         return 2 * bins - int(bins * std::log(tol) / std::log(grid_cutoff));
     };
-    const int dbins = pair_bins(dcut) - int(std::ceil(bin_scale * std::log(max_dm)));
     const int vbins = pair_bins(grid_cutoff * 100);
+    int dbins = vbins;
+    std::unique_ptr<double[]> dms;
+    vector<double> row_norm2;
+    // Two uint8_t AO labels sum to 0..510.
+    double threshold[511] = {};
+    if (build_density) {
+        dms.reset(new double[ns * matrix_size]);
+        double max_dm;
+        const double dcut = screen_density(ns, nbas, bas, ao_loc, dm, overlap, cutoff,
+                                           dms.get(), max_dm, imbalanced);
+        dbins = pair_bins(dcut) - int(std::ceil(bin_scale * std::log(max_dm)));
+
+        // The screened density changes on every call. Share the larger row
+        // norm across spin channels so both halves of a UKS tile use one split.
+        if (!imbalanced) {
+            row_norm2.resize(nao);
+            for (int i = 0; i < nao * ns; ++i) {
+                const double *row = dms.get() + size_t(i)*nao;
+                double sum = 0.;
+#pragma omp simd reduction(+:sum)
+                for (int j = 0; j < nao; ++j) sum += row[j]*row[j];
+                row_norm2[i % nao] = std::max(row_norm2[i % nao], sum);
+            }
+
+            // Leave 10 bins of margin when trimming small D coefficients.
+            // Earlier trimming distorts density derivatives in diffuse tails.
+            constexpr int trim_margin = 10;
+            for (int t = std::max(dbins, 0); t <= 510; ++t)
+                threshold[t] = std::exp((dbins - trim_margin - 1 - t) / bin_scale);
+        }
+    }
     const double scale = imbalanced ? 0. : bin_scale;
     vector<int> widths(nb), lowest(nb);
-    panel_widths(nb, nbas, std::min(dbins, vbins), ao_loc, mask, lowest.data(), widths.data());
+    // The optional density callback also needs the matrix-eligible AO prefix.
+    const int active_bins = (build_matrix || store_panel) ? std::min(dbins, vbins) : dbins;
+    panel_widths(nb, nbas, active_bins, ao_loc, mask, lowest.data(), widths.data());
     const int max_width = *std::max_element(widths.begin(), widths.end());
-
-    // Two uint8_t AO labels sum to 0..510. Keep at least the
-    // panel interval implied by any one density element in a band.
-    double threshold[511] = {};
-    // Leave 10 bins of margin when trimming small D coefficients. Discounting
-    // these terms too early distorts density derivatives in diffuse tails.
-    constexpr int trim_margin = 10;
-    // A zero scale disables coefficient trimming for strongly imbalanced densities.
-    if (scale > 0.0) {
-        for (int t = std::max(dbins, 0); t <= 510; ++t)
-            threshold[t] = std::exp((dbins - trim_margin - 1 - t) / scale);
-    }
+    const size_t ao32_size = size_t(max_width) * (nc == mgga_nvars ? float_stride : B);
+    const size_t band_size = build_density
+        ? size_t(padded_d(max_width)) * (nc == gga_nvars ? density_band : density_cols) : 0;
 
     // Consecutive Hilbert panels share many shells. Accumulate their XC updates
     // in one rectangular matrix per worker and spin, then flush it to vs.
@@ -1863,9 +2018,9 @@ void integrate(
     const int n_chunks = (nb + chunk_panels - 1) / chunk_panels;
     // Lock at shell granularity (nbas) rather than global AO granularity (nao)
     // because pocket flushes write whole (sh_i, sh_j) lower-triangle shell blocks.
-    vector<omp_lock_t> shell_locks(threads > 1 ? nbas : 0);
+    vector<omp_lock_t> shell_locks(build_matrix && threads > 1 ? nbas : 0);
     for (auto &lock : shell_locks) omp_init_lock(&lock);
-    zero_lower_v(ns, nbas, ao_loc, vpairs, vs);
+    if (build_matrix) zero_lower_v(ns, nbas, ao_loc, vpairs, vs);
 
 #pragma omp parallel reduction(+:totals[:3])
     {
@@ -1874,17 +2029,16 @@ void integrate(
         // can read ao32 until the panel ends. The remaining space (packed)
         // holds a density band, then the transposed matrix bra once the
         // density is complete. The extra 16 floats allow 64-byte alignment.
-        const size_t ao32_size = size_t(max_width) * (nc == mgga_nvars ? float_stride : B);
-        const size_t band_size = size_t(padded_d(max_width)) * (nc == gga_nvars ? density_band : density_cols);
-        const size_t bra_size = size_t((max_width + mr - 1) / mr * mr) * depth;
+        const size_t bra_size = build_matrix ? size_t((max_width + mr - 1) / mr * mr) * depth : 0;
         vector<float> narrow(ao32_size + std::max(band_size, bra_size) + 16);
         float *ao32 = align64(narrow.data());
         float *packed = ao32 + ao32_size;
-        vector<int> splits(max_width);
-        vector<double> pocket_buf[2];
-        vector<int> ao_index(max_width), pocket_idx(max_width), perm(max_width), active_shells(nbas);
-        vector<int> ao_to_pocket(nao, 0), pocket_end(nao, 0), pshell_id(nbas), pshell_off(nbas), act_pshell(nbas);
-        vector<uint8_t> ao_bins(max_width), raw_bins(max_width), cs_bins(max_width), pbins(nbas);
+        vector<int> ao_index(max_width), active_shells(nbas);
+        vector<uint8_t> ao_bins(max_width);
+        const int matrix_width = build_matrix ? max_width : 0;
+        MatrixBuffer buf(build_matrix ? nao : 0, build_matrix ? nbas : 0);
+        vector<int> splits(matrix_width), pocket_idx(matrix_width), perm(matrix_width);
+        vector<uint8_t> raw_bins(matrix_width), cs_bins(matrix_width);
         // Each worker consumes a complete panel before moving to the next.
         const int ao_size = nc == mgga_nvars ? mgga_ao_stride : nc * B;
         vector<double> panel_buf(size_t(max_width) * ao_size + 8);
@@ -1895,269 +2049,163 @@ void integrate(
             const int p0 = chunk * chunk_panels;
             const int p1 = std::min(nb, p0 + chunk_panels);
 
-            // Build the chunk's rectangular pocket layout (pocket_rows x pocket_cols).
-            //
-            // Across panels in [p0, p1), every panel AO satisfies cs_bin <= ao_bins <= pbins[sh].
-            // In eval_panel_matrix, row r requires ao_bins[r] + max_bin >= vbins and column
-            // j < bra_width requires 2 * ao_bins[j] >= vbins. Sorting chunk shells by descending
-            // pbins therefore guarantees:
-            //   - every scattered row lands in [0, pocket_rows)  (pbins[sh] + max_pbin >= vbins)
-            //   - every scattered col lands in [0, pocket_cols)  (2 * pbins[sh] >= vbins)
-            //
-            // pshell_id is populated in ascending global shell order (sh = 0..nbas-1) while
-            // pshell_off holds the descending-pbins pocket offset. Because pshell_id is strictly
-            // increasing, the flush loop (idx_w < idx_u => sh_j < sh_i) writes exclusively into
-            // the lower triangle of vs under shell_locks[sh_i].
-            std::fill_n(pbins.data(), nbas, uint8_t(0));
-            int max_pbin = 0;
-            for (int p = p0; p < p1; ++p) {
-                const uint8_t *sb = mask + size_t(p) * nbas;
-                const int low = lowest[p];
-                for (int sh = 0; sh < nbas; ++sh) {
-                    const uint8_t b = sb[sh];
-                    if (b >= low && b > pbins[sh]) {
-                        pbins[sh] = b;
-                        if (b > max_pbin) max_pbin = b;
-                    }
-                }
-            }
-            const int min_vbin = std::max(1, vbins - max_pbin);
-            int bin_cnt[256] = {};
-            for (int sh = 0; sh < nbas; ++sh) {
-                const int b = pbins[sh];
-                if (b >= min_vbin) bin_cnt[b] += ao_loc[sh + 1] - ao_loc[sh];
-            }
-            int pocket_rows = 0;
-            int pocket_cols = 0;
-            for (int b = 255; b >= min_vbin; --b) {
-                const int c = bin_cnt[b];
-                bin_cnt[b] = pocket_rows;
-                pocket_rows += c;
-                if (2 * b >= vbins) pocket_cols = pocket_rows;
-            }
-            int n_pshell = 0;
-            if (pocket_cols > 0) {
-                for (int sh = 0; sh < nbas; ++sh) {
-                    const int b = pbins[sh];
-                    if (b < min_vbin) continue;
-                    const int poff = bin_cnt[b];
-                    const int len = ao_loc[sh + 1] - ao_loc[sh];
-                    bin_cnt[b] += len;
-                    pshell_id[n_pshell] = sh;
-                    pshell_off[n_pshell] = poff;
-                    ++n_pshell;
-                    const int g0 = ao_loc[sh];
-                    for (int a = 0; a < len; ++a) {
-                        ao_to_pocket[g0 + a] = poff + a;
-                        pocket_end[poff + a] = poff + len;
-                    }
-                }
-            }
-
-            double *vp[2] = {nullptr, nullptr};
-            int zeroed_rows[2] = {0, 0}, active_cols[2] = {0, 0};
+            if (build_matrix)
+                prepare_matrix_buffer_layout(buf, p0, p1, nbas, ao_loc, mask, lowest.data(), vbins);
+            if (!build_density && buf.cols == 0) continue;
 
             for (int panel = p0; panel < p1; ++panel) {
-                const int n = widths[panel];
+                const int active_nao = widths[panel];
+                const int len = std::min(B, size - panel * B);
+                const int count = ns * nc * B;
+                const size_t off = size_t(panel) * count;
+                if (active_nao == 0) {
+                    // Empty panels still need defined density or XC history fields.
+                    if (store_panel) {
+                        static constexpr double zero_density[10 * B] = {};
+                        store_panel(panel, 0, 0, ao, zero_density, fields);
+                    } else if (build_density) {
+                        std::fill_n(fields + off, count, 0.);
+                    }
+                    continue;
+                }
+                if (!build_density) {
+                    const double *nw = fields + off;
+                    double nz = 0.;
+#pragma omp simd reduction(+:nz)
+                    for (int i = 0; i < count; ++i) nz += std::abs(nw[i]);
+                    if (nz == 0.) continue;
+                }
                 // Prepare one FP32 copy if either product could use it.
                 // Matrix screening requires bra_width > cs_floor and the
                 // density crossover below requires at least as many AOs.
-                float *values = mixed && n > cs_floor ? ao32 : nullptr;
+                const int fp32_min = build_matrix ? cs_floor + 1 : 16 * lanes;
+                float *values = !imbalanced && active_nao >= fp32_min ? ao32 : nullptr;
                 eval_panel(panel, cart, nbas, atm, bas, env, ao_loc, coords,
                            mask, lowest.data(), active_shells.data(), ao_index.data(), ao_bins.data(),
                            ao, values, shell_scratch, nc);
-                alignas(64) double den[10 * B] = {}, wv[10 * B] = {};
+                alignas(64) double wv[10 * B] = {};
 
-                const int len = std::min(B, size - panel * B);
-                const AONorm *norms = nullptr;
-                double limit = 0;
-                // Small panels cannot amortize packing. GGA packs each
-                // spin separately. LDA and meta-GGA share a tile across
-                // spins. Passing this test enables split_depth, which
-                // still decides precision separately for each band.
-                if (mixed && (nc == gga_nvars ? n : n * ns) >= 16 * lanes) {
-                    auto record = reinterpret_cast<AONorm *>(stats) + offsets[panel];
-                    norms = panel_norms(record, n, ao, nc);
-                    double w2 = 0;
-                    for (int g = 0; g < len; ++g) {
-                        double w = weights[panel * B + g];
-                        w2 += w * w;
+                if (!build_density) {
+                    std::copy_n(fields + off, count, wv);
+                } else {
+                    alignas(64) double den[10 * B] = {};
+                    const AONorm *norms = nullptr;
+                    double limit = 0;
+                    // Small panels cannot amortize packing. GGA packs each
+                    // spin separately. LDA and meta-GGA share a tile across
+                    // spins. Passing this test enables split_depth, which
+                    // still decides precision separately for each band.
+                    if (!imbalanced && (nc == gga_nvars ? active_nao : active_nao * ns) >= 16 * lanes) {
+                        auto record = reinterpret_cast<AONorm *>(stats) + offsets[panel];
+                        norms = panel_norms(record, active_nao, ao, nc);
+                        double w2 = 0;
+                        for (int g = 0; g < len; ++g) {
+                            double w = weights[panel * B + g];
+                            w2 += w * w;
+                        }
+                        // Estimate per-band FP32 roundoff as sigma = u*A*D*S.
+                        // A and S are L2 norms of the cached AO maxima over the
+                        // output band and partner suffix. D is the largest screened
+                        // DM row norm in the band across spins. Cauchy-Schwarz gives
+                        // the row scale D*S. FP32 unit roundoff is u = 2^-24.
+                        //
+                        // Assume independent zero-mean errors across bands and
+                        // points. With m = ceil(active_nao/band), pointwise variance is
+                        // m*sigma^2 and this panel contributes m*sigma^2*w2 to
+                        // electron-count variance, where w2 = sum_g weights[g]^2.
+                        // Limit pointwise variance to tol^2 and allocate tol^2/nb
+                        // of electron-count variance to each panel. The floor
+                        // of 1 keeps small weights from relaxing the pointwise
+                        // target. Neither constraint bounds XC matrix elements.
+                        const int band = nc == gga_nvars ? density_band : density_cols / ns;
+                        limit = fp_scale * fp_scale / (std::max(1., nb*w2) * ((active_nao + band - 1) / band));
                     }
-                    // Estimate per-band FP32 roundoff as sigma = u*A*D*S.
-                    // A and S are L2 norms of the cached AO maxima over the
-                    // output band and partner suffix. D is the largest screened
-                    // DM row norm in the band across spins. Cauchy-Schwarz gives
-                    // the row scale D*S. FP32 unit roundoff is u = 2^-24.
-                    //
-                    // Assume independent zero-mean errors across bands and
-                    // points. With m = ceil(n/band), pointwise variance is
-                    // m*sigma^2 and this panel contributes m*sigma^2*w2 to
-                    // electron-count variance, where w2 = sum_g weights[g]^2.
-                    // Limit pointwise variance to tol^2 and allocate tol^2/nb
-                    // of electron-count variance to each panel. The floor
-                    // of 1 keeps small weights from relaxing the pointwise
-                    // target. Neither constraint bounds XC matrix elements.
-                    const int band = nc == gga_nvars ? density_band : density_cols / ns;
-                    limit = fp_scale * fp_scale / (std::max(1., nb*w2) * ((n + band - 1) / band));
-                }
 
-                // Retry negative rho or tau in FP64 without panel pair-bin
-                // screening or coefficient trimming. The active AO prefix
-                // and the shell-pair mask already applied to dms still hold.
-                for (int pass = 0; pass < 2; ++pass) {
-                    int base_bins = dbins;
-                    if (pass == 1) {
-                        if (!has_negative_density(den, ns, nc))
-                            break;
-                        std::fill_n(den, ns * nc * B, 0.0);
-                        base_bins = 0;
-                    }
-                    if (!n) continue;
                     const int group = (nc == gga_nvars) ? 1 : ns;
                     for (int spin = 0; spin < ns; spin += group) {
-                        eval_panel_density(n, nc, group, nao, base_bins, pass == 0, threshold,
+                        eval_panel_density(active_nao, nc, group, nao, dbins, threshold,
                                            ao_index.data(), ao_bins.data(), ao,
                                            dms.get() + spin * matrix_size,
-                                           den + spin * nc * B, work, pass ? nullptr : norms,
+                                           den + spin * nc * B, work, norms,
                                            limit, row_norm2.data(), values, packed);
                     }
-                }
 
-                alignas(64) double exc[B];
-                eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, len,
-                             den, weights + panel * B, exc, wv);
-                // Accumulate electron counts and energy before the panel goes cold.
-                for (int spin = 0; spin < ns; ++spin) {
-                    double number = 0.0, energy = 0.0;
+                    if (build_matrix) {
+                        alignas(64) double exc[B];
+                        eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, len,
+                                     den, weights + panel * B, exc, wv);
+                        // Accumulate electron counts and energy before the panel goes cold.
+                        for (int spin = 0; spin < ns; ++spin) {
+                            double number = 0.0, energy = 0.0;
 #pragma omp simd reduction(+:number, energy)
-                    for (int g = 0; g < len; ++g) {
-                        const double w = den[spin * nc * B + g] * weights[panel * B + g];
-                        number += w;
-                        energy += w * exc[g];
-                    }
-                    totals[spin] += number;
-                    totals[2] += energy;
-                }
+                            for (int g = 0; g < len; ++g) {
+                                const double w = den[spin * nc * B + g] * weights[panel * B + g];
+                                number += w;
+                                energy += w * exc[g];
+                            }
+                            totals[spin] += number;
+                            totals[2] += energy;
+                        }
 
-                const int count = ns * nc * B;
-                const size_t off = size_t(panel) * count;
-                if (prev_wv) {
-                    const double *pw = prev_wv + off;
-                    double *nw = next_wv + off;
+                        if (prev_wv) {
+                            const double *pw = prev_wv + off;
+                            double *nw = fields + off;
 #pragma omp simd
-                    for (int i = 0; i < count; ++i) {
-                        const double cur = wv[i];
-                        const double old = pw[i];
-                        nw[i] = cur;
-                        wv[i] = cur - old;
-                    }
-                } else {
-                    std::copy_n(wv, count, next_wv + off);
-                }
-
-                if (!n || !pocket_cols) continue;
-                if (ns == 2 && nc != gga_nvars &&
-                    eval_panel_matrix_uks(n, nc, pocket_rows, pocket_cols, bins, vbins, scale, packed, matrix_limit,
-                                          values, splits.data(),
-                                          ao_index.data(), ao_to_pocket.data(),
-                                          pocket_end.data(), pocket_idx.data(),
-                                          perm.data(), raw_bins.data(), cs_bins.data(),
-                                          ao_bins.data(), ao, wv,
-                                          vp, pocket_buf, zeroed_rows, active_cols,
-                                          transpose_buf, work)) {
-                    continue;
-                }
-                int prefix = 0, ldb = 0;
-                double *bra = nullptr;
-                for (int spin = 0; spin < ns; ++spin) {
-                    eval_panel_matrix(n, nc, pocket_rows, pocket_cols, bins, vbins, scale, packed, matrix_limit,
-                                      values, splits.data(),
-                                      ao_index.data(), ao_to_pocket.data(),
-                                      pocket_end.data(), pocket_idx.data(),
-                                      perm.data(), raw_bins.data(), cs_bins.data(),
-                                      ao_bins.data(), ao, wv + spin * nc * B,
-                                      vp[spin], pocket_buf[spin], zeroed_rows[spin], active_cols[spin],
-                                      prefix, ldb, bra, transpose_buf, work);
-                }
-            }
-
-            // Symmetrize the active [0, ac)^2 core square in L1/L2 cache, then flush
-            // vpairs-admissible lower-triangle shell blocks for shells in [0, zr).
-            //
-            // Because pocket rows cover [0, zr) and pocket columns cover [0, ac) with ac <= zr:
-            //
-            //   u_in_cols (pi0 < ac)   w_in_cols (pj0 < ac)   Storage in vps
-            //   false                  false                  tail x tail: never written, skip
-            //   true                   true                   both halves summed in [0, ac)^2; contiguous
-            //   false                  true                   only forward block (pi0, pj0) written; contiguous
-            //   true                   false                  only transposed block (pj0, pi0) written; gather
-            for (int spin = 0; spin < ns; ++spin) {
-                const int zr = zeroed_rows[spin];
-                const int ac = active_cols[spin];
-                if (!ac) continue;
-                double *vps = vp[spin];
-                for (int p = 0; p < ac; ++p) {
-                    double *rp = vps + size_t(p) * pocket_cols;
-                    for (int q = 0; q < p; ++q) {
-                        const double s = rp[q] + vps[size_t(q) * pocket_cols + p];
-                        rp[q] = s;
-                        vps[size_t(q) * pocket_cols + p] = s;
-                    }
-                }
-                int n_act = 0;
-                for (int u = 0; u < n_pshell; ++u)
-                    if (pshell_off[u] < zr) act_pshell[n_act++] = u;
-                double *vs_spin = vs + spin * matrix_size;
-                for (int idx_u = 0; idx_u < n_act; ++idx_u) {
-                    const int u = act_pshell[idx_u];
-                    const int sh_i = pshell_id[u];
-                    const int gi0 = ao_loc[sh_i];
-                    const int ni = ao_loc[sh_i + 1] - gi0;
-                    const int pi0 = pshell_off[u];
-                    const bool u_in_cols = (pi0 < ac);
-                    const uint8_t *vp_row = vpairs + size_t(sh_i) * nbas;
-                    if (threads > 1) omp_set_lock(&shell_locks[sh_i]);
-                    for (int idx_w = 0; idx_w < idx_u; ++idx_w) {
-                        const int w = act_pshell[idx_w];
-                        const int pj0 = pshell_off[w];
-                        const bool w_in_cols = (pj0 < ac);
-                        if (!u_in_cols && !w_in_cols) continue;
-                        const int sh_j = pshell_id[w];
-                        if (!vp_row[sh_j]) continue;
-                        const int gj0 = ao_loc[sh_j];
-                        const int nj = ao_loc[sh_j + 1] - gj0;
-                        if (w_in_cols) {
-                            // Both u_in_cols && w_in_cols (already summed in core square)
-                            // and !u_in_cols && w_in_cols (only forward row exists) are contiguous!
-                            for (int a = 0; a < ni; ++a) {
-                                double *dst = vs_spin + size_t(gi0 + a) * nao + gj0;
-                                const double *src = vps + size_t(pi0 + a) * pocket_cols + pj0;
-#pragma omp simd
-                                for (int b = 0; b < nj; ++b) dst[b] += src[b];
+                            for (int i = 0; i < count; ++i) {
+                                const double cur = wv[i];
+                                const double old = pw[i];
+                                nw[i] = cur;
+                                wv[i] = cur - old;
                             }
                         } else {
-                            // u_in_cols && !w_in_cols: only transposed block (pj0+b, pi0+a) exists.
-                            for (int b = 0; b < nj; ++b) {
-                                const double *src = vps + size_t(pj0 + b) * pocket_cols + pi0;
-                                for (int a = 0; a < ni; ++a)
-                                    vs_spin[size_t(gi0 + a) * nao + (gj0 + b)] += src[a];
-                            }
+                            std::copy_n(wv, count, fields + off);
+                        }
+                    } else { // !build_matrix
+                        if (store_panel) {
+                            int panel_matrix_nao = 2 * ao_bins[0] >= vbins ? active_nao : 0;
+                            while (panel_matrix_nao > 0 && ao_bins[panel_matrix_nao - 1] + ao_bins[0] < vbins)
+                                --panel_matrix_nao;
+                            store_panel(panel, panel_matrix_nao, active_nao, ao, den, fields);
+                        } else {
+                            std::copy_n(den, count, fields + off);
                         }
                     }
-                    if (u_in_cols && vp_row[sh_i]) {
-                        for (int a = 0; a < ni; ++a) {
-                            double *dst = vs_spin + size_t(gi0 + a) * nao + gi0;
-                            const double *src = vps + size_t(pi0 + a) * pocket_cols + pi0;
-                            for (int b = 0; b <= a; ++b) dst[b] += src[b];
-                        }
+                }
+
+                if (buf.cols == 0) continue;
+                if (ns == 2 && nc != gga_nvars) {
+                    eval_panel_matrix_uks(active_nao, nc, buf.rows, buf.cols, bins, vbins, scale, packed, matrix_limit,
+                                          values, splits.data(),
+                                          ao_index.data(), buf.ao_to_pocket.data(),
+                                          buf.pocket_end.data(), pocket_idx.data(),
+                                          perm.data(), raw_bins.data(), cs_bins.data(),
+                                          ao_bins.data(), ao, wv,
+                                          buf.vp, buf.storage, buf.zeroed_rows, buf.active_cols,
+                                          transpose_buf, work);
+                } else {
+                    int prefix = 0, ldb = 0;
+                    double *bra = nullptr;
+                    for (int spin = 0; spin < ns; ++spin) {
+                        eval_panel_matrix(active_nao, nc, buf.rows, buf.cols, bins, vbins, scale, packed, matrix_limit,
+                                          values, splits.data(),
+                                          ao_index.data(), buf.ao_to_pocket.data(),
+                                          buf.pocket_end.data(), pocket_idx.data(),
+                                          perm.data(), raw_bins.data(), cs_bins.data(),
+                                          ao_bins.data(), ao, wv + spin * nc * B,
+                                          buf.vp[spin], buf.storage[spin], buf.zeroed_rows[spin], buf.active_cols[spin],
+                                          prefix, ldb, bra, transpose_buf, work);
                     }
-                    if (threads > 1) omp_unset_lock(&shell_locks[sh_i]);
                 }
             }
+
+            if (build_matrix)
+                flush_matrix_buffer(buf, ns, nbas, ao_loc, vpairs, shell_locks, vs);
         }
     }
-    for (auto &lock : shell_locks) omp_destroy_lock(&lock);
-    finish_v(ns, nbas, ao_loc, vpairs, vs, cache_v, prev_wv != nullptr);
+    if (build_matrix) {
+        for (auto &lock : shell_locks) omp_destroy_lock(&lock);
+        finish_v(ns, nbas, ao_loc, vpairs, vs, cache_v, prev_wv != nullptr);
+    }
 }
 
 } // namespace DFT_SIMD

@@ -29,15 +29,6 @@ static inline double hsum(Vec x) {
     return _mm_cvtsd_f64(_mm_hadd_pd(v, v));
 }
 
-static inline bool any_negative(const double *field) {
-    Vec mask = _mm256_setzero_pd();
-    for (int i = 0; i < DFT_PANEL_SIZE; i += lanes) {
-        Vec negative = _mm256_cmp_pd(loadv(field + i), _mm256_setzero_pd(), _CMP_LT_OQ);
-        mask = _mm256_or_pd(mask, negative);
-    }
-    return _mm256_movemask_pd(mask) != 0;
-}
-
 constexpr bool clip_to_diagonal_first=true;
 
 // Transpose whole SIMD tiles from AO-major into point-major storage.

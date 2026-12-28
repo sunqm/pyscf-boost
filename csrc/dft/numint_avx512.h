@@ -26,13 +26,6 @@ static inline void store_wide(double *dst, Vecf x) {
 
 static inline double hsum(Vec x) { return _mm512_reduce_add_pd(x); }
 
-static inline bool any_negative(const double *field) {
-    __mmask8 mask = 0;
-    for (int i = 0; i < DFT_PANEL_SIZE; i += lanes)
-        mask |= _mm512_cmp_pd_mask(loadv(field + i), _mm512_setzero_pd(), _CMP_LT_OQ);
-    return mask != 0;
-}
-
 constexpr bool clip_to_diagonal_first=false;
 
 // Transpose whole SIMD tiles from AO-major into point-major storage.

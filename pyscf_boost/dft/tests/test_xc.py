@@ -1,3 +1,4 @@
+import ctypes
 from unittest.mock import patch
 
 import numpy as np
@@ -326,6 +327,38 @@ def test_cached_density_products(isa):
     assert g._ao_norms is None
 
 
+def test_separate_grid_operations(mol, isa):
+    # Supply the XC derivatives from PySCF between the two native calls.
+    g = native_grids(mol)
+    ni = dft.numint.NumInt()
+    dm = scf.hf.init_guess_by_minao(mol)
+    v = np.empty_like(dm)
+    fields = np.empty((len(g._screen), 4, gen_grid.PANEL_SIZE))
+    offsets, stats = g._ao_norms
+    totals = np.zeros(3)
+    basis = (1, 4, int(mol.cart), mol.nbas, mol._atm.ctypes, mol._bas.ctypes,
+             mol._env.ctypes, mol.ao_loc_nr().ctypes)
+    grid = (g.size, g._panels.ctypes, g.weights.ctypes, g._screen.ctypes,
+            g._overlap.ctypes, g._vpairs.ctypes, dft.numint.NBINS,
+            ctypes.c_double(g.cutoff), ctypes.c_double(ni.cutoff))
+    no_xc = (0, None, None, None, 0, None, None, None)
+    buffers = (offsets.ctypes, stats.ctypes, totals.ctypes, v.ctypes, None, fields.ctypes)
+    integrate = numint.libdft.dft_integrate
+    integrate(*basis, dm.ctypes, None, *grid, *no_xc, *buffers)
+    rho = fields.transpose(1, 0, 2).reshape(4, -1)[:, :g.size]
+    ao = ni.eval_ao(mol, g.coords, deriv=1)
+    ref = ni.eval_rho(mol, ao, dm, xctype='GGA', hermi=1)
+    np.testing.assert_allclose(rho, ref, rtol=0, atol=1e-10)
+
+    vxc = ni.eval_xc_eff('PBE', rho, deriv=1)[1]
+    weighted = np.zeros((4, fields.size // 4))
+    weighted[:, :g.size] = vxc * g.weights
+    fields[:] = weighted.reshape(4, len(fields), -1).transpose(1, 0, 2)
+    integrate(*basis, None, v.ctypes, *grid, *no_xc, *buffers)
+    ref = ni.nr_rks(mol, g, 'PBE', dm)[2]
+    np.testing.assert_allclose(v, ref, rtol=0, atol=1e-10)
+
+
 def test_incremental_xc_matrix(mol, isa, monkeypatch):
     g = native_grids(mol)
     ni = dft.numint.NumInt()
@@ -511,3 +544,41 @@ def test_imbalanced_density(distance):
             np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
     finally:
         _patch.disable()
+
+
+def test_vv10(mol, isa):
+    dm = scf.hf.init_guess_by_minao(mol)
+    ref = dft.numint.NumInt().nr_nlc_vxc(mol, grids(mol), 'wb97m-v', dm)
+    try:
+        _patch.enable()
+        g = native_grids(mol)
+        ni = dft.numint.NumInt()
+        assert not ni.vv10_coarse_graining
+        for grouping in (True, False):
+            ni.vv10_coarse_graining = grouping
+            result = ni.nr_nlc_vxc(mol, g, 'wb97m-v', dm)
+            for x, y in zip(ref, result):
+                np.testing.assert_allclose(x, y, rtol=0, atol=1e-10)
+        assert g._coords is None
+    finally:
+        _patch.disable()
+
+
+def test_vv10_separated_dimer(isa):
+    # A common centroid can hide close pairs in a box spanning both waters.
+    mol = gto.M(atom='O 0 0 0; H 0 -.76 .59; H 0 .76 .59; '
+                     'O 0 0 8; H 0 -.76 8.59; H 0 .76 8.59',
+                basis='cc-pvdz', verbose=0)
+    mf = dft.RKS(mol, xc='wb97m-v')
+    mf._numint = numint.NumInt()
+    mf.grids = gen_grid.Grids(mol)
+    mf.nlcgrids = gen_grid.Grids(mol)
+    mf.grids.level = mf.nlcgrids.level = 1
+    mf.max_cycle = 1
+    mf.conv_check = False
+    mf.kernel()
+    args = mol, mf.nlcgrids, 'GGA_XC_VV10', mf.make_rdm1()
+    n, _, v = mf._numint.nr_nlc_vxc(*args)
+    n_ref, _, v_ref = dft.numint.NumInt().nr_nlc_vxc(*args)
+    assert abs(n - n_ref) < 1e-10
+    assert np.max(np.abs(v - v_ref)) < 1e-10
