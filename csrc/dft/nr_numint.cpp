@@ -253,7 +253,7 @@ DensityScreen::DensityScreen(int ns, int nbas, const int *bas, const int *ao_loc
             // Leave 10 bins of margin when trimming small D coefficients.
             // Earlier trimming distorts density derivatives in diffuse tails.
             constexpr int trim_margin = 10;
-            for (int t = std::max(dbins, 0); t <= 510; ++t)
+            for (int t = std::max(dbins, 0); t < pair_bins_size; ++t)
                 threshold[t] = std::exp((dbins - trim_margin - 1 - t) / bin_scale);
         }
     }

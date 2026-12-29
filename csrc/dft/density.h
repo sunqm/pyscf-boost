@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -22,11 +23,14 @@ constexpr int mgga_nvars = 5; // rho, gradient and tau
 constexpr int mgga_ao_stride = 4 * B + 8;
 constexpr int float_stride = 4 * B + 16;
 
+// Pair thresholds are indexed by the sum of two uint8_t AO labels.
+constexpr int pair_bins_size = 2 * UINT8_MAX + 1;
+
 // Density screening is shared by SCF and gradient panels for one integration call.
 struct DensityScreen {
     std::unique_ptr<double[]> dm;
     std::vector<double> row_norm2;
-    double threshold[511] = {};  // Two uint8_t AO labels sum to 0..510.
+    double threshold[pair_bins_size] = {};
     double dcut = 0., scale;
     int dbins, vbins;
 
@@ -35,10 +39,21 @@ struct DensityScreen {
                   double grid_cutoff, double cutoff, bool &imbalanced);
 };
 
-// Active shells stay in atom order for accumulating center derivatives.
-// For shell i in that order, ao_offset[i] is its first row in the bin-sorted
-// AO products and radial_offset[i] is its offset in doubles into values.
-// LDA gradients request first derivatives but need no saved radial rows.
+// Save radial factors during AO evaluation for the GGA and meta-GGA
+// gradient contraction. Both offsets are indexed by active shell i in
+// atom order. ao_offset[i] is the first AO row in the bin-sorted products.
+// Only radial_offset[i] indexes values, in doubles and in shell order.
+//
+// For example, a spherical d shell with two contractions has ten AO rows
+// starting at ao_offset[i]. At values + radial_offset[i] it has six rows
+// of B grid points each. Primes denote derivatives with respect to r^2.
+//
+//   contraction 0    [ e ] [ 2e' ] [ 4e'' ]
+//   contraction 1    [ e ] [ 2e' ] [ 4e'' ]
+//
+// For one primitive and one contraction, spherical s through g and
+// Cartesian s and p save only e. Recover 2e' = -2*alpha*e and
+// 4e'' = 4*alpha^2*e. LDA gradients need no saved radial rows.
 struct ShellRadials {
     int *ao_offset, *radial_offset;
     double *values;
@@ -113,7 +128,7 @@ __attribute__((always_inline)) static inline void contract_tile(
 // AOs sorted by decreasing screening bin. A band packs consecutive output
 // rows i of D together. Its depth k counts screened partner AOs j in [0,k).
 // A tile computes six output columns (spin, i) with SIMD across points g.
-// SCF GGA and all gradient products pack 24 rows per spin in four tiles
+// SCF GGA and direct gradient products pack 24 rows per spin in four tiles
 // and reuse off-diagonal coefficients for the reflected product, swapping
 // i and j. SCF LDA and meta-GGA pack one tile per band, six RKS rows or
 // three rows per UKS spin.

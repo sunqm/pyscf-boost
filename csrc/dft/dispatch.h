@@ -56,9 +56,10 @@ using Integrate = void(
         double *totals, double *cache_v, const double *prev_wv, double *fields,
         StorePanel *store_panel, bool &imbalanced);
 
-using GradRKS = void(
-        int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
-        const double *env, const int *ao_loc, const double *dm, int rank, const double *factor,
+using GradXC = void(
+        int ns, int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm,
+        const int *ranks, const double *factors,
         int size, const double *coords, const double *weights, const int32_t *atm_idx,
         const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
@@ -72,7 +73,7 @@ BuildNativeGrid build_native_grid;
 Integrate integrate;
 StorePanel vv10_panel;
 VV10 eval_vv10;
-GradRKS grad_rks;
+GradXC grad_xc;
 }
 
 namespace dft_avx512 {
@@ -80,7 +81,7 @@ BuildNativeGrid build_native_grid;
 Integrate integrate;
 StorePanel vv10_panel;
 VV10 eval_vv10;
-GradRKS grad_rks;
+GradXC grad_xc;
 }
 
 namespace DFT_SIMD {

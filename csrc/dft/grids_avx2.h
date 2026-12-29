@@ -82,9 +82,9 @@ __attribute__((always_inline)) static inline void becke_near_products(
         for (int idx = 0; idx < n_rest; ++idx) {
             const int ia = rest[idx];
             BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec fa0 = becke_step_vec_rev(ra0, rsa0, row_sa[ia]), fa1 = becke_step_vec_rev(ra1, rsa1, row_sa[ia]);
+            BVec fa0 = becke_pair_switch_rev(ra0, rsa0, row_sa[ia]), fa1 = becke_pair_switch_rev(ra1, rsa1, row_sa[ia]);
             psa0 = complement_product(psa0, fa0); psa1 = complement_product(psa1, fa1);
-            BVec fb0 = becke_step_vec_rev(ra0, rsb0, row_sb[ia]), fb1 = becke_step_vec_rev(ra1, rsb1, row_sb[ia]);
+            BVec fb0 = becke_pair_switch_rev(ra0, rsb0, row_sb[ia]), fb1 = becke_pair_switch_rev(ra1, rsb1, row_sb[ia]);
             psb0 = complement_product(psb0, fb0); psb1 = complement_product(psb1, fb1);
             double *pi_p = p + size_t(ia)*B2;
             if (pass == 0) {

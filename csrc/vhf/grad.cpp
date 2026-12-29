@@ -45,7 +45,7 @@ RysStrides build_grad_rys(int la, int lb, int lc, int ld, const GradPair& ij,
                            v_mul(v_set1(.5), v_rcp(q)), pa, qc, pq, eri_prefactor, rys_1d);
     for (int x = 0; x < 3; ++x) {
         // Each lane can have a different C-D displacement.
-        Vec cd = ld ? simd_pack([&](int t) { return batch[t]->ab[x]; }) : v_set1(0.);
+        Vec cd = ld > 0 ? simd_pack([&](int t) { return batch[t]->ab[x]; }) : v_set1(0.);
         apply_1d_hrr(rys_1d + x*strides.axis, la+1, lb, lc+1, ld, strides, v_set1(ij.ab[x]), cd);
     }
     return strides;
@@ -105,13 +105,13 @@ static GradTerms contract_grad_factored(
             for (int l = 0; l < nd; ++l) {
                 Vec v[3];
                 for (int x = 0; x < 3; ++x) {
-                    int c = LC == 2 ? d[k][x] : (LC && k == x);
-                    v[x] = g_ab[x][c*nr + (LD && l == x)*sl];
+                    int c = LC == 2 ? d[k][x] : (LC == 1 && k == x);
+                    v[x] = g_ab[x][c*nr + (LD == 1 && l == x)*sl];
                 }
                 Vec dm_weight = dm_weights[((i*jk::ncart(LB)+j)*nc+k)*nd+l];
                 for (int x = 0; x < 3; ++x) {
-                    int c = LC == 2 ? d[k][x] : (LC && k == x);
-                    axis_weights[x][ib[x]][ia[x]][LD && l == x][c] +=
+                    int c = LC == 2 ? d[k][x] : (LC == 1 && k == x);
+                    axis_weights[x][ib[x]][ia[x]][LD == 1 && l == x][c] +=
                         dm_weight*v[(x+1)%3]*v[(x+2)%3];
                 }
             }
@@ -125,12 +125,12 @@ static GradTerms contract_grad_factored(
             const Vec* g_root = rys_1d + x*axis_stride + i*si + j*sj + k*nr + l*sl + r;
             Vec axis_weight = axis_weights[x][j][i][l][k];
             // Each axis gives the same unshifted energy. Count it once.
-            if (!x) out.energy += axis_weight*g_root[0];
+            if (x == 0) out.energy += axis_weight*g_root[0];
             out.ra[x] += axis_weight*g_root[si];
             out.rc[x] += axis_weight*g_root[nr];
-            if (i) out.da[x] -= v_set1(i)*axis_weight*g_root[-si];
-            if (j) out.db[x] -= v_set1(j)*axis_weight*g_root[-sj];
-            if (k) out.dc[x] -= v_set1(k)*axis_weight*g_root[-nr];
+            if (i > 0) out.da[x] -= v_set1(i)*axis_weight*g_root[-si];
+            if (j > 0) out.db[x] -= v_set1(j)*axis_weight*g_root[-sj];
+            if (k > 0) out.dc[x] -= v_set1(k)*axis_weight*g_root[-nr];
         }
     }
     return out;
@@ -301,7 +301,7 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
                 Vec b10 = v_set1(.5/ij.p)*(f[0] - q*scale.inv*f[1]);
                 Vec b00 = v_set1(.5)*scale.inv*f[1];
                 for (int x = 0; x < 3; ++x) {
-                    Vec wx = a.l ? dm_weights[x] : v_zero();
+                    Vec wx = a.l == 1 ? dm_weights[x] : v_zero();
                     ra[x] = pa[x]*energy - q*pq[x]*moment + wx*b10;
                     rc[x] = qc[x]*energy + p*pq[x]*moment + wx*b00;
                     da[x] = -wx*f[0];
@@ -317,15 +317,16 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
                     fac *= scale.inv;
                 }
                 Vec hp = v_set1(.5/ij.p), hq = v_set1(.5)*v_rcp(q);
+                const bool psps = lc == 1;
                 Vec y[3], dx[3], dy[3];
                 for (int i = 0; i < 3; ++i) {
-                    y[i] = lc ? qc[i] : pa[i]+v_set1(ij.ab[i]);
+                    y[i] = psps ? qc[i] : pa[i]+v_set1(ij.ab[i]);
                     dx[i] = -q*pq[i];
-                    dy[i] = lc ? p*pq[i] : dx[i];
+                    dy[i] = psps ? p*pq[i] : dx[i];
                 }
                 Vec trace = dm_weights[0]+dm_weights[4]+dm_weights[8];
-                Vec e0 = lc ? v_zero() : hp*trace;
-                Vec e1 = (lc ? v_set1(.5) : -q*hp)*trace, e2 = v_zero();
+                Vec e0 = psps ? v_zero() : hp*trace;
+                Vec e1 = (psps ? v_set1(.5) : -q*hp)*trace, e2 = v_zero();
                 for (int i = 0; i < 3; ++i) {
                     Vec u0 = v_zero(), u1 = v_zero(), v0 = v_zero(), v1 = v_zero();
                     for (int j = 0; j < 3; ++j) {
@@ -340,9 +341,9 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
                     Vec u = u0*f[0]+u1*f[1], tu = u0*f[1]+u1*f[2];
                     Vec v = v0*f[0]+v1*f[1], tv = v0*f[1]+v1*f[2];
                     da[i] = -u;
-                    (lc ? dc : db)[i] = -v;
-                    ra[i] = hp*(u-q*tu)+(lc ? v_set1(.5)*tv : hp*(v-q*tv));
-                    rc[i] = v_set1(.5)*tu+(lc ? hq*(v-p*tv) : v_set1(.5)*tv);
+                    (psps ? dc : db)[i] = -v;
+                    ra[i] = hp*(u-q*tu)+(psps ? v_set1(.5)*tv : hp*(v-q*tv));
+                    rc[i] = v_set1(.5)*tu+(psps ? hq*(v-p*tv) : v_set1(.5)*tv);
                 }
                 energy = e0*f[0]+e1*f[1]+e2*f[2];
                 Vec moment = e0*f[1]+e1*f[2]+e2*f[3];
@@ -426,9 +427,9 @@ static void contract_grad(double* grad, const GradShell* shells, const GradPair*
                                 const Vec* g_root = g_abcd[x] + r;
                                 ra[x] += axis_weights[x]*g_root[si];
                                 rc[x] += axis_weights[x]*g_root[nr];
-                                if (ia[x]) da[x] -= axis_weights[x]*v_set1(ia[x])*g_root[-si];
-                                if (ib[x]) db[x] -= axis_weights[x]*v_set1(ib[x])*g_root[-sj];
-                                if (ic[x]) dc[x] -= axis_weights[x]*v_set1(ic[x])*g_root[-nr];
+                                if (ia[x] > 0) da[x] -= axis_weights[x]*v_set1(ia[x])*g_root[-si];
+                                if (ib[x] > 0) db[x] -= axis_weights[x]*v_set1(ib[x])*g_root[-sj];
+                                if (ic[x] > 0) dc[x] -= axis_weights[x]*v_set1(ic[x])*g_root[-nr];
                             }
                         }
                     }
@@ -608,7 +609,7 @@ void build_grad_k(double* grad, const double* dm, int nspin, double k_factor,
                             * dm_product_bound < tol) continue;
                         ket_batch[batch_size++] = &kl;
                     }
-                    if (batch_size)
+                    if (batch_size > 0)
                         contract_grad(grad, shells.data(), bra_pairs.data()+first_pair, nprim,
                                       ket_batch, batch_size, dm, nao, nspin, k_factor,
                                       rys_1d, rys_1d+rys_size, op);

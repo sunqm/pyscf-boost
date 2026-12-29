@@ -13,7 +13,7 @@ void eval_ao(
         const double *xyz, const double *alpha, const double *coeff,
         int nprim, int nctr, std::vector<double> &scratch, double *rad = nullptr);
 
-// eval_ao saves one block per contraction for contract_shell_force.
+// eval_ao saves one block per contraction for contract_shell_deriv1.
 // With a single primitive the explicit s through g kernels can recover
 // both derivatives by multiplying by -2*alpha0 twice. The Cartesian
 // kernels for l >= 2 and the h/i recurrence always read all three rows.
@@ -32,7 +32,7 @@ static inline int shell_radial_size(bool cart, int l, int nprim, int nctr) {
 // and its sum in atom_f*. The caller subtracts that sum at the AO center.
 // All three angular kernels contract the Hessian with a vector directly,
 // avoiding six stored second derivatives per AO and point.
-void contract_shell_force(
+void contract_shell_deriv1(
         bool is_mgga, bool cart, int l, const double *xyz,
         const double *rad, double alpha0, int nprim, int nctr,
         const double *T, const double *H, const double *wv,

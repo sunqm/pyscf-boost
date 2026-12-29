@@ -49,3 +49,19 @@ def test_low_rank_response(xc):
         ref[ia] += 2 * np.einsum('xij,ji->x', vmat[:, p0:p1], dm[:, p0:p1])
     assert zero == 0
     np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)
+
+
+def test_fractional_occupations():
+    # Stretch H2 and partially occupy the antibonding orbital. Dropping the
+    # orbital tags selects the direct product for the same density.
+    mol = gto.M(atom='H 0 0 0; H 0 0 2', basis='cc-pvdz', verbose=0)
+    mf = scf.RHF(mol).run()
+    occ = mf.mo_occ.copy()
+    occ[:2] = 1.5, .5
+    dm = mf.make_rdm1(mo_occ=occ)
+    ni = NumInt()
+    grids = Grids(mol)
+    grids.level = 0
+    projected, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', dm)
+    direct, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', np.asarray(dm))
+    np.testing.assert_allclose(projected, direct, atol=1e-9, rtol=0)

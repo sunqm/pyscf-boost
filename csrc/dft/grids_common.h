@@ -13,14 +13,14 @@ __attribute__((always_inline)) static inline BVec becke_switch(BVec u) {
     return bmax(bset1(0.), bfnma(bset1(kSqrt0p5), u, bset1(0.5)));
 }
 
-__attribute__((always_inline)) static inline BVec becke_step_vec(
+__attribute__((always_inline)) static inline BVec becke_pair_switch(
         BVec ri, BVec rj, const PairParam &p) {
     BVec d = ri - rj;
     return becke_switch(bfma(d, bfnma(d, bset1(p.quadratic), bset1(p.linear)),
                              bset1(p.constant)));
 }
 
-__attribute__((always_inline)) static inline BVec becke_step_vec_rev(
+__attribute__((always_inline)) static inline BVec becke_pair_switch_rev(
         BVec ri, BVec rj, const PairParam &p) {
     BVec d = ri - rj;
     return becke_switch(bfms(d, bfma(d, bset1(p.quadratic), bset1(p.linear)),
@@ -29,6 +29,41 @@ __attribute__((always_inline)) static inline BVec becke_step_vec_rev(
 
 static inline BVec complement_product(BVec p, BVec f) {
     return bfnma(p, f, p);  // p * (1 - f)
+}
+
+// Initialize the selected atoms' products over two SIMD vectors of points.
+// Each unordered pair contributes f to one product and 1-f to the other.
+__attribute__((always_inline)) static inline void becke_mutual_products(
+        int n, const PairParam *pairs, const double *r, double *p,
+        const int *S, int n_near) {
+    constexpr int B2 = 2 * BLANES;
+    const BVec vone = bset1(1.0);
+    for (int t = 0; t < n_near; ++t) {
+        double *pt = p + size_t(S[t]) * B2;
+        bstore(pt, vone);
+        bstore(pt + BLANES, vone);
+    }
+    for (int t = 1; t < n_near; ++t) {
+        const int st = S[t];
+        const PairParam *row_st = pairs + size_t(st) * n;
+        const double *rt_p = r + size_t(st) * B2;
+        double *pt_p = p + size_t(st) * B2;
+        BVec rt0 = bload(rt_p), rt1 = bload(rt_p + BLANES);
+        BVec pt0 = bload(pt_p), pt1 = bload(pt_p + BLANES);
+        for (int u = 0; u < t; ++u) {
+            const int su = S[u];
+            const double *ru_p = r + size_t(su) * B2;
+            double *pu_p = p + size_t(su) * B2;
+            BVec f0 = becke_pair_switch(rt0, bload(ru_p), row_st[su]);
+            BVec f1 = becke_pair_switch(rt1, bload(ru_p + BLANES), row_st[su]);
+            pt0 *= f0;
+            pt1 *= f1;
+            bstore(pu_p,          complement_product(bload(pu_p), f0));
+            bstore(pu_p + BLANES, complement_product(bload(pu_p + BLANES), f1));
+        }
+        bstore(pt_p, pt0);
+        bstore(pt_p + BLANES, pt1);
+    }
 }
 
 // Choose one set of nearby atoms for the whole spatial panel. Their

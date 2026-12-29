@@ -29,42 +29,45 @@ static bool any_negative(const double *field) {
 // the same derivative, so grad rho = 2 (grad A)^T D A. Only tau needs
 // D applied to each derivative, with tau = sum_k (d_k A)^T D (d_k A)/2.
 // GGA stores derivatives by component, meta-GGA by AO or projected orbital.
+// orb and dm_orb hold A and D*A. For projected meta-GGA, both point to L^T A.
 template<int nc>
-static void reduce_density(int n, const double *a, int stride, const double *t,
-                           double *__restrict__ den) {
+static void reduce_density(int norb, const double *orb, int orb_stride,
+                           const double *dm_orb, double *__restrict__ density) {
     constexpr bool meta = nc == mgga_nvars;
-    const int offset = meta ? B : n * B;
-    std::fill_n(den, nc * B, 0.0);
-    for (int i = 0; i < n; ++i) {
-        const double *v = a + i * stride;
-        const double *u = t + i * (meta ? 4 * B : B);
+    const int field_stride = meta ? B : norb * B;
+    std::fill_n(density, nc * B, 0.0);
+    for (int i = 0; i < norb; ++i) {
+        const double *v = orb + i * orb_stride;
+        const double *u = dm_orb + i * (meta ? 4 * B : B);
 #pragma omp simd
         for (int g = 0; g < B; ++g) {
-            den[g] += v[g] * u[g];
+            density[g] += v[g] * u[g];
             if constexpr (nc != lda_nvars) {
-                const double x = v[offset + g], y = v[2 * offset + g], z = v[3 * offset + g];
-                den[B + g] += 2 * x * u[g];
-                den[2 * B + g] += 2 * y * u[g];
-                den[3 * B + g] += 2 * z * u[g];
+                const double x = v[field_stride + g];
+                const double y = v[2 * field_stride + g];
+                const double z = v[3 * field_stride + g];
+                density[B + g] += 2 * x * u[g];
+                density[2 * B + g] += 2 * y * u[g];
+                density[3 * B + g] += 2 * z * u[g];
                 if constexpr (meta)
-                    den[4 * B + g] += 0.5 * (x * u[B + g] + y * u[2 * B + g] + z * u[3 * B + g]);
+                    density[4 * B + g] += 0.5 * (x * u[B + g] + y * u[2 * B + g] + z * u[3 * B + g]);
             }
         }
     }
 }
 
-// Return D A in packed AO order, with m contiguous doubles per output AO.
+// Return D*A in packed AO order, with m contiguous doubles per output AO.
 // Unlike a scalar density, a center derivative needs the product on every
 // AO separately. Use the SCF GGA packing rules for all three XC families
 // so the diagonal block has full weight and off-diagonal bands contribute
 // in both directions. The shared band has to use one precision throughout.
 template<int m>
-static void response_product(int n, int nao, int bins, const DensityScreen &screen,
-                             const int *index, const uint8_t *labels,
-                             const AONorm *norms, double limit, bool retry,
-                             const double *ao, const float *ao32, double *tile, float *tile32,
-                             int rank, double *orb, double *out) {
-    if (rank) {
+static void apply_density_matrix(int n, int nao, int bins, const DensityScreen &screen, int spin,
+                                 const int *index, const uint8_t *labels,
+                                 const AONorm *norms, double limit, bool retry,
+                                 const double *ao, const float *ao32, double *tile, float *tile32,
+                                 int rank, double *orb, double *out) {
+    if (rank > 0) {
         // tile holds L^T restricted to active AOs. Keep orb = L^T A for
         // the meta-GGA density reduction and form L orb for center derivatives.
         // The second GGA product reuses tile and overwrites orb.
@@ -78,9 +81,10 @@ static void response_product(int n, int nao, int bins, const DensityScreen &scre
         return;
     }
 
+    const double *dm = screen.dm.get() + size_t(spin) * nao * nao;
     const double *threshold = screen.threshold;
     if (retry) {
-        static constexpr double no_trim[511] = {};
+        static constexpr double no_trim[pair_bins_size] = {};
         threshold = no_trim;
         bins = 0;
         norms = nullptr;
@@ -89,7 +93,7 @@ static void response_product(int n, int nao, int bins, const DensityScreen &scre
     for (int i = 0; i < n; i += density_band) {
         const int width = std::min(n - i, density_band);
         const int before = shrink_limit(labels, bins, i, end);
-        if (!before) {
+        if (before == 0) {
             std::fill_n(out + i * m, (n - i) * m, 0.0);
             break;
         }
@@ -97,7 +101,7 @@ static void response_product(int n, int nao, int bins, const DensityScreen &scre
         if (ld < i) ld = padded_d(ld);
         auto apply = [&](auto *block, const auto *fields) {
             const int k = pack_density_band(i, width, ld, end, before, gga_nvars, 1,
-                                            nao, bins, threshold, index, labels, screen.dm.get(), block);
+                                            nao, bins, threshold, index, labels, dm, block);
             std::fill(block + width * ld, block + padded_d(width) * ld, 0);
             symmetric_product<m>(i, width, k, ld, bins, labels, fields, block, out);
         };
@@ -111,15 +115,6 @@ static void response_product(int n, int nao, int bins, const DensityScreen &scre
     }
 }
 
-// For mu = (r_i - r_j) / R, r_i is the point-to-atom distance and
-// R = |R_i - R_j|. Store the factors needed to differentiate the radius
-// adjustment mu + a_ij (1 - mu^2) and the denominator R for every point.
-struct BeckePairGeom {
-    double inv_R;
-    double two_a_inv_R;
-    double rx_R3, ry_R3, rz_R3;
-};
-
 static inline BVec bmask_div_gt(BVec num, BVec den, BVec cut) {
 #ifdef __AVX512F__
     return _mm512_maskz_div_pd(_mm512_cmp_pd_mask(den, cut, _CMP_GT_OQ), num, den);
@@ -127,34 +122,6 @@ static inline BVec bmask_div_gt(BVec num, BVec den, BVec cut) {
     BVec m = _mm256_cmp_pd(den, cut, _CMP_GT_OQ);
     return _mm256_and_pd(m, _mm256_div_pd(num, _mm256_max_pd(den, cut)));
 #endif
-}
-
-static inline void accumulate_atom_force(
-        int atom, const double *bx, const double *by, const double *bz,
-        const double *atoms, const double *r, const double *wa, double *grad_a,
-        double *gf_x, double *gf_y, double *gf_z) {
-    const BVec ax = bset1(atoms[3 * atom]);
-    const BVec ay = bset1(atoms[3 * atom + 1]);
-    const BVec az = bset1(atoms[3 * atom + 2]);
-    // wa is minus the radial derivative. The grid and atom move in
-    // opposite directions relative to one another. Suppress the undefined
-    // unit vector for coincident points (within 1e-14 Bohr).
-    const BVec vcut = bset1(1e-14);
-    BVec vg_x = bset1(0.0), vg_y = bset1(0.0), vg_z = bset1(0.0);
-    for (int k = 0; k < B; k += BLANES) {
-        BVec dx = ax - bload(bx + k);
-        BVec dy = ay - bload(by + k);
-        BVec dz = az - bload(bz + k);
-        BVec w_inv = bmask_div_gt(bload(wa + k), bload(r + k), vcut);
-        BVec fx = dx * w_inv, fy = dy * w_inv, fz = dz * w_inv;
-        vg_x += fx; vg_y += fy; vg_z += fz;
-        bstore(gf_x + k, bload(gf_x + k) + fx);
-        bstore(gf_y + k, bload(gf_y + k) + fy);
-        bstore(gf_z + k, bload(gf_z + k) + fz);
-    }
-    grad_a[0] -= hsum(vg_x);
-    grad_a[1] -= hsum(vg_y);
-    grad_a[2] -= hsum(vg_z);
 }
 
 // Per-worker scratch for the Becke products and their derivatives.
@@ -171,26 +138,51 @@ struct BeckeResponse {
         : natm(n), n_pad(padded), work(size_t(3) * n * B + 8), d2_vec(padded),
           tag(n), need_owner(n), active_atm(n), active_list(n), rest(n) {}
 
-    void accumulate(int len, const double *points, const int32_t *own, const double *e_g,
+    static void accumulate_radial_deriv1(
+            int atom, const double *bx, const double *by, const double *bz,
+            const double *atoms, const double *r, const double *wa, double *grad_a,
+            double *gf_x, double *gf_y, double *gf_z) {
+        const BVec ax = bset1(atoms[3 * atom]);
+        const BVec ay = bset1(atoms[3 * atom + 1]);
+        const BVec az = bset1(atoms[3 * atom + 2]);
+        // wa is minus the radial derivative. The grid and atom move in
+        // opposite directions relative to one another. Suppress the undefined
+        // unit vector for coincident points (within 1e-14 Bohr).
+        const BVec vcut = bset1(1e-14);
+        BVec vg_x = bset1(0.0), vg_y = bset1(0.0), vg_z = bset1(0.0);
+        for (int k = 0; k < B; k += BLANES) {
+            BVec dx = ax - bload(bx + k);
+            BVec dy = ay - bload(by + k);
+            BVec dz = az - bload(bz + k);
+            BVec w_inv = bmask_div_gt(bload(wa + k), bload(r + k), vcut);
+            BVec fx = dx * w_inv, fy = dy * w_inv, fz = dz * w_inv;
+            vg_x += fx; vg_y += fy; vg_z += fz;
+            bstore(gf_x + k, bload(gf_x + k) + fx);
+            bstore(gf_y + k, bload(gf_y + k) + fy);
+            bstore(gf_z + k, bload(gf_z + k) + fz);
+        }
+        grad_a[0] -= hsum(vg_x);
+        grad_a[1] -= hsum(vg_y);
+        grad_a[2] -= hsum(vg_z);
+    }
+
+    void accumulate(int npoints, const double *points, const int32_t *own, const double *e_g,
                     const double *atoms, const double *atoms_soa, const PairParam *pairs,
-                    const BeckePairGeom *geom, double *grad_loc,
-                    double *gf_x, double *gf_y, double *gf_z);
+                    double *grad_loc, double *gf_x, double *gf_y, double *gf_z);
 };
 
 // The point's weight already includes its owner's share P_o / sum_i P_i.
 // Contract e_g = rho_g * exc_g * w_g with d log(P_o / sum_i P_i) directly.
 // This avoids storing a derivative for every atom pair and point.
 void BeckeResponse::accumulate(
-        int len, const double *points, const int32_t *own, const double *e_g,
+        int npoints, const double *points, const int32_t *own, const double *e_g,
         const double *atoms, const double *atoms_soa, const PairParam *pairs,
-        const BeckePairGeom *geom, double *grad_loc, double *gf_x, double *gf_y, double *gf_z) {
+        double *grad_loc, double *gf_x, double *gf_y, double *gf_z) {
     if (natm <= 1) return;
     double sum_e = 0.0;
-    for (int g = 0; g < len; ++g) sum_e += std::abs(e_g[g]);
-    // Screen the sum of absolute point energies here and the sum of
-    // absolute log-product coefficients below (1e-15). Both tests are
-    // empirical energy scales in Hartree. Switch derivatives can amplify
-    // small coefficients, so accuracy is checked on the final gradient.
+    for (int g = 0; g < npoints; ++g) sum_e += std::abs(e_g[g]);
+    // Skip the whole panel when its absolute point energies sum to at
+    // most 1e-13 Hartree. The reverse pass screens individual atoms below.
     if (sum_e <= 1e-13) return;
     double *r_buf = align64(work.data());
     double *p_buf = r_buf + size_t(natm) * B;
@@ -210,100 +202,66 @@ void BeckeResponse::accumulate(
         }
     }
 
-    // For small systems a single pass over unordered pairs avoids the
-    // setup of choosing nearby atoms. Each switch gives both f and 1-f.
+    // Form the mutual products of up to six nearby atoms. If there are
+    // other atoms, complete these six products to bound the denominator.
     const BVec vone = bset1(1.0);
     const BVec vzero = bset1(0.0);
-    if (natm <= 16) {
-        std::fill_n(p_buf, size_t(natm) * B, 1.0);
-        for (int i = 1; i < natm; ++i) {
-            const double *ri = r_buf + i * B;
-            double *pi = p_buf + i * B;
-            for (int j = 0; j < i; ++j) {
-                const double *rj = r_buf + j * B;
-                double *pj = p_buf + j * B;
-                const PairParam &pair = pairs[i * natm + j];
-#pragma GCC unroll 4
-                for (int k = 0; k < B; k += BLANES) {
-                    const BVec f = becke_step_vec(bload(ri + k), bload(rj + k), pair);
-                    bstore(pi + k, bload(pi + k) * f);
-                    bstore(pj + k, complement_product(bload(pj + k), f));
-                }
-            }
-        }
-    } else {
-        // The six completed products give a lower bound on the denominator.
-        // Every remaining switch is in [0,1], so a partial product bounds
-        // its final value from above. Drop a row only if every lane's share
-        // is thus at most 1e-18. Always keep owners for the numerator.
-        // Even a dropped row's atom remains a partner in surviving products.
-        constexpr int K = becke_near;
-        constexpr int B2 = 2 * BLANES;
-        const int n_rest = natm - K;
-        // The two short buffers fit in the space used later for adjoints.
-        static_assert(2 * B2 <= B);
-        double *r2_buf = c_buf, *p2_buf = c_buf + size_t(natm) * B2;
-        select_becke_atoms(natm, n_pad, len, bx, by, bz, atoms_x, atoms_y, atoms_z,
+    const int n_near = std::min(natm, becke_near);
+    const int n_rest = natm - n_near;
+    if (n_rest > 0) {
+        select_becke_atoms(natm, n_pad, npoints, bx, by, bz, atoms_x, atoms_y, atoms_z,
                            d2_vec.data(), tag.data(), S, rest.data(), prev_center, reuse, first);
         first = false;
-        std::fill_n(p_buf, size_t(natm) * B, 0.0);
-        for (int s_off = 0; s_off < len; s_off += B2) {
-            const int ms = std::min(B2, len - s_off);
-            for (int i = 0; i < natm; ++i) {
-                bstore(r2_buf + size_t(i) * B2, bload(r_buf + size_t(i) * B + s_off));
-                bstore(r2_buf + size_t(i) * B2 + BLANES, bload(r_buf + size_t(i) * B + s_off + BLANES));
-            }
-            for (int t = 0; t < K; ++t) {
-                double *pt = p2_buf + size_t(S[t]) * B2;
-                bstore(pt, vone);
-                bstore(pt + BLANES, vone);
-            }
-            for (int a = 1; a < K; ++a) {
-                const int ia = S[a];
-                const PairParam *pa_row = pairs + size_t(ia) * natm;
-                BVec ra0 = bload(r2_buf + size_t(ia) * B2), ra1 = bload(r2_buf + size_t(ia) * B2 + BLANES);
-                BVec pa0 = bload(p2_buf + size_t(ia) * B2), pa1 = bload(p2_buf + size_t(ia) * B2 + BLANES);
-                for (int b = 0; b < a; ++b) {
-                    const int ib = S[b];
-                    double *pb_p = p2_buf + size_t(ib) * B2;
-                    BVec f0 = becke_step_vec(ra0, bload(r2_buf + size_t(ib) * B2), pa_row[ib]);
-                    BVec f1 = becke_step_vec(ra1, bload(r2_buf + size_t(ib) * B2 + BLANES), pa_row[ib]);
-                    pa0 *= f0; pa1 *= f1;
-                    bstore(pb_p, complement_product(bload(pb_p), f0));
-                    bstore(pb_p + BLANES, complement_product(bload(pb_p + BLANES), f1));
-                }
-                bstore(p2_buf + size_t(ia) * B2, pa0);
-                bstore(p2_buf + size_t(ia) * B2 + BLANES, pa1);
-            }
+    } else {
+        for (int t = 0; t < n_near; ++t) S[t] = t;
+    }
+
+    // The two short buffers fit in the space used later for adjoints.
+    constexpr int block_size = 2 * BLANES;
+    static_assert(2 * block_size <= B);
+    double *r2_buf = c_buf, *p2_buf = c_buf + size_t(natm) * block_size;
+    std::fill_n(p_buf, size_t(natm) * B, 0.0);
+    for (int g0 = 0; g0 < npoints; g0 += block_size) {
+        const int nvalid = std::min(block_size, npoints - g0);
+        for (int i = 0; i < natm; ++i) {
+            bstore(r2_buf + size_t(i) * block_size, bload(r_buf + size_t(i) * B + g0));
+            bstore(r2_buf + size_t(i) * block_size + BLANES, bload(r_buf + size_t(i) * B + g0 + BLANES));
+        }
+        becke_mutual_products(natm, pairs, r2_buf, p2_buf, S, n_near);
+        if (n_rest > 0) {
             BVec vsig0, vsig1;
             becke_near_products(natm, pairs, r2_buf, p2_buf, S, rest.data(), n_rest, vsig0, vsig1);
 
-            for (int t = 0; t < K; ++t) {
-                const int ia = S[t];
-                bstore(p_buf + size_t(ia) * B + s_off, bload(p2_buf + size_t(ia) * B2));
-                bstore(p_buf + size_t(ia) * B + s_off + BLANES, bload(p2_buf + size_t(ia) * B2 + BLANES));
-            }
-            for (int k = 0; k < ms; ++k) need_owner[own[s_off + k]] = 1;
+            // Each missing switch is in [0,1], so the partial product bounds
+            // the final value from above. Keep owners for the numerator and
+            // retain every atom as a partner in surviving products.
+            for (int k = 0; k < nvalid; ++k) need_owner[own[g0 + k]] = 1;
             const BVec vtol0 = vsig0 * bset1(1e-18);
             const BVec vtol1 = vsig1 * bset1(1e-18);
             // Complete surviving products against all other remaining atoms.
             for (int a = 0; a < n_rest; ++a) {
                 const int ia = rest[a];
-                BVec pa0 = bload(p2_buf + size_t(ia) * B2);
-                BVec pa1 = bload(p2_buf + size_t(ia) * B2 + BLANES);
+                BVec pa0 = bload(p2_buf + size_t(ia) * block_size);
+                BVec pa1 = bload(p2_buf + size_t(ia) * block_size + BLANES);
                 if (!need_owner[ia] && !bvec2_any_gt(pa0, pa1, vtol0, vtol1)) continue;
                 const PairParam *pa_row = pairs + size_t(ia) * natm;
-                BVec ra0 = bload(r2_buf + size_t(ia) * B2), ra1 = bload(r2_buf + size_t(ia) * B2 + BLANES);
+                BVec ra0 = bload(r2_buf + size_t(ia) * block_size);
+                BVec ra1 = bload(r2_buf + size_t(ia) * block_size + BLANES);
                 for (int idx = 0; idx < n_rest; ++idx) {
                     const int ib = rest[idx];
                     if (ib == ia) continue;
-                    pa0 *= becke_step_vec(ra0, bload(r2_buf + size_t(ib) * B2), pa_row[ib]);
-                    pa1 *= becke_step_vec(ra1, bload(r2_buf + size_t(ib) * B2 + BLANES), pa_row[ib]);
+                    pa0 *= becke_pair_switch(ra0, bload(r2_buf + size_t(ib) * block_size), pa_row[ib]);
+                    pa1 *= becke_pair_switch(ra1, bload(r2_buf + size_t(ib) * block_size + BLANES), pa_row[ib]);
                 }
-                bstore(p_buf + size_t(ia) * B + s_off, pa0);
-                bstore(p_buf + size_t(ia) * B + s_off + BLANES, pa1);
+                bstore(p_buf + size_t(ia) * B + g0, pa0);
+                bstore(p_buf + size_t(ia) * B + g0 + BLANES, pa1);
             }
-            for (int k = 0; k < ms; ++k) need_owner[own[s_off + k]] = 0;
+            for (int k = 0; k < nvalid; ++k) need_owner[own[g0 + k]] = 0;
+        }
+        for (int t = 0; t < n_near; ++t) {
+            const int ia = S[t];
+            bstore(p_buf + size_t(ia) * B + g0, bload(p2_buf + size_t(ia) * block_size));
+            bstore(p_buf + size_t(ia) * B + g0 + BLANES, bload(p2_buf + size_t(ia) * block_size + BLANES));
         }
     }
 
@@ -317,7 +275,7 @@ void BeckeResponse::accumulate(
             bstore(sigma + k, bload(sigma + k) + bload(pi + k));
     }
     alignas(64) double e_inv_sig[B] = {};
-    for (int g = 0; g < len; ++g)
+    for (int g = 0; g < npoints; ++g)
         if (sigma[g] > 1e-14) e_inv_sig[g] = e_g[g] / sigma[g];
 
     for (int i = 0; i < natm; ++i) {
@@ -328,11 +286,17 @@ void BeckeResponse::accumulate(
     }
     // Subtract before scaling so nearly equal owner and total products
     // do not incur independent rounding from multiplication by e_g / sigma.
-    for (int g = 0; g < len; ++g) {
+    for (int g = 0; g < npoints; ++g) {
         const int o = own[g];
         c_buf[size_t(o) * B + g] = e_inv_sig[g] * (sigma[g] - p_buf[size_t(o) * B + g]);
     }
 
+    // Select the reverse-pass rows from all atoms, independently of the
+    // six nearby atoms used to screen the forward products. Use sum_g |c_i(g)|
+    // so opposite signs cannot cancel when deciding whether to skip the
+    // entire row. Padded points have zero coefficients through e_inv_sig.
+    // Both energy cutoffs (1e-13 and 1e-15 Hartree) are empirical. The
+    // factor df/f can amplify small coefficients, so check the final gradient.
     int n_active = 0;
     for (int i = 0; i < natm; ++i) {
         const double *ci = c_buf + size_t(i) * B;
@@ -342,11 +306,11 @@ void BeckeResponse::accumulate(
         active_atm[i] = sum_c > 1e-15;
         if (active_atm[i]) active_list[n_active++] = i;
     }
-    if (!n_active) return;
+    if (n_active == 0) return;
 
     // With f the switch for i and 1-f for j, each unordered pair gives
-    // fij = d(f)/d(mu) * (c_i/f - c_j/(1-f)). Omit an inactive atom's
-    // coefficient, but keep its distance derivative if its partner is active.
+    // fij = d(f)/d(mu) * (c_i/f - c_j/(1-f)). For inactive j, drop only
+    // the c_j term. Moving j still changes r_j and R_ij in the c_i term.
     // The 1e-14 switch cutoff excludes saturated endpoints from each division.
     //
     // Split d(mu) into d(r_i-r_j)/R and (r_i-r_j) d(1/R). Reuse the
@@ -359,12 +323,13 @@ void BeckeResponse::accumulate(
     const BVec v13p5 = bset1(13.5);
     const BVec vcut14 = bset1(1e-14);
 
+    // Visit each pair with at least one active atom once. Only pairs with
+    // two active atoms can appear in both orders.
     for (int ai = 0; ai < n_active; ++ai) {
         const int i = active_list[ai];
         const double *ri = r_buf + size_t(i) * B;
         const double *ci = c_buf + size_t(i) * B;
         const PairParam *prow = pairs + size_t(i) * natm;
-        const BeckePairGeom *grow = geom + size_t(i) * natm;
         double gi_x = 0.0, gi_y = 0.0, gi_z = 0.0;
         double *wi = w_buf + size_t(i) * B;
 
@@ -376,9 +341,11 @@ void BeckeResponse::accumulate(
             const double *cj = c_buf + size_t(j) * B;
             double *wj = w_buf + size_t(j) * B;
             const PairParam &pp = prow[j];
-            const BeckePairGeom &gg = grow[j];
+            // PairParam stores linear = 1/(sqrt(2) R) and constant = a_ij/sqrt(2).
+            const double inv_R = std::sqrt(2.0) * pp.linear;
+            const double two_a_inv_R = 4.0 * pp.constant * pp.linear;
             const BVec vlin = bset1(pp.linear), vquad = bset1(pp.quadratic), vconst = bset1(pp.constant);
-            const BVec vinv_R = bset1(gg.inv_R), vtwo_a = bset1(gg.two_a_inv_R);
+            const BVec vinv_R = bset1(inv_R), vtwo_a = bset1(two_a_inv_R);
             BVec vfdr = vzero;
 #pragma GCC unroll 4
             for (int k = 0; k < B; k += BLANES) {
@@ -403,10 +370,10 @@ void BeckeResponse::accumulate(
                 bstore(wi + k, bload(wi + k) - fr);
                 bstore(wj + k, bload(wj + k) + fr);
             }
-            const double s_fdr = hsum(vfdr);
-            const double dtx = s_fdr * gg.rx_R3;
-            const double dty = s_fdr * gg.ry_R3;
-            const double dtz = s_fdr * gg.rz_R3;
+            const double scale = hsum(vfdr) * (inv_R * inv_R * inv_R);
+            const double dtx = scale * (atoms[3 * i] - atoms[3 * j]);
+            const double dty = scale * (atoms[3 * i + 1] - atoms[3 * j + 1]);
+            const double dtz = scale * (atoms[3 * i + 2] - atoms[3 * j + 2]);
             gi_x -= dtx; gi_y -= dty; gi_z -= dtz;
             grad_loc[3 * j] += dtx;
             grad_loc[3 * j + 1] += dty;
@@ -418,21 +385,88 @@ void BeckeResponse::accumulate(
     }
 
     for (int a = 0; a < natm; ++a) {
-        accumulate_atom_force(a, bx, by, bz, atoms, r_buf + size_t(a) * B, w_buf + size_t(a) * B,
-                              grad_loc + 3 * a, gf_x, gf_y, gf_z);
+        accumulate_radial_deriv1(a, bx, by, bz, atoms, r_buf + size_t(a) * B,
+                                 w_buf + size_t(a) * B, grad_loc + 3 * a, gf_x, gf_y, gf_z);
     }
+}
+
+// LDA only needs the AO first derivatives already stored by eval_panel.
+static void contract_lda_deriv1(
+        int n, const int *ao_index, const int *ao_atom,
+        const double *ao, const double *T, const double *wv,
+        double *grad_loc, double *grid_fx, double *grid_fy, double *grid_fz) {
+    const size_t stride = size_t(n) * B;
+    for (int i = 0; i < n; ++i) {
+        const int ia = ao_atom[ao_index[i]];
+        const double *ti = T + size_t(i) * B;
+        const double *dx = ao + stride + size_t(i) * B;
+        const double *dy = ao + 2 * stride + size_t(i) * B;
+        const double *dz = ao + 3 * stride + size_t(i) * B;
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+#pragma omp simd reduction(+:sx, sy, sz)
+        for (int g = 0; g < B; ++g) {
+            const double wt = 2.0 * wv[g] * ti[g];
+            const double fx = wt * dx[g];
+            const double fy = wt * dy[g];
+            const double fz = wt * dz[g];
+            sx += fx; sy += fy; sz += fz;
+            grid_fx[g] += fx; grid_fy[g] += fy; grid_fz[g] += fz;
+        }
+        grad_loc[3 * ia + 0] -= sx;
+        grad_loc[3 * ia + 1] -= sy;
+        grad_loc[3 * ia + 2] -= sz;
+    }
+}
+
+// GGA and meta-GGA share the shell traversal. Only GGA needs H.
+static void contract_gga_deriv1(
+        bool meta, bool cart, int nshell, const int *active_shells,
+        const int *atm, const int *bas, const double *env, const double *points,
+        const ShellRadials &saved, const double *T, const double *H, const double *wv,
+        double *grad_loc, double *grid_fx, double *grid_fy, double *grid_fz,
+        vector<double> &shell_scratch) {
+    alignas(64) double xyz[4 * B];
+    const int t_fields = meta ? 4 * B : B;
+    int last_atom = -1;
+    double afx = 0.0, afy = 0.0, afz = 0.0;
+    for (int i = 0; i < nshell; ++i) {
+        const int sh = active_shells[i];
+        const int *basis = bas + 8 * sh;
+        const int atom = basis[0], l = basis[1];
+        const int nprim = basis[2], nctr = basis[3];
+        if (atom != last_atom) {
+            if (last_atom >= 0) {
+                grad_loc[3 * last_atom + 0] -= afx;
+                grad_loc[3 * last_atom + 1] -= afy;
+                grad_loc[3 * last_atom + 2] -= afz;
+                afx = afy = afz = 0.0;
+            }
+            last_atom = atom;
+            relative_coords(points, env + atm[6 * atom + 1], xyz);
+        }
+        const int ao_off = saved.ao_offset[i];
+        contract_shell_deriv1(
+            meta, cart, l, xyz, saved.values + saved.radial_offset[i], env[basis[5]],
+            nprim, nctr, T + size_t(ao_off) * t_fields,
+            meta ? nullptr : H + size_t(ao_off) * B, wv,
+            afx, afy, afz, grid_fx, grid_fy, grid_fz, shell_scratch);
+    }
+    grad_loc[3 * last_atom + 0] -= afx;
+    grad_loc[3 * last_atom + 1] -= afy;
+    grad_loc[3 * last_atom + 2] -= afz;
 }
 
 } // namespace
 
-// Fixed-D derivative of the semilocal RKS energy, in Hartree/Bohr.
+// Fixed-D derivative of the semilocal RKS or UKS energy, in Hartree/Bohr.
 // grad_out[atom][xyz] includes both AO factors, grid motion and the
 // partition response. Exact exchange and nonlocal correlation are separate.
 // coords[panel][xyz][point] has B lanes even in the last panel. Only
 // the first size points have weights and owners in the compact grid order.
-void grad_rks(
-        int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
-        const double *env, const int *ao_loc, const double *dm, int rank, const double *factor,
+void grad_xc(
+        int ns, int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm,
+        const int *ranks, const double *factors,
         int size, const double *coords, const double *weights, const int32_t *atm_idx,
         const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
@@ -445,7 +479,6 @@ void grad_rks(
     const int nao = ao_loc[nbas];
     const bool is_lda = nc == lda_nvars;
 
-    vector<BeckePairGeom> pair_geom(size_t(natm) * natm);
     vector<PairParam> pairs(size_t(natm) * natm);
     for (int i = 0; i < natm; ++i) {
         for (int j = 0; j < natm; ++j) {
@@ -455,11 +488,7 @@ void grad_rks(
             const double dz = atoms[3 * i + 2] - atoms[3 * j + 2];
             const double r2 = dx * dx + dy * dy + dz * dz;
             const double inv_R = 1.0 / std::sqrt(r2);
-            const double inv_R3 = inv_R / r2;
             const double aij = adjust[size_t(i) * natm + j];
-            pair_geom[size_t(i) * natm + j] = {
-                inv_R, 2.0 * aij * inv_R, dx * inv_R3, dy * inv_R3, dz * inv_R3
-            };
             const double vd = kSqrt0p5 * inv_R;
             const double ai = kSqrt0p5 * aij;
             pairs[size_t(i) * natm + j] = {vd, 2.0 * ai * vd * vd, ai};
@@ -477,7 +506,9 @@ void grad_rks(
     }
 
     bool imbalanced;
-    const DensityScreen screen(1, nbas, bas, ao_loc, dm, overlap, bins, grid_cutoff, cutoff, imbalanced);
+    const DensityScreen screen(ns, nbas, bas, ao_loc, dm, overlap, bins, grid_cutoff, cutoff, imbalanced);
+    // Unlike the SCF scalar reductions, each spin needs a full symmetric
+    // product for the center derivatives. Its band width is independent of ns.
     const int fp32_min_n = is_lda ? 8 * lanes : 4 * lanes;
     // Empirical rounding allowances for T and the weighted GGA product H.
     // Dividing by FP32 unit roundoff 2^-24 converts each to a scale for
@@ -526,6 +557,7 @@ void grad_rks(
     if (max_width == 0) return;
     const bool mixed = !imbalanced && max_width >= fp32_min_n;
 
+    const int max_rank = *std::max_element(ranks, ranks + ns);
     const int nthreads = omp_get_max_threads();
     vector<double> thread_grads(size_t(nthreads) * natm * 3, 0.0);
 
@@ -548,14 +580,18 @@ void grad_rks(
 
         const int t_fields = (nc == mgga_nvars) ? 4 * B : B;
         const size_t t_size = size_t(padded_d(max_width)) * t_fields;
-        const size_t orb_size = factor ? padded_d(rank) * t_fields : 0;
+        const size_t orb_size = size_t(padded_d(max_rank)) * t_fields;
         const size_t h_size = nc == gga_nvars ? t_size : 0;
-        vector<double> t_buf(t_size + orb_size + h_size + 8);
-        double *T = align64(t_buf.data());
-        double *orb = T + t_size;
+        vector<double> t_buf(ns * t_size + orb_size + h_size + 8);
+        // Keep both spins' D*A through XC evaluation. The projection
+        // intermediate and the weighted GGA product are used one spin at a time.
+        double *products = align64(t_buf.data());
+        double *orb = products + ns * t_size;
         double *H = orb + orb_size;
-        const int tile_rows = factor ? std::max(density_band, padded_d(rank)) : density_band;
-        vector<double> tile_buf(size_t(tile_rows) * padded_d(max_width));
+        // Only GGA needs the packed factors again after XC evaluation.
+        const size_t tile_size = size_t(std::max(density_band, padded_d(max_rank))) * padded_d(max_width);
+        const size_t tile_stride = nc == gga_nvars && max_rank > 0 ? tile_size : 0;
+        vector<double> tile_buf(tile_size + (ns - 1) * tile_stride);
 
         const size_t ao32_size = size_t(max_width) * (nc == mgga_nvars ? float_stride : B);
         const size_t tile32_size = size_t(density_band) * padded_d(max_width);
@@ -568,46 +604,43 @@ void grad_rks(
 #pragma omp for schedule(dynamic, 16)
         for (int panel = 0; panel < nb; ++panel) {
             const int n = widths[panel];
-            if (!n) continue;
+            if (n == 0) continue;
 
-            // Python supplies factor = L^T only when L L^T reproduces D
-            // to within 1e-14 in every entry.
+            // For tagged densities Python supplies sqrt(occ) * C_occ^T
+            // per spin. Rank zero selects the direct product.
             // Projection takes 2*n*rank multiply-adds per point and field.
             // The measured crossover allows for screening in the direct
             // product. Using 2*rank slowed vitamin C with WB97M-V.
             //
             // First matching condition                   Product for this panel
-            // factor && n > 3*rank                       FP64 projection
+            // rank > 0 && n > 3*rank                     FP64 projection
             // imbalanced || n < fp32_min_n               direct FP64
             // otherwise                                  direct, FP32 if split_depth == 0
             //
             // The width cutoffs amortize conversion and norm setup. Even
             // on eligible panels the precision decision is per band.
-            const bool project = factor && 3 * rank < n;
-            const bool use_fp32_panel = !project && mixed && (n >= fp32_min_n);
+            int rank[2] = {};
+            bool direct = false;
+            for (int s = 0; s < ns; ++s) {
+                if (3 * ranks[s] < n) rank[s] = ranks[s];
+                if (rank[s] == 0) direct = true;
+            }
+            const bool use_fp32_panel = direct && mixed && n >= fp32_min_n;
             const int nshell = eval_panel(
                 panel, cart, nbas, atm, bas, env, ao_loc, coords, mask, lowest.data(),
                 active_shells.data(), ao_index.data(), ao_bins.data(), ao,
                 use_fp32_panel ? ao32 : nullptr, shell_scratch, nc, &saved);
 
-            const int len = std::min(B, size - panel * B);
-            alignas(64) double den[5 * B], wv[5 * B] = {}, exc[B];
+            const int npoints = std::min(B, size - panel * B);
+            alignas(64) double density[10 * B], weights_xc[10 * B] = {}, exc[B];
 
             const AONorm *norms = nullptr;
             double limit_t = 0.0;
-            if (project) {
-                // Pack once, also for the second (weighted) GGA product.
-                const int ld = padded_d(n);
-                for (int i = 0; i < rank; ++i) {
-                    const double *row = factor + size_t(i) * nao;
-                    for (int j = 0; j < n; ++j)
-                        tile_buf[i * ld + j] = row[ao_index[j]];
-                }
-            } else if (use_fp32_panel) {
+            if (use_fp32_panel) {
                 auto record = reinterpret_cast<AONorm *>(stats) + offsets[panel];
                 norms = panel_norms(record, n, ao, nc);
                 double w2 = 0.0;
-                for (int g = 0; g < len; ++g) {
+                for (int g = 0; g < npoints; ++g) {
                     const double wg = weights[size_t(panel) * B + g];
                     w2 += wg * wg;
                 }
@@ -618,69 +651,78 @@ void grad_rks(
                 limit_t = fp_scale_t * fp_scale_t / (std::max(1.0, double(nb) * w2) * nbands);
             }
 
-            auto multiply = [&](double *out, int bins, double limit, bool retry = false) {
-                auto product = nc == mgga_nvars ? response_product<4 * B> : response_product<B>;
-                product(n, nao, bins, screen, ao_index.data(), ao_bins.data(),
+            auto multiply = [&](int s, double *out, int bins, double limit, bool retry = false) {
+                auto product = nc == mgga_nvars ? apply_density_matrix<4 * B>
+                                                : apply_density_matrix<B>;
+                product(n, nao, bins, screen, s, ao_index.data(), ao_bins.data(),
                         norms, limit, retry, ao, ao32,
-                        tile_buf.data(), tile32, project ? rank : 0, orb, out);
+                        tile_buf.data() + s * tile_stride, tile32, rank[s], orb, out);
             };
 
-            // Screening or FP32 can make rho or tau negative in a tail.
-            // Retry the direct T product once in FP64 without panel pair
-            // cutoffs or coefficient trimming. The active shells and the
-            // globally screened D stay fixed. Projection already uses FP64.
-            for (int pass = 0; pass < 2; ++pass) {
-                multiply(T, screen.dbins, limit_t, pass);
-                if (project && nc == mgga_nvars) {
-                    // Projected rho and tau are sums of squares.
-                    reduce_density<mgga_nvars>(rank, orb, 4 * B, orb, den);
-                } else if (nc == mgga_nvars) {
-                    reduce_density<mgga_nvars>(n, ao, mgga_ao_stride, T, den);
-                } else if (nc == gga_nvars) {
-                    reduce_density<gga_nvars>(n, ao, B, T, den);
-                } else {
-                    reduce_density<lda_nvars>(n, ao, B, T, den);
+            for (int s = 0; s < ns; ++s) {
+                double *T = products + s * t_size;
+                double *den = density + s * nc * B;
+                double *tile = tile_buf.data() + s * tile_stride;
+                if (rank[s] > 0) {
+                    // Beta follows all supplied alpha rows, even on panels
+                    // where alpha uses the direct product.
+                    const int offset = s == 0 ? 0 : ranks[0];
+                    // Pack once, also for the second (weighted) GGA product.
+                    const int ld = padded_d(n);
+                    for (int i = 0; i < rank[s]; ++i) {
+                        const double *row = factors + size_t(offset + i) * nao;
+                        for (int j = 0; j < n; ++j)
+                            tile[i * ld + j] = row[ao_index[j]];
+                    }
                 }
-                if (pass || project) break;
-                if (!any_negative(den) && (nc != mgga_nvars || !any_negative(den + 4 * B))) break;
+
+                // Screening or FP32 can make rho or tau negative in a tail.
+                // Retry the direct T product once in FP64 without panel pair
+                // cutoffs or coefficient trimming. The active shells and the
+                // globally screened D stay fixed. Projection already uses FP64.
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool retry = pass > 0;
+                    multiply(s, T, screen.dbins, limit_t, retry);
+                    if (rank[s] > 0 && nc == mgga_nvars) {
+                        // Projected rho and tau are sums of squares.
+                        reduce_density<mgga_nvars>(rank[s], orb, 4 * B, orb, den);
+                    } else if (nc == mgga_nvars) {
+                        reduce_density<mgga_nvars>(n, ao, mgga_ao_stride, T, den);
+                    } else if (nc == gga_nvars) {
+                        reduce_density<gga_nvars>(n, ao, B, T, den);
+                    } else {
+                        reduce_density<lda_nvars>(n, ao, B, T, den);
+                    }
+                    if (retry || rank[s] > 0) break;
+                    if (!any_negative(den) && (nc != mgga_nvars || !any_negative(den + 4 * B))) break;
+                }
             }
 
-            // Evaluate XC energy density and weighted derivatives.
-            eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, 1, nc, len,
-                         den, weights + size_t(panel) * B, exc, wv);
+            // Evaluate both spins together so the mixed gradient invariant
+            // contributes to each spin's Cartesian derivative weights.
+            eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, npoints,
+                         density, weights + size_t(panel) * B, exc, weights_xc);
 
-            // Each AO depends on point minus center. Subtract its spatial
-            // derivative at the center and add it to the moving point.
-            // Accumulate point derivatives until the Becke term is included,
-            // then scatter once to each point's owner, which can vary in a panel.
+            // Contract the XC potential with AO derivatives for nuclear and
+            // grid-point motion. LDA uses the stored AO gradients. GGA and
+            // meta-GGA also need AO Hessians, contracted shell by shell.
+            //
+            // Each AO depends on point minus center, so the two derivatives
+            // have opposite signs. Accumulate center derivatives in grad_loc.
+            // Add the Becke response before scattering point derivatives to
+            // the atoms that own the points.
+            const double *pts = coords + size_t(panel) * 3 * B;
             alignas(64) double grid_fx[B] = {}, grid_fy[B] = {}, grid_fz[B] = {};
-            if (is_lda) {
-                const size_t stride = size_t(n) * B;
-                for (int i = 0; i < n; ++i) {
-                    const int ia = ao_atom[ao_index[i]];
-                    const double *ti = T + size_t(i) * B;
-                    const double *dx = ao + stride + size_t(i) * B;
-                    const double *dy = ao + 2 * stride + size_t(i) * B;
-                    const double *dz = ao + 3 * stride + size_t(i) * B;
-                    double sx = 0.0, sy = 0.0, sz = 0.0;
-#pragma omp simd reduction(+:sx, sy, sz)
-                    for (int g = 0; g < B; ++g) {
-                        const double wt = 2.0 * wv[g] * ti[g];
-                        const double fx = wt * dx[g];
-                        const double fy = wt * dy[g];
-                        const double fz = wt * dz[g];
-                        sx += fx; sy += fy; sz += fz;
-                        grid_fx[g] += fx; grid_fy[g] += fy; grid_fz[g] += fz;
-                    }
-                    grad_loc[3 * ia + 0] -= sx;
-                    grad_loc[3 * ia + 1] -= sy;
-                    grad_loc[3 * ia + 2] -= sz;
-                }
-            } else {
-                const bool meta = nc == mgga_nvars;
-                if (!meta) {
-                    // GGA only needs D (q.grad AO). Reuse the value slots
-                    // after forming rho. Meta-GGA already has all four products.
+            for (int s = 0; s < ns; ++s) {
+                const double *T = products + s * t_size;
+                const double *wv = weights_xc + s * nc * B;
+                if (nc == gga_nvars) {
+                    // Prepare GGA product.
+                    // GGA needs H = D (q . grad AO), where q is the weighted
+                    // XC derivative with respect to grad rho. Combine the three
+                    // directions first so only one density product is needed.
+                    // Reuse the AO value slots now that both spin densities
+                    // are complete. Keep AO derivatives for the other spin.
                     const int stride = n * B;
                     double max_q = 0.0;
 #pragma omp simd reduction(max:max_q)
@@ -697,61 +739,45 @@ void grad_rks(
                             for (int g = 0; g < B; ++g) {
                                 v[g] = wv[B + g] * v[stride + g] + wv[2 * B + g] * v[2 * stride + g]
                                      + wv[3 * B + g] * v[3 * stride + g];
-                                if (norms) ao32[i * B + g] = float(v[g]);
+                                if (norms && rank[s] == 0) ao32[i * B + g] = float(v[g]);
                             }
                         }
                         // max_q bounds the L1 norm of the weighted gradient
                         // q. Thus |q.grad AO| <= max_q * max_k |d_k AO|.
-                        // Include the force factor 2. For q_scale < 1 the
+                        // Include both AO factors. For q_scale < 1 the
                         // log-bin shift drops weaker pairs. The FP32 test
                         // uses q_scale squared since q already includes w_g.
                         const double q_scale = 2.0 * max_q;
                         const int h_shift = q_scale < 1.0 ? int(-screen.scale * std::log(q_scale)) : 0;
                         const int nbands = (n + density_band - 1) / density_band;
                         const double limit_h = fp_scale_h * fp_scale_h / (nb * q_scale * q_scale * nbands);
-                        multiply(H, screen.dbins + h_shift, limit_h);
+                        multiply(s, H, screen.dbins + h_shift, limit_h);
                     }
+                    contract_gga_deriv1(false, cart != 0, nshell, active_shells.data(),
+                                        atm, bas, env, pts, saved, T, H, wv, grad_loc,
+                                        grid_fx, grid_fy, grid_fz, shell_scratch);
+                } else if (is_lda) {
+                    contract_lda_deriv1(n, ao_index.data(), ao_atom.data(), ao, T, wv,
+                                        grad_loc, grid_fx, grid_fy, grid_fz);
+                } else {
+                    contract_gga_deriv1(true, cart != 0, nshell, active_shells.data(),
+                                        atm, bas, env, pts, saved, T, nullptr, wv, grad_loc,
+                                        grid_fx, grid_fy, grid_fz, shell_scratch);
                 }
-                alignas(64) double xyz[4 * B];
-                const double *points = coords + size_t(panel) * 3 * B;
-                int last_atom = -1;
-                double afx = 0.0, afy = 0.0, afz = 0.0;
-                for (int i = 0; i < nshell; ++i) {
-                    const int sh = active_shells[i];
-                    const int *basis = bas + 8 * sh;
-                    const int atom = basis[0], l = basis[1];
-                    const int nprim = basis[2], nctr = basis[3];
-                    if (atom != last_atom) {
-                        if (last_atom >= 0) {
-                            grad_loc[3 * last_atom + 0] -= afx;
-                            grad_loc[3 * last_atom + 1] -= afy;
-                            grad_loc[3 * last_atom + 2] -= afz;
-                            afx = afy = afz = 0.0;
-                        }
-                        last_atom = atom;
-                        relative_coords(points, env + atm[6 * atom + 1], xyz);
-                    }
-                    const int ao_off = shell_ao_off[i];
-                    contract_shell_force(
-                        meta, cart != 0, l, xyz, rad + shell_rad_off[i], env[basis[5]],
-                        nprim, nctr, T + size_t(ao_off) * t_fields,
-                        meta ? nullptr : H + size_t(ao_off) * B, wv,
-                        afx, afy, afz, grid_fx, grid_fy, grid_fz, shell_scratch);
-                }
-                grad_loc[3 * last_atom + 0] -= afx;
-                grad_loc[3 * last_atom + 1] -= afy;
-                grad_loc[3 * last_atom + 2] -= afz;
             }
 
             const int32_t *own = atm_idx + size_t(panel) * B;
             // Adjoint Becke grid weight response.
             alignas(64) double e_g[B];
             const double *wp = weights + size_t(panel) * B;
-            for (int g = 0; g < len; ++g) e_g[g] = den[g] * exc[g] * wp[g];
-            const double *pts = coords + size_t(panel) * 3 * B;
-            becke.accumulate(len, pts, own, e_g, atoms, atoms_soa.data(), pairs.data(),
-                             pair_geom.data(), grad_loc, grid_fx, grid_fy, grid_fz);
-            for (int g = 0; g < len; ++g) {
+            // exc is per electron. Differentiate the partition once per point.
+            for (int g = 0; g < npoints; ++g) {
+                const double rho = ns == 1 ? density[g] : density[g] + density[nc * B + g];
+                e_g[g] = rho * exc[g] * wp[g];
+            }
+            becke.accumulate(npoints, pts, own, e_g, atoms, atoms_soa.data(), pairs.data(),
+                             grad_loc, grid_fx, grid_fy, grid_fz);
+            for (int g = 0; g < npoints; ++g) {
                 const int o = own[g];
                 grad_loc[3 * o + 0] += grid_fx[g];
                 grad_loc[3 * o + 1] += grid_fy[g];

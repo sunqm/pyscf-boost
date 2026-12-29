@@ -156,10 +156,10 @@ static void becke_panel_small_simd(int n, int m, const double *bx, const double 
             for (int j = 0; j < i; ++j) {
                 const double *rj_p = r + size_t(j) * B + off;
                 double *pj_p = p + size_t(j) * B + off;
-                BVec f0 = becke_step_vec(ri0, bload(rj_p), pi_row[j]);
-                BVec f1 = becke_step_vec(ri1, bload(rj_p + BLANES), pi_row[j]);
-                BVec f2 = becke_step_vec(ri2, bload(rj_p + 2 * BLANES), pi_row[j]);
-                BVec f3 = becke_step_vec(ri3, bload(rj_p + 3 * BLANES), pi_row[j]);
+                BVec f0 = becke_pair_switch(ri0, bload(rj_p), pi_row[j]);
+                BVec f1 = becke_pair_switch(ri1, bload(rj_p + BLANES), pi_row[j]);
+                BVec f2 = becke_pair_switch(ri2, bload(rj_p + 2 * BLANES), pi_row[j]);
+                BVec f3 = becke_pair_switch(ri3, bload(rj_p + 3 * BLANES), pi_row[j]);
                 pi0 *= f0; pi1 *= f1; pi2 *= f2; pi3 *= f3;
                 bstore(pj_p, complement_product(bload(pj_p), f0));
                 bstore(pj_p + BLANES, complement_product(bload(pj_p + BLANES), f1));
@@ -204,7 +204,6 @@ static void becke_vec2_simd(int n, int ms,
     constexpr int K = becke_near;
     const int n_rest = n - K;
     constexpr int B2 = 2 * BLANES;
-    const BVec vone = bset1(1.0);
 
     // Two atoms per iteration give four independent distance calculations.
     const BVec vx0 = bload(bx), vx1 = bload(bx + BLANES);
@@ -235,33 +234,7 @@ static void becke_vec2_simd(int n, int ms,
         bstore(r + size_t(ir) * B2 + BLANES, bsqrt_fast(bfma(dx1, dx1, bfma(dy1, dy1, dz1 * dz1))));
     }
 
-    // Each of the 6*5/2 unordered pairs updates both products.
-    for (int t = 0; t < K; ++t) {
-        double *pt = p + size_t(S[t]) * B2;
-        bstore(pt, vone);
-        bstore(pt + BLANES, vone);
-    }
-    for (int t = 0; t < K; ++t) {
-        const int st = S[t];
-        const PairParam *row_st = pairs + size_t(st) * n;
-        const double *rt_p = r + size_t(st) * B2;
-        double *pt_p = p + size_t(st) * B2;
-        BVec rt0 = bload(rt_p), rt1 = bload(rt_p + BLANES);
-        BVec pt0 = bload(pt_p), pt1 = bload(pt_p + BLANES);
-        for (int u = 0; u < t; ++u) {
-            const int su = S[u];
-            const double *ru_p = r + size_t(su) * B2;
-            double *pu_p = p + size_t(su) * B2;
-            BVec f0 = becke_step_vec(rt0, bload(ru_p), row_st[su]);
-            BVec f1 = becke_step_vec(rt1, bload(ru_p + BLANES), row_st[su]);
-            pt0 *= f0;
-            pt1 *= f1;
-            bstore(pu_p,          complement_product(bload(pu_p), f0));
-            bstore(pu_p + BLANES, complement_product(bload(pu_p + BLANES), f1));
-        }
-        bstore(pt_p, pt0);
-        bstore(pt_p + BLANES, pt1);
-    }
+    becke_mutual_products(n, pairs, r, p, S, K);
 
     // Complete S against the remaining atoms and initialize their partial products.
     BVec vsig0, vsig1;
@@ -354,8 +327,8 @@ static void becke_vec2_simd(int n, int ms,
 
             for (int v = 0; v < n_al; ++v) {
                 int b = act[v];
-                BVec f0 = becke_step_vec(ra0, bload(r + size_t(b)*B2), row_a[b]);
-                BVec f1 = becke_step_vec(ra1, bload(r + size_t(b)*B2 + BLANES), row_a[b]);
+                BVec f0 = becke_pair_switch(ra0, bload(r + size_t(b)*B2), row_a[b]);
+                BVec f1 = becke_pair_switch(ra1, bload(r + size_t(b)*B2 + BLANES), row_a[b]);
                 pa0 *= f0;
                 pa1 *= f1;
                 double *pb_p = p + size_t(b) * B2;
@@ -370,8 +343,8 @@ static void becke_vec2_simd(int n, int ms,
             if (n_al < u) {
                 for (int v = n_al; v < u; ++v) {
                     const int j = act[v];
-                    pa0 *= becke_step_vec(ra0, bload(r + size_t(j)*B2), row_a[j]);
-                    pa1 *= becke_step_vec(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
+                    pa0 *= becke_pair_switch(ra0, bload(r + size_t(j)*B2), row_a[j]);
+                    pa1 *= becke_pair_switch(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
                 }
                 act[u] = act[n_al];
                 act[n_al] = a;
@@ -409,8 +382,8 @@ static void becke_vec2_simd(int n, int ms,
             // A distant atom often contributes to only one vector.
             // Retest both after each batch, always completing required lanes.
             auto apply_pair = [&](int j) {
-                pa0 *= becke_step_vec(ra0, bload(r + size_t(j)*B2), row_a[j]);
-                pa1 *= becke_step_vec(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
+                pa0 *= becke_pair_switch(ra0, bload(r + size_t(j)*B2), row_a[j]);
+                pa1 *= becke_pair_switch(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
             };
             int d = 0;
             bool use0, use1;
@@ -432,7 +405,7 @@ static void becke_vec2_simd(int n, int ms,
                 BVec pa = use1 ? pa1 : pa0;
                 const BVec ra = use1 ? ra1 : ra0;
                 auto apply_one = [&](int j) {
-                    pa *= becke_step_vec(ra, bload(r + size_t(j)*B2 + off), row_a[j]);
+                    pa *= becke_pair_switch(ra, bload(r + size_t(j)*B2 + off), row_a[j]);
                 };
                 for (; d + 8 <= n_dead; d += 8) {
 #pragma GCC unroll 8
@@ -860,7 +833,7 @@ int build_native_grid(
                 double dx = atoms[3 * i]     - atoms[3 * j];
                 double dy = atoms[3 * i + 1] - atoms[3 * j + 1];
                 double dz = atoms[3 * i + 2] - atoms[3 * j + 2];
-                // With mu = (ri-rj)/Rij, becke_step_vec forms
+                // With mu = (ri-rj)/Rij, becke_pair_switch forms
                 // (mu + adjust_ij*(1-mu^2))/sqrt(2). In these units the
                 // cubic Becke iteration becomes u*(1.5-u^2).
                 double vd = kSqrt0p5 / std::sqrt(dx * dx + dy * dy + dz * dz);

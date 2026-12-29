@@ -77,16 +77,17 @@ extern "C" void dft_vv10(
     run(nullptr, vs, wv, nullptr);
 }
 
-extern "C" void dft_grad_rks(
-        int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
-        const double *env, const int *ao_loc, const double *dm, int rank, const double *factor,
+extern "C" void dft_grad_xc(
+        int ns, int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm,
+        const int *ranks, const double *factors,
         int size, const double *coords, const double *weights, const int32_t *atm_idx,
         const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats, double *grad_out) {
-    auto fn = boost_get_isa() == 2 ? dft_avx512::grad_rks : dft_avx2::grad_rks;
-    fn(nc, cart, natm, nbas, atm, bas, env, ao_loc, dm, rank, factor, size, coords, weights, atm_idx,
+    auto fn = boost_get_isa() == 2 ? dft_avx512::grad_xc : dft_avx2::grad_xc;
+    fn(ns, nc, cart, natm, nbas, atm, bas, env, ao_loc, dm, ranks, factors, size, coords, weights, atm_idx,
        mask, overlap, bins, grid_cutoff, cutoff, atoms, adjust, local_xc,
        lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats, grad_out);
 }

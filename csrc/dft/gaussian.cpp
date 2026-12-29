@@ -46,7 +46,7 @@ constexpr int B = DFT_PANEL_SIZE;
 // Each contraction stores one row of values and an optional derivative. Multiplying
 // the second row (twice the derivative in r^2) by x, y or z gives the
 // Cartesian derivative without dividing by the radius at the nucleus.
-// For forces, also retain 4*d^2R/d(r^2)^2 as the third row.
+// For energy gradients, also retain 4*d^2R/d(r^2)^2 as the third row.
 template <int order>
 void contract_radial(double *out, const double *rr, const double *alpha,
                      const double *coeff, int nprim, int nctr, double factor) {
@@ -83,7 +83,7 @@ void contract_radial(double *out, const double *rr, const double *alpha,
 // Real solid harmonics in libcint order. For s and p, cart_normalization
 // supplies the normalization through factor. For d through g the constants
 // in put() include the angular normalization of the Cartesian polynomials.
-// Forward evaluation and the force contraction use the same angular
+// Forward evaluation and the derivative contraction use the same angular
 // polynomials. Pass the callback by reference so GCC vectorizes both
 // point loops. The last six arguments are xx, xy, xz, yy, yz, zz
 // derivatives, all zero for s and p and unused in the forward pass.
@@ -367,7 +367,7 @@ namespace {
 //   f_alpha = c * [ ((d1*s0 + d2*(r.b))*P + d1*(grad P . b)) * x_alpha
 //                 + (e*s0 + d1*(r.b)) * P_alpha + d1 * P * b_alpha + e * (H_P b)_alpha ].
 template <int L, bool is_mgga, bool single_prim>
-void contract_harmonics_force(
+void contract_harmonics_deriv1(
         const double *__restrict__ xyz, const double *__restrict__ rad, double alpha0,
         const double *__restrict__ T, const double *__restrict__ H, const double *__restrict__ wv,
         double &atom_fx, double &atom_fy, double &atom_fz,
@@ -437,19 +437,19 @@ void contract_harmonics_force(
 }
 
 template <int L, bool is_mgga>
-void contract_shell_l(
+void contract_shell_deriv1_l(
         const double *xyz, const double *rad, double alpha0, int nprim, int nctr,
         const double *T, const double *H, const double *wv,
         double &atom_fx, double &atom_fy, double &atom_fz,
         double *grid_fx, double *grid_fy, double *grid_fz) {
     if (nprim == 1 && nctr == 1) {
-        contract_harmonics_force<L, is_mgga, true>(
+        contract_harmonics_deriv1<L, is_mgga, true>(
             xyz, rad, alpha0, T, H, wv, atom_fx, atom_fy, atom_fz, grid_fx, grid_fy, grid_fz);
     } else {
         constexpr int t_stride = is_mgga ? 4 * B : B;
         for (int j = 0; j < nctr; ++j) {
             const int ao_off = j * (2 * L + 1);
-            contract_harmonics_force<L, is_mgga, false>(
+            contract_harmonics_deriv1<L, is_mgga, false>(
                 xyz, rad + j * 3 * B, 0.0,
                 T + size_t(ao_off) * t_stride,
                 is_mgga ? nullptr : (H + size_t(ao_off) * B),
@@ -459,7 +459,7 @@ void contract_shell_l(
 }
 
 template <bool is_mgga>
-void contract_cartesian_force(
+void contract_cartesian_deriv1(
         int l, const double *xyz, const double *rad, int nctr,
         const double *T, const double *H, const double *wv,
         double &atom_fx, double &atom_fy, double &atom_fz,
@@ -546,7 +546,7 @@ void contract_cartesian_force(
 }
 
 template <bool is_mgga>
-void contract_solid_harmonics_force(
+void contract_solid_harmonics_deriv1(
         int l, const double *xyz, const double *rad, int nctr,
         const double *T, const double *H, const double *wv,
         double &atom_fx, double &atom_fy, double &atom_fz,
@@ -565,7 +565,7 @@ void contract_solid_harmonics_force(
     double sx = 0.0, sy = 0.0, sz = 0.0;
     double norm = std::sqrt((2 * l + 1) / (4.0 * M_PI));
     for (int m = 0; m <= l; ++m) {
-        if (m) norm *= (2 * m - 1) * std::sqrt((m == 1 ? 2.0 : 1.0) / ((l + m) * (l - m + 1)));
+        if (m > 0) norm *= (2 * m - 1) * std::sqrt((m == 1 ? 2.0 : 1.0) / ((l + m) * (l - m + 1)));
         for (int g = 0; g < B; ++g) {
             const double x = xyz[g], y = xyz[B + g], z = xyz[2 * B + g], rr = xyz[3 * B + g];
             double q0 = 0.0, q1 = 0.0, q = 1.0;
@@ -596,10 +596,10 @@ void contract_solid_harmonics_force(
             const double qzz = (l + m) * (l + m - 1) * q0;
 
             const double cm = re[m][g], sm = im[m][g];
-            const double cm_x = m ? m * re[m - 1][g] : 0.0;
-            const double cm_y = m ? -m * im[m - 1][g] : 0.0;
-            const double sm_x = m ? m * im[m - 1][g] : 0.0;
-            const double sm_y = m ? m * re[m - 1][g] : 0.0;
+            const double cm_x = m > 0 ? m * re[m - 1][g] : 0.0;
+            const double cm_y = m > 0 ? -m * im[m - 1][g] : 0.0;
+            const double sm_x = m > 0 ? m * im[m - 1][g] : 0.0;
+            const double sm_y = m > 0 ? m * re[m - 1][g] : 0.0;
             const double cm_xx = m >= 2 ? m * (m - 1) * re[m - 2][g] : 0.0;
             const double cm_xy = m >= 2 ? -m * (m - 1) * im[m - 2][g] : 0.0;
             const double sm_xx = m >= 2 ? m * (m - 1) * im[m - 2][g] : 0.0;
@@ -651,7 +651,7 @@ void contract_solid_harmonics_force(
                 }
             };
             emit(m, cm, cm_x, cm_y, cm_xx, cm_xy);
-            if (m) emit(-m, sm, sm_x, sm_y, sm_xx, sm_xy);
+            if (m > 0) emit(-m, sm, sm_x, sm_y, sm_xx, sm_xy);
         }
     }
     atom_fx += sx;
@@ -660,7 +660,7 @@ void contract_solid_harmonics_force(
 }
 
 template <bool is_mgga>
-void contract_shell_force_impl(
+void contract_shell_deriv1_impl(
         bool cart, int l, const double *xyz,
         const double *rad, double alpha0, int nprim, int nctr,
         const double *T, const double *H, const double *wv,
@@ -669,10 +669,10 @@ void contract_shell_force_impl(
         std::vector<double> &scratch) {
     const bool use_cartesian = cart && l >= 2;
     if (!use_cartesian && l <= 4) {
-        static constexpr decltype(&contract_shell_l<0, is_mgga>) funcs[] = {
-            contract_shell_l<0, is_mgga>, contract_shell_l<1, is_mgga>,
-            contract_shell_l<2, is_mgga>, contract_shell_l<3, is_mgga>,
-            contract_shell_l<4, is_mgga>
+        static constexpr decltype(&contract_shell_deriv1_l<0, is_mgga>) funcs[] = {
+            contract_shell_deriv1_l<0, is_mgga>, contract_shell_deriv1_l<1, is_mgga>,
+            contract_shell_deriv1_l<2, is_mgga>, contract_shell_deriv1_l<3, is_mgga>,
+            contract_shell_deriv1_l<4, is_mgga>
         };
         funcs[l](xyz, rad, alpha0, nprim, nctr, T, H, wv,
                  atom_fx, atom_fy, atom_fz, grid_fx, grid_fy, grid_fz);
@@ -681,11 +681,11 @@ void contract_shell_force_impl(
     if (use_cartesian) {
         const size_t needed = size_t(3) * (l + 3) * B;
         if (scratch.size() < needed) scratch.resize(needed);
-        contract_cartesian_force<is_mgga>(
+        contract_cartesian_deriv1<is_mgga>(
             l, xyz, rad, nctr, T, H, wv, atom_fx, atom_fy, atom_fz,
             grid_fx, grid_fy, grid_fz, scratch.data());
     } else {
-        contract_solid_harmonics_force<is_mgga>(
+        contract_solid_harmonics_deriv1<is_mgga>(
             l, xyz, rad, nctr, T, H, wv, atom_fx, atom_fy, atom_fz,
             grid_fx, grid_fy, grid_fz);
     }
@@ -693,7 +693,7 @@ void contract_shell_force_impl(
 
 } // namespace
 
-void contract_shell_force(
+void contract_shell_deriv1(
         bool is_mgga, bool cart, int l, const double *xyz,
         const double *rad, double alpha0, int nprim, int nctr,
         const double *T, const double *H, const double *wv,
@@ -701,11 +701,11 @@ void contract_shell_force(
         double *grid_fx, double *grid_fy, double *grid_fz,
         std::vector<double> &scratch) {
     if (is_mgga) {
-        contract_shell_force_impl<true>(
+        contract_shell_deriv1_impl<true>(
             cart, l, xyz, rad, alpha0, nprim, nctr, T, H, wv,
             atom_fx, atom_fy, atom_fz, grid_fx, grid_fy, grid_fz, scratch);
     } else {
-        contract_shell_force_impl<false>(
+        contract_shell_deriv1_impl<false>(
             cart, l, xyz, rad, alpha0, nprim, nctr, T, H, wv,
             atom_fx, atom_fy, atom_fz, grid_fx, grid_fy, grid_fz, scratch);
     }

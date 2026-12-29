@@ -83,26 +83,26 @@ __attribute__((always_inline)) static inline void becke_near_products(
             BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
             BVec rb0 = bload(r + size_t(ib)*B2), rb1 = bload(r + size_t(ib)*B2 + BLANES);
 
-            BVec f0a_0 = becke_step_vec_rev(ra0, rs0_0, row_s0[ia]);
-            BVec f0a_1 = becke_step_vec_rev(ra1, rs0_1, row_s0[ia]);
-            BVec f0b_0 = becke_step_vec_rev(rb0, rs0_0, row_s0[ib]);
-            BVec f0b_1 = becke_step_vec_rev(rb1, rs0_1, row_s0[ib]);
+            BVec f0a_0 = becke_pair_switch_rev(ra0, rs0_0, row_s0[ia]);
+            BVec f0a_1 = becke_pair_switch_rev(ra1, rs0_1, row_s0[ia]);
+            BVec f0b_0 = becke_pair_switch_rev(rb0, rs0_0, row_s0[ib]);
+            BVec f0b_1 = becke_pair_switch_rev(rb1, rs0_1, row_s0[ib]);
             ps0_0 = complement_product(complement_product(ps0_0, f0a_0), f0b_0);
             ps0_1 = complement_product(complement_product(ps0_1, f0a_1), f0b_1);
 
-            BVec f1a_0 = becke_step_vec_rev(ra0, rs1_0, row_s1[ia]);
-            BVec f1a_1 = becke_step_vec_rev(ra1, rs1_1, row_s1[ia]);
-            BVec f1b_0 = becke_step_vec_rev(rb0, rs1_0, row_s1[ib]);
-            BVec f1b_1 = becke_step_vec_rev(rb1, rs1_1, row_s1[ib]);
+            BVec f1a_0 = becke_pair_switch_rev(ra0, rs1_0, row_s1[ia]);
+            BVec f1a_1 = becke_pair_switch_rev(ra1, rs1_1, row_s1[ia]);
+            BVec f1b_0 = becke_pair_switch_rev(rb0, rs1_0, row_s1[ib]);
+            BVec f1b_1 = becke_pair_switch_rev(rb1, rs1_1, row_s1[ib]);
             ps1_0 = complement_product(complement_product(ps1_0, f1a_0), f1b_0);
             ps1_1 = complement_product(complement_product(ps1_1, f1a_1), f1b_1);
             BVec pa0 = f0a_0 * f1a_0, pa1 = f0a_1 * f1a_1;
             BVec pb0 = f0b_0 * f1b_0, pb1 = f0b_1 * f1b_1;
 
-            BVec f2a_0 = becke_step_vec_rev(ra0, rs2_0, row_s2[ia]);
-            BVec f2a_1 = becke_step_vec_rev(ra1, rs2_1, row_s2[ia]);
-            BVec f2b_0 = becke_step_vec_rev(rb0, rs2_0, row_s2[ib]);
-            BVec f2b_1 = becke_step_vec_rev(rb1, rs2_1, row_s2[ib]);
+            BVec f2a_0 = becke_pair_switch_rev(ra0, rs2_0, row_s2[ia]);
+            BVec f2a_1 = becke_pair_switch_rev(ra1, rs2_1, row_s2[ia]);
+            BVec f2b_0 = becke_pair_switch_rev(rb0, rs2_0, row_s2[ib]);
+            BVec f2b_1 = becke_pair_switch_rev(rb1, rs2_1, row_s2[ib]);
             ps2_0 = complement_product(complement_product(ps2_0, f2a_0), f2b_0);
             ps2_1 = complement_product(complement_product(ps2_1, f2a_1), f2b_1);
 
@@ -114,11 +114,11 @@ __attribute__((always_inline)) static inline void becke_near_products(
         for (; idx < n_rest; ++idx) {
             const int ia = rest[idx];
             BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec f0_0 = becke_step_vec_rev(ra0, rs0_0, row_s0[ia]), f0_1 = becke_step_vec_rev(ra1, rs0_1, row_s0[ia]);
+            BVec f0_0 = becke_pair_switch_rev(ra0, rs0_0, row_s0[ia]), f0_1 = becke_pair_switch_rev(ra1, rs0_1, row_s0[ia]);
             ps0_0 = complement_product(ps0_0, f0_0); ps0_1 = complement_product(ps0_1, f0_1);
-            BVec f1_0 = becke_step_vec_rev(ra0, rs1_0, row_s1[ia]), f1_1 = becke_step_vec_rev(ra1, rs1_1, row_s1[ia]);
+            BVec f1_0 = becke_pair_switch_rev(ra0, rs1_0, row_s1[ia]), f1_1 = becke_pair_switch_rev(ra1, rs1_1, row_s1[ia]);
             ps1_0 = complement_product(ps1_0, f1_0); ps1_1 = complement_product(ps1_1, f1_1);
-            BVec f2_0 = becke_step_vec_rev(ra0, rs2_0, row_s2[ia]), f2_1 = becke_step_vec_rev(ra1, rs2_1, row_s2[ia]);
+            BVec f2_0 = becke_pair_switch_rev(ra0, rs2_0, row_s2[ia]), f2_1 = becke_pair_switch_rev(ra1, rs2_1, row_s2[ia]);
             ps2_0 = complement_product(ps2_0, f2_0); ps2_1 = complement_product(ps2_1, f2_1);
             bstore(p + size_t(ia)*B2,          (f0_0 * f1_0) * f2_0);
             bstore(p + size_t(ia)*B2 + BLANES, (f0_1 * f1_1) * f2_1);
@@ -147,17 +147,17 @@ __attribute__((always_inline)) static inline void becke_near_products(
             BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
             BVec rb0 = bload(r + size_t(ib)*B2), rb1 = bload(r + size_t(ib)*B2 + BLANES);
 
-            BVec f3a_0 = becke_step_vec_rev(ra0, rs3_0, row_s3[ia]);
-            BVec f3a_1 = becke_step_vec_rev(ra1, rs3_1, row_s3[ia]);
-            BVec f3b_0 = becke_step_vec_rev(rb0, rs3_0, row_s3[ib]);
-            BVec f3b_1 = becke_step_vec_rev(rb1, rs3_1, row_s3[ib]);
+            BVec f3a_0 = becke_pair_switch_rev(ra0, rs3_0, row_s3[ia]);
+            BVec f3a_1 = becke_pair_switch_rev(ra1, rs3_1, row_s3[ia]);
+            BVec f3b_0 = becke_pair_switch_rev(rb0, rs3_0, row_s3[ib]);
+            BVec f3b_1 = becke_pair_switch_rev(rb1, rs3_1, row_s3[ib]);
             ps3_0 = complement_product(complement_product(ps3_0, f3a_0), f3b_0);
             ps3_1 = complement_product(complement_product(ps3_1, f3a_1), f3b_1);
 
-            BVec f4a_0 = becke_step_vec_rev(ra0, rs4_0, row_s4[ia]);
-            BVec f4a_1 = becke_step_vec_rev(ra1, rs4_1, row_s4[ia]);
-            BVec f4b_0 = becke_step_vec_rev(rb0, rs4_0, row_s4[ib]);
-            BVec f4b_1 = becke_step_vec_rev(rb1, rs4_1, row_s4[ib]);
+            BVec f4a_0 = becke_pair_switch_rev(ra0, rs4_0, row_s4[ia]);
+            BVec f4a_1 = becke_pair_switch_rev(ra1, rs4_1, row_s4[ia]);
+            BVec f4b_0 = becke_pair_switch_rev(rb0, rs4_0, row_s4[ib]);
+            BVec f4b_1 = becke_pair_switch_rev(rb1, rs4_1, row_s4[ib]);
             ps4_0 = complement_product(complement_product(ps4_0, f4a_0), f4b_0);
             ps4_1 = complement_product(complement_product(ps4_1, f4a_1), f4b_1);
             BVec pa0 = bload(p + size_t(ia)*B2) * (f3a_0 * f4a_0);
@@ -165,10 +165,10 @@ __attribute__((always_inline)) static inline void becke_near_products(
             BVec pb0 = bload(p + size_t(ib)*B2) * (f3b_0 * f4b_0);
             BVec pb1 = bload(p + size_t(ib)*B2 + BLANES) * (f3b_1 * f4b_1);
 
-            BVec f5a_0 = becke_step_vec_rev(ra0, rs5_0, row_s5[ia]);
-            BVec f5a_1 = becke_step_vec_rev(ra1, rs5_1, row_s5[ia]);
-            BVec f5b_0 = becke_step_vec_rev(rb0, rs5_0, row_s5[ib]);
-            BVec f5b_1 = becke_step_vec_rev(rb1, rs5_1, row_s5[ib]);
+            BVec f5a_0 = becke_pair_switch_rev(ra0, rs5_0, row_s5[ia]);
+            BVec f5a_1 = becke_pair_switch_rev(ra1, rs5_1, row_s5[ia]);
+            BVec f5b_0 = becke_pair_switch_rev(rb0, rs5_0, row_s5[ib]);
+            BVec f5b_1 = becke_pair_switch_rev(rb1, rs5_1, row_s5[ib]);
             ps5_0 = complement_product(complement_product(ps5_0, f5a_0), f5b_0);
             ps5_1 = complement_product(complement_product(ps5_1, f5a_1), f5b_1);
 
@@ -180,11 +180,11 @@ __attribute__((always_inline)) static inline void becke_near_products(
         for (; idx < n_rest; ++idx) {
             const int ia = rest[idx];
             BVec ra0 = bload(r + size_t(ia)*B2), ra1 = bload(r + size_t(ia)*B2 + BLANES);
-            BVec f3_0 = becke_step_vec_rev(ra0, rs3_0, row_s3[ia]), f3_1 = becke_step_vec_rev(ra1, rs3_1, row_s3[ia]);
+            BVec f3_0 = becke_pair_switch_rev(ra0, rs3_0, row_s3[ia]), f3_1 = becke_pair_switch_rev(ra1, rs3_1, row_s3[ia]);
             ps3_0 = complement_product(ps3_0, f3_0); ps3_1 = complement_product(ps3_1, f3_1);
-            BVec f4_0 = becke_step_vec_rev(ra0, rs4_0, row_s4[ia]), f4_1 = becke_step_vec_rev(ra1, rs4_1, row_s4[ia]);
+            BVec f4_0 = becke_pair_switch_rev(ra0, rs4_0, row_s4[ia]), f4_1 = becke_pair_switch_rev(ra1, rs4_1, row_s4[ia]);
             ps4_0 = complement_product(ps4_0, f4_0); ps4_1 = complement_product(ps4_1, f4_1);
-            BVec f5_0 = becke_step_vec_rev(ra0, rs5_0, row_s5[ia]), f5_1 = becke_step_vec_rev(ra1, rs5_1, row_s5[ia]);
+            BVec f5_0 = becke_pair_switch_rev(ra0, rs5_0, row_s5[ia]), f5_1 = becke_pair_switch_rev(ra1, rs5_1, row_s5[ia]);
             ps5_0 = complement_product(ps5_0, f5_0); ps5_1 = complement_product(ps5_1, f5_1);
             bstore(p + size_t(ia)*B2,          bload(p + size_t(ia)*B2) * ((f3_0 * f4_0) * f5_0));
             bstore(p + size_t(ia)*B2 + BLANES, bload(p + size_t(ia)*B2 + BLANES) * ((f3_1 * f4_1) * f5_1));
