@@ -28,7 +28,6 @@ def _patch_get_veff(original, unrestricted):
             mol = ks.mol
         if dm is None:
             dm = ks.make_rdm1()
-        dm = np.asarray(dm, order='C')
         if unrestricted:
             assert dm.ndim == 3
 

@@ -689,6 +689,80 @@ const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc) {
     return p;
 }
 
+static void reduce_gga_density(int stride, int used, const double *ao, const double *tmp,
+                               double *rho_out) {
+    // Keep four field reductions in registers across all AOs.
+    for (int g = 0; g < B; g += lanes * dm_rows) {
+        Vec sum[4][dm_rows] = {};
+        for (int i = 0; i < used; i += B) {
+            for (int j = 0; j < dm_rows; ++j) {
+                const int h = i + g + j * lanes;
+                const Vec t = loadv(tmp + h);
+                for (int c = 0; c < 4; ++c) sum[c][j] += t * loadv(ao + c * stride + h);
+            }
+        }
+        for (int c = 0; c < 4; ++c) {
+            for (int j = 0; j < dm_rows; ++j) {
+                const Vec t = sum[c][j];
+                storev(rho_out + c * B + g + j * lanes, (c == 0) ? t : t + t);
+            }
+        }
+    }
+}
+
+// D = L L^T. Pack L^T in active AO order and form U = L^T A. Process a
+// grid strip across all occupied orbitals to reuse the same AO values.
+template<int nc>
+static void orbital_density(int n, int nao, const int *index, const double *ao,
+                            int rank, const double *factor, double *den, vector<double> &work) {
+    constexpr int fields = nc == mgga_nvars ? 4 * B : B;
+    constexpr int stride = nc == mgga_nvars ? mgga_ao_stride : B;
+    const int ld = padded_d(n);
+    const int rows = padded_d(rank);
+    const size_t size = size_t(rows) * (ld + fields) + (nc == gga_nvars ? ld * B : 0) + 8;
+    if (work.size() < size) work.resize(size);
+    double *orb = align64(work.data());
+    double *tile = orb + rows * fields;
+    for (int i = 0; i < rank; ++i) {
+        const double *row = factor + size_t(i) * nao;
+        for (int j = 0; j < n; ++j) tile[i * ld + j] = row[index[j]];
+    }
+
+    // GGA needs only A projected. Multiply back to T = L U and reuse
+    // the direct reduction for rho and all three gradient components.
+    double *t = tile + size_t(rows) * ld;
+    for (int g = 0; g < fields; g += dm_rows * lanes) {
+        for (int i = 0; i < rank; i += density_cols)
+            contract_tile<false, dm_rows, density_cols>(
+                n, ao + g, stride, tile + i * ld, ld, orb + i * fields + g, fields);
+        if constexpr (nc == gga_nvars) {
+            for (int i = 0; i < n; i += density_cols)
+                contract_tile<true, dm_rows, density_cols>(
+                    rank, orb + g, B, tile + i, ld, t + i * B + g, B);
+        }
+    }
+    if constexpr (nc == gga_nvars) {
+        reduce_gga_density(n * B, n * B, ao, t, den);
+    } else {
+        // LDA and meta-GGA have all required fields in orbital space.
+        // The caller zeroes den once per panel.
+        for (int i = 0; i < rank; ++i) {
+            const double *u = orb + i * fields;
+#pragma omp simd
+            for (int g = 0; g < B; ++g) {
+                den[g] += u[g] * u[g];
+                if constexpr (nc == mgga_nvars) {
+                    const double x = u[B + g], y = u[2 * B + g], z = u[3 * B + g];
+                    den[B + g] += 2 * u[g] * x;
+                    den[2 * B + g] += 2 * u[g] * y;
+                    den[3 * B + g] += 2 * u[g] * z;
+                    den[4 * B + g] += 0.5 * (x * x + y * y + z * z);
+                }
+            }
+        }
+    }
+}
+
 // Form rho and, when requested, its gradient and tau. GGA handles one spin
 // at a time. LDA and meta-GGA reduce both spins in the same density tile.
 __attribute__((noinline)) static void eval_panel_density(int n, int nc, int group, int nao, int bins,
@@ -836,23 +910,7 @@ __attribute__((noinline)) static void eval_panel_density(int n, int nc, int grou
             for (int g = 0; g < count * B; ++g) out[g] *= 2.0;
         }
     } else {
-        // Keep four field reductions in registers across all AOs.
-        for (int g = 0; g < B; g += lanes * dm_rows) {
-            Vec sum[4][dm_rows] = {};
-            for (int i = 0; i < used; i += B) {
-                for (int j = 0; j < dm_rows; ++j) {
-                    const int h = i + g + j * lanes;
-                    const Vec t = loadv(tmp + h);
-                    for (int c = 0; c < 4; ++c) sum[c][j] += t * loadv(ao + c * stride + h);
-                }
-            }
-            for (int c = 0; c < 4; ++c) {
-                for (int j = 0; j < dm_rows; ++j) {
-                    const Vec t = sum[c][j];
-                    storev(rho_out + c * B + g + j * lanes, (c == 0) ? t : t + t);
-                }
-            }
-        }
+        reduce_gga_density(stride, used, ao, tmp, rho_out);
     }
 }
 
@@ -1768,6 +1826,7 @@ static void flush_matrix_buffer(MatrixBuffer &buf, int ns, int nbas, const int *
 //   ao_loc[nbas+1]      Shell offsets into the nao global AOs
 //   cart                Nonzero for Cartesian AOs, zero for real spherical AOs
 //   dm[ns][nao][nao]    Real symmetric matrices before shell-pair masking
+//   ranks, factors      Occupied counts and contiguous sqrt(occ) * C_occ^T rows, alpha then beta
 //   offsets[nb+1]       Panel boundaries in AONorm records
 //   stats[][2]          Grid-owned FP32 records populated by panel_norms
 //   local_xc            Native functional or LibXC
@@ -1785,7 +1844,7 @@ void integrate(
         const double *env, const int *ao_loc, const double *dm, double *vs,
         int size, const double *coords, const double *weights, const uint8_t *mask,
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
-        double cutoff, LocalXC local_xc,
+        double cutoff, const int *ranks, const double *factors, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
         double *totals, double *cache_v, const double *prev_wv, double *fields,
@@ -1813,6 +1872,11 @@ void integrate(
     // The optional density callback also needs the matrix-eligible AO prefix.
     const int active_bins = (build_matrix || store_panel) ? std::min(dbins, vbins) : dbins;
     panel_widths(nb, nbas, active_bins, ao_loc, mask, lowest.data(), widths.data());
+    // Both UKS spins use the same path, so the larger rank sets the cutoff.
+    const int rank = factors != nullptr ? std::max(ranks[0], ranks[1]) : 0;
+    const int projection_limit = rank > 0 ? 3 * rank : nao;
+    const auto project = nc == mgga_nvars ? orbital_density<mgga_nvars> :
+                         nc == gga_nvars ? orbital_density<gga_nvars> : orbital_density<lda_nvars>;
     const int max_width = *std::max_element(widths.begin(), widths.end());
     const size_t ao32_size = size_t(max_width) * (nc == mgga_nvars ? float_stride : B);
     const size_t band_size = build_density
@@ -1899,45 +1963,55 @@ void integrate(
                     std::copy_n(fields + off, count, wv);
                 } else {
                     alignas(64) double den[10 * B] = {};
-                    const AONorm *norms = nullptr;
-                    double limit = 0;
-                    // Small panels cannot amortize packing. GGA packs each
-                    // spin separately. LDA and meta-GGA share a tile across
-                    // spins. Passing this test enables split_depth, which
-                    // still decides precision separately for each band.
-                    if (!imbalanced && (nc == gga_nvars ? active_nao : active_nao * ns) >= 16 * lanes) {
-                        auto record = reinterpret_cast<AONorm *>(stats) + offsets[panel];
-                        norms = panel_norms(record, active_nao, ao, nc);
-                        double w2 = 0;
-                        for (int g = 0; g < len; ++g) {
-                            double w = weights[panel * B + g];
-                            w2 += w * w;
+                    // UKS density path       Spins per kernel call
+                    // Orbital projection     Alpha, then beta
+                    // Direct GGA             Alpha, then beta
+                    // Direct LDA and MGGA    Alpha and beta in one tile
+                    if (active_nao > projection_limit) {
+                        for (int spin = 0; spin < ns; ++spin) {
+                            const size_t offset = spin == 0 ? 0 : size_t(ranks[0]) * nao;
+                            project(active_nao, nao, ao_index.data(), ao, ranks[spin], factors + offset,
+                                    den + spin * nc * B, work);
                         }
-                        // Estimate per-band FP32 roundoff as sigma = u*A*D*S.
-                        // A and S are L2 norms of the cached AO maxima over the
-                        // output band and partner suffix. D is the largest screened
-                        // DM row norm in the band across spins. Cauchy-Schwarz gives
-                        // the row scale D*S. FP32 unit roundoff is u = 2^-24.
-                        //
-                        // Assume independent zero-mean errors across bands and
-                        // points. With m = ceil(active_nao/band), pointwise variance is
-                        // m*sigma^2 and this panel contributes m*sigma^2*w2 to
-                        // electron-count variance, where w2 = sum_g weights[g]^2.
-                        // Limit pointwise variance to tol^2 and allocate tol^2/nb
-                        // of electron-count variance to each panel. The floor
-                        // of 1 keeps small weights from relaxing the pointwise
-                        // target. Neither constraint bounds XC matrix elements.
-                        const int band = nc == gga_nvars ? density_band : density_cols / ns;
-                        limit = fp_scale * fp_scale / (std::max(1., nb*w2) * ((active_nao + band - 1) / band));
-                    }
+                    } else {
+                        const int spins_per_call = nc == gga_nvars ? 1 : ns;
+                        const AONorm *norms = nullptr;
+                        double limit = 0;
+                        // Small panels cannot amortize packing. On larger panels,
+                        // split_depth decides precision separately for each band.
+                        if (!imbalanced && active_nao * spins_per_call >= 16 * lanes) {
+                            auto record = reinterpret_cast<AONorm *>(stats) + offsets[panel];
+                            norms = panel_norms(record, active_nao, ao, nc);
+                            double w2 = 0;
+                            for (int g = 0; g < len; ++g) {
+                                double w = weights[panel * B + g];
+                                w2 += w * w;
+                            }
+                            // Estimate per-band FP32 roundoff as sigma = u*A*D*S.
+                            // A and S are L2 norms of the cached AO maxima over the
+                            // output band and partner suffix. D is the largest screened
+                            // DM row norm in the band across spins. Cauchy-Schwarz gives
+                            // the row scale D*S. FP32 unit roundoff is u = 2^-24.
+                            //
+                            // Assume independent zero-mean errors across bands and
+                            // points. With m = ceil(active_nao/band), pointwise variance is
+                            // m*sigma^2 and this panel contributes m*sigma^2*w2 to
+                            // electron-count variance, where w2 = sum_g weights[g]^2.
+                            // Limit pointwise variance to tol^2 and allocate tol^2/nb
+                            // of electron-count variance to each panel. The floor
+                            // of 1 keeps small weights from relaxing the pointwise
+                            // target. Neither constraint bounds XC matrix elements.
+                            const int band = nc == gga_nvars ? density_band : density_cols / ns;
+                            limit = fp_scale * fp_scale / (std::max(1., nb*w2) * ((active_nao + band - 1) / band));
+                        }
 
-                    const int group = (nc == gga_nvars) ? 1 : ns;
-                    for (int spin = 0; spin < ns; spin += group) {
-                        eval_panel_density(active_nao, nc, group, nao, dbins, screen.threshold,
-                                           ao_index.data(), ao_bins.data(), ao,
-                                           screen.dm.get() + spin * matrix_size,
-                                           den + spin * nc * B, work, norms,
-                                           limit, screen.row_norm2.data(), values, packed);
+                        for (int spin = 0; spin < ns; spin += spins_per_call) {
+                            eval_panel_density(active_nao, nc, spins_per_call, nao, dbins, screen.threshold,
+                                               ao_index.data(), ao_bins.data(), ao,
+                                               screen.dm.get() + spin * matrix_size,
+                                               den + spin * nc * B, work, norms,
+                                               limit, screen.row_norm2.data(), values, packed);
+                        }
                     }
 
                     if (build_matrix) {

@@ -55,6 +55,33 @@ def _grid_args(self, mol, grids, dm, v):
             ni.NBINS, ctypes.c_double(grids.cutoff), ctypes.c_double(self.cutoff))
 
 
+def _dm_factors(dm, nspin):
+    coeff = getattr(dm, 'mo_coeff', None)
+    occ = getattr(dm, 'mo_occ', None)
+    ranks = (ctypes.c_int * 2)()
+    if coeff is None or occ is None:
+        return ranks, None
+
+    if nspin == 1:
+        idx = occ > 0
+        factors = coeff.T[idx]
+        factors *= np.sqrt(occ[idx, None])
+        ranks[0] = len(factors)
+        return ranks, factors.ctypes
+
+    # Pack beta rows after alpha.
+    idx_a = np.flatnonzero(occ[0] > 0)
+    idx_b = np.flatnonzero(occ[1] > 0)
+    ranks[0] = nocc_a = len(idx_a)
+    ranks[1] = nocc_b = len(idx_b)
+    factors = np.empty((nocc_a + nocc_b, dm.shape[-1]))
+    np.take(coeff[0].T, idx_a, axis=0, out=factors[:nocc_a], mode='clip')
+    np.take(coeff[1].T, idx_b, axis=0, out=factors[nocc_a:], mode='clip')
+    factors[:nocc_a] *= np.sqrt(occ[0][idx_a, None])
+    factors[nocc_a:] *= np.sqrt(occ[1][idx_b, None])
+    return ranks, factors.ctypes
+
+
 def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks, incremental_xc):
     _check_inputs(self, mol, grids, xc_code, dm, hermi)
     v = np.empty(dm.shape, dtype=np.float64)
@@ -81,7 +108,8 @@ def _integrate_vxc(self, mol, grids, xc_code, dm, hermi, is_rks, incremental_xc)
     # Electron counts in slots 0..spin-1 and total XC energy in slot 2.
     totals = np.zeros(3)
     pos, table = grids._ao_norms
-    libdft.dft_integrate(spin, nc, *grid_args, *xc_args, pos.ctypes, table.ctypes,
+    ranks, factors_ptr = _dm_factors(dm, spin)
+    libdft.dft_integrate(spin, nc, *grid_args, ranks, factors_ptr, *xc_args, pos.ctypes, table.ctypes,
                          totals.ctypes, cache_v.ctypes, prev_wv_arg, next_wv.ctypes)
     self._xc_matrix_cache = (screen, key, next_wv, cache_v)
     if is_rks:

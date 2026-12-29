@@ -341,7 +341,7 @@ def test_separate_grid_operations(mol, isa):
     grid = (g.size, g._panels.ctypes, g.weights.ctypes, g._screen.ctypes,
             g._overlap.ctypes, g._vpairs.ctypes, dft.numint.NBINS,
             ctypes.c_double(g.cutoff), ctypes.c_double(ni.cutoff))
-    no_xc = (0, None, None, None, 0, None, None, None)
+    no_xc = (None, None, 0, None, None, None, 0, None, None, None)
     buffers = (offsets.ctypes, stats.ctypes, totals.ctypes, v.ctypes, None, fields.ctypes)
     integrate = numint.libdft.dft_integrate
     integrate(*basis, dm.ctypes, None, *grid, *no_xc, *buffers)
@@ -357,6 +357,21 @@ def test_separate_grid_operations(mol, isa):
     integrate(*basis, None, v.ctypes, *grid, *no_xc, *buffers)
     ref = ni.nr_rks(mol, g, 'PBE', dm)[2]
     np.testing.assert_allclose(v, ref, rtol=0, atol=1e-10)
+
+
+def test_occupied_uks_density(isa):
+    # Unequal ranks on wide panels exercise both projection directions
+    # for GGA and the orbital-space kinetic energy density for meta-GGA.
+    mol = gto.M(atom='O 0 0 0; H .3 .4 .83', spin=1, basis='cc-pvtz', verbose=0)
+    dm = scf.UHF(mol).run().make_rdm1()
+    g = native_grids(mol)
+    ni = numint.NumInt()
+    ref = dft.numint.NumInt()
+    for xc in ('PBE', 'R2SCAN'):
+        expected = ref.nr_uks(mol, g, xc, np.asarray(dm))
+        actual = ni.nr_uks(mol, g, xc, dm)
+        for a, b in zip(actual, expected):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
 
 
 def test_incremental_xc_matrix(mol, isa, monkeypatch):

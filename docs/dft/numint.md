@@ -353,7 +353,6 @@ Each timing compares a variant with the implementation used as its baseline. Per
 
 | Approach tried | What happened and when to reconsider |
 |---|---|
-| Project active AOs onto occupied orbitals when the active AO count reaches three times the occupied count | This bypassed AO-pair screening and required a second density algorithm. On bisphenol A/def2-TZVP with eight AVX-512 threads it saved 0.18 s for a fresh PBE RKS build and 0.24 s for r²SCAN. No penicillin V/def2-SVP panels qualified. We kept a single screened density-matrix path. |
 | Store the new derivative history and subtract the previous one in one pass | The combined loop was neutral at four threads and 0.60% slower at one thread. Separate the copy from the subtraction. |
 | Carry the preceding scatter bound into the next matrix tile in isolation | Savings of 0.19% on penicillin and the pentamer disappeared when 47 waters cost 1.10% more. The current implementation also skips all searches inside the leading square and completes the boundary tile. |
 | Tune density and matrix bands together or reduce matrix padding with shorter bands | Shortening only the density bands worked better. Matrix widths 24 and 32 increased dispatch overhead, and 64 gave no consistent gain over 48. Sixteen density rows hurt PBE. In later tests six rows cost PBE 2.9%, while one tile across spins saved 1.6% for r²SCAN RKS and 2.0% for UKS on AVX-512. Tune the two operations separately. |

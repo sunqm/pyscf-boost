@@ -50,7 +50,7 @@ using Integrate = void(
         const double *env, const int *ao_loc, const double *dm, double *vs,
         int size, const double *coords, const double *weights, const uint8_t *mask,
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
-        double cutoff, LocalXC local_xc,
+        double cutoff, const int *ranks, const double *factors, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
         double *totals, double *cache_v, const double *prev_wv, double *fields,

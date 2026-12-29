@@ -36,7 +36,7 @@ extern "C" void dft_integrate(
         const double *env, const int *ao_loc, const double *dm, double *vs,
         int size, const double *coords, const double *weights, const uint8_t *mask,
         const double *overlap, const uint8_t *vpairs, int bins, double grid_cutoff,
-        double cutoff, LocalXC local_xc,
+        double cutoff, const int *ranks, const double *factors, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats,
         double *totals, double *cache_v, const double *prev_wv, double *grid_fields) {
@@ -44,7 +44,7 @@ extern "C" void dft_integrate(
     bool imbalanced = false;
     integrate(ns, nc, cart, nbas, atm, bas, env, ao_loc, dm, vs,
               size, coords, weights, mask, overlap, vpairs, bins, grid_cutoff, cutoff,
-              local_xc, lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats,
+              ranks, factors, local_xc, lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats,
               totals, cache_v, prev_wv, grid_fields, nullptr, imbalanced);
 }
 
@@ -67,7 +67,7 @@ extern "C" void dft_vv10(
                    StorePanel *store_panel) {
         integrate(1, 4, cart, nbas, atm, bas, env, ao_loc, density_matrix, matrix,
                   size, coords, weights, mask, overlap, vpairs, bins, grid_cutoff, cutoff,
-                  LocalXC::LibXC, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, LocalXC::LibXC, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                   offsets, stats, totals, vs, nullptr, fields, store_panel, imbalanced);
     };
     const int nb = (size + DFT_PANEL_SIZE - 1) / DFT_PANEL_SIZE;
