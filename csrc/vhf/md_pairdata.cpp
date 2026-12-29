@@ -278,14 +278,54 @@ static inline double low_norm2(const double *e, int n, int l, double p)
              + (p*p/5)*(2*diag + mixed + (4./9.)*square(tr));
 }
 
+static inline void init_pair(MDPair &pair, int l, size_t loc, double ai, double aj,
+                             const double *ri, const double *rj, double sym)
+{
+        double p = ai + aj;
+        pair.a = p;
+        pair.l = l;
+        pair.loc = loc;
+        // md_eval_jvec hashes the center bitwise. Interpolate from the same
+        // center when shared-exponent shells occur in opposite orders.
+        const double *ra = ri >= rj ? ri : rj;
+        const double *rb = ri >= rj ? rj : ri;
+        const double f = (ri >= rj ? aj : ai) / p;
+        for (int k = 0; k < 3; ++k)
+                pair.r[k] = ra[k] + (rb[k]-ra[k]) * f;
+        // 1/(p*q*sqrt(p+q)) = (p*q)^(-3/2)/sqrt(1/p+1/q).
+        pair.scale = sym / (p*sqrt(p));
+}
+
+// Return the Coulomb norm of the unscaled density (an upper bound above
+// order three) and scale rho for md_eval_jvec. SCF J also uses the high-order
+// component norms to bound the Cartesian output.
+static inline double scale_hermite_density(const MDPair &pair, double *rho, double *norm)
+{
+        const int l = pair.l, n = hermite_count(l);
+        const double p = pair.a;
+        if (l <= 3) {
+                double f = jk::k2Pi52 / (p*p*sqrt(2*p));
+                double d = sqrt(f*low_norm2(rho, 1, l, p));
+                for (int t = 0; t < n; ++t) rho[t] *= pair.scale;
+                return d;
+        }
+        hermite_norm(norm, l, p);
+        double d = 0.;
+        for (int t = 0; t < n; ++t) {
+                d += std::abs(rho[t]) * norm[t];
+                rho[t] *= pair.scale;
+        }
+        return d;
+}
+
 // A low-order dense tensor and all three high-order factors fit here.
 constexpr int max_e = e_size(jk::kMaxL, jk::kMaxL);
 
 // At coincident product centers the Hermite self integral factors into
 // three polynomials in the squared Boys integration variable. Keeping
 // the cross terms gives the norm of the derivative including cancellation.
-static void pair_norms(double *q, int li, int lj, double ai, double aj,
-                       const double *ri, const double *rj, double cc)
+static void grad_pair_schwarz_bounds(double *q, int li, int lj, double ai, double aj,
+                                     const double *ri, const double *rj, double cc)
 {
         constexpr int N = max_pair_order+1;
         double E[e_size(jk::kMaxL+1,jk::kMaxL)];
@@ -363,7 +403,7 @@ void jk_grad_bounds(double *q, const int *bas, int nbas, const double *env)
                 double ai = env[a[PTR_EXP]], aj = env[b[PTR_EXP]];
                 const double *ri = env + a[PTR_BAS_COORD], *rj = env + b[PTR_BAS_COORD];
                 double cc = angular_factor(li)*angular_factor(lj)*env[a[PTR_COEFF]]*env[b[PTR_COEFF]];
-                pair_norms(q+i*(i+1)+2*j, li, lj, ai, aj, ri, rj, std::abs(cc));
+                grad_pair_schwarz_bounds(q+i*(i+1)+2*j, li, lj, ai, aj, ri, rj, std::abs(cc));
         }
         q[nbas*(nbas+1)] = *std::max_element(q, q+nbas*(nbas+1));
 }
@@ -423,49 +463,32 @@ void Et_dot_dm(MDPair *pairs, double *c2s_norm, double *Et_dm, double *jvec, dou
                                                 block[i*nfj+j] += cc * pdm[j*nao+i];
                                 } }
                                 MDPair *pair = row++;
-                                double p = ai[ip] + aj[jp];
-                                pair->a = p;
-                                // Always interpolate from the same center, even when
-                                // shared-exponent shells are sorted in opposite orders.
-                                const double *ra = ri >= rj ? ri : rj;
-                                const double *rb = ri >= rj ? rj : ri;
-                                const double f = (ri >= rj ? aj[jp] : ai[ip]) / p;
-                                for (int k = 0; k < 3; k++)
-                                        pair->r[k] = ra[k] + (rb[k]-ra[k]) * f;
                                 // Each shell pair occurs once but a diagonal block
                                 // already contains both AO orientations. Apply sym
                                 // on both sides via scale, before Python forms
                                 // 2*(J + J.T) to restore the two triangles.
                                 double sym = ish == jsh ? .5 : 1.;
-                                // 1/(p*q*sqrt(p+q)) = (p*q)^(-3/2)/sqrt(1/p+1/q).
-                                pair->scale = sym / (p*sqrt(p));
-                                pair->loc = rho - Et_dm;
-                                pair->l = lij;
-
-                                double d = 0., b = 0.;
+                                init_pair(*pair, lij, rho - Et_dm, ai[ip], aj[jp], ri, rj, sym);
                                 if (lij < factorized_order) {
-                                        double f = jk::k2Pi52 / (p*p*sqrt(2*p));
                                         for (int t = 0; t < Et_len; ++t) {
                                                 double sum = 0.;
                                                 for (int n = 0; n < nc; ++n)
                                                         sum += Et[t*nc+n] * block[n];
                                                 rho[t] = sum;
                                         }
-                                        if (!cached) {
+                                } else {
+                                        project<false>(li, lj, Et, block, rho);
+                                }
+                                double d = scale_hermite_density(*pair, rho, buf);
+                                double b = 0.;
+                                if (!cached) {
+                                        if (lij < factorized_order) {
+                                                double p = pair->a;
+                                                double f = jk::k2Pi52 / (p*p*sqrt(2*p));
                                                 for (int n = 0; n < nc; ++n)
                                                         b = std::max(b, low_norm2(Et+n, nc, lij, p));
                                                 b = sqrt(f*b);
-                                        }
-                                        d = sqrt(f*low_norm2(rho, 1, lij, p));
-                                        for (int t = 0; t < Et_len; ++t) rho[t] *= pair->scale;
-                                } else {
-                                        hermite_norm(buf, lij, p);
-                                        project<false>(li, lj, Et, block, rho);
-                                        for (int t = 0; t < Et_len; ++t) {
-                                                d += std::abs(rho[t]) * buf[t];
-                                                rho[t] *= pair->scale;
-                                        }
-                                        if (!cached) {
+                                        } else {
                                                 project<true, true>(li, lj, Et, buf, block);
                                                 b = *std::max_element(block, block+nc);
                                         }
@@ -577,7 +600,7 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                         if (jvec && std::all_of(jvec+pos, jvec+off, [](double x) { return x == 0.; }))
                                 continue;
                         const double *ra = env+a[PTR_BAS_COORD], *rb = env+b[PTR_BAS_COORD];
-                        double ai = env[a[PTR_EXP]], aj = env[b[PTR_EXP]], p = ai+aj;
+                        double ai = env[a[PTR_EXP]], aj = env[b[PTR_EXP]];
                         double cc = env[a[PTR_COEFF]] * env[b[PTR_COEFF]]
                                   * angular_factor(li) * angular_factor(lj);
                         double block[jk::kMaxNcart*jk::kMaxNcart], d = 0.;
@@ -593,31 +616,15 @@ void grad_projection(MDPair *pairs, double *rho, const double *jvec, const doubl
                         project<false,false,true>(li, lj, E, block, rho+pos);
                         if (!jvec) {
                                 MDPair &pair = pairs[ij];
-                                pair.l = l;
-                                pair.loc = pos;
-                                pair.a = p;
-                                // md_eval_jvec hashes the center bitwise. Use the same
-                                // arithmetic for coincident sp products in either order.
-                                for (int x = 0; x < 3; ++x)
-                                        pair.r[x] = ra >= rb ? ra[x] + (rb[x]-ra[x])*(aj/p)
-                                                            : rb[x] + (ra[x]-rb[x])*(ai/p);
                                 double sym = i == j ? .5 : 1.;
-                                pair.scale = sym / (p*sqrt(p));
-                                double source = 0.;
-                                if (l <= 3) {
-                                        double f = jk::k2Pi52 / (p*p*sqrt(2*p));
-                                        source = sqrt(f*low_norm2(rho+pos, 1, l, p));
-                                } else {
-                                        double norm[hermite_count(max_pair_order)];
-                                        hermite_norm(norm, l, p);
-                                        for (int t = 0; t < n; ++t) source += std::abs(rho[pos+t])*norm[t];
-                                }
+                                init_pair(pair, l, pos, ai, aj, ra, rb, sym);
+                                double norm[hermite_count(max_pair_order)];
+                                double source = scale_hermite_density(pair, rho+pos, norm);
                                 // The projected norm captures cancellation in rho.
                                 // The Cartesian L1 bound can be tighter when higher
                                 // orders use the triangle inequality above.
                                 pair.density = 2*sym*std::min(source, d*q[2*ij]);
                                 pair.bound = 2*sym*d*q[2*ij+1];
-                                for (int t = 0; t < n; ++t) rho[pos+t] *= pair.scale;
                                 continue;
                         }
                         // Translating both centers raises the Hermite order once.

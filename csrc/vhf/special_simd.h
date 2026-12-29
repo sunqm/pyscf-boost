@@ -678,8 +678,8 @@ template<int M>
 static inline KScale eval_k_boys(Vec p, Vec q, Vec d2, Vec* F) {
     Vec den = v_add(p, q);
     Vec pq = v_mul(p, q);
-    if (jk::rsh.omega) {
-        if (jk::rsh.ratio) {
+    if (jk::rsh.omega != 0) {
+        if (jk::rsh.ratio != 0) {
             // SR + ratio*LR = full + (ratio-1)*LR. Return the full scale
             // and multiply the LR term of order m by (d/d_lr)^(m+1/2),
             // using the clamped denominators of the two Boys evaluations.
@@ -726,7 +726,7 @@ static inline KScale eval_k_boys(Vec p, Vec q, Vec d2, Vec* F) {
 
 template<int N>
 static inline void eval_rys(Vec x, Vec rho, Vec pref, Vec* roots, Vec* weights) {
-    if (!jk::rsh.omega) {
+    if (jk::rsh.omega == 0) {
         eval_full_rys<N>(x, pref, roots, weights);
     } else if (jk::rsh.omega > 0) {
         Vec low = v_rsqrt(v_fmadd(rho, v_set1(1 / (jk::rsh.omega * jk::rsh.omega)), v_set1(1)));

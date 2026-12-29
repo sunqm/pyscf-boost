@@ -42,13 +42,7 @@ RKS and UKS with real, Hermitian float64 densities. The native integrator
 supports LDA, GGA, meta-GGA and VV10 energy and potential calculations.
 Response kernels are unsupported.
 
-**Experimental VV10 four-point grouping is enabled by default.** For weak
-interactions, one representative per four grid points reduces 16 pair
-evaluations to one. Accuracy can depend on grid ordering. To disable
-[this approximation](docs/dft/vv10.md#four-point-grouping-of-weak-interactions),
-set `mf._numint.vv10_coarse_graining = False` before `mf.kernel()`.
-
-Call `pyscf_boost.patch_pyscf.disable()` between calculations to restore PySCF.
+Call `pyscf_boost.patch_pyscf.disable()` to restore unpatched PySCF.
 
 ### Direct API
 
