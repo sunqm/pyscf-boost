@@ -152,6 +152,7 @@ class Grids(gg.Grids):
         if mol is not None:
             self.mol = mol
         self._panels = self._coords = self.weights = None
+        self._atm_idx = None
         self._screen = self._overlap = self._vpairs = None
         # Cached per-panel norms of AO values and gradients. NumInt uses them
         # to estimate roundoff and decide which density products can use FP32.
@@ -188,6 +189,7 @@ class Grids(gg.Grids):
         n_panels_cap = (ng + PANEL_SIZE - 1) // PANEL_SIZE
         panels_buf = np.empty((n_panels_cap, 3, PANEL_SIZE), dtype=np.float64)
         weights_buf = np.empty(ng, dtype=np.float64)
+        atm_idx_buf = np.empty(ng, dtype=np.int32)
         screen_buf = np.empty((n_panels_cap, mol.nbas), dtype=np.uint8)
         shell_sizes = np.diff(mol.ao_loc_nr())
         norm_offsets = np.empty(n_panels_cap + 1, dtype=np.int64)
@@ -198,13 +200,15 @@ class Grids(gg.Grids):
             shell_sizes.ctypes, ni.NBINS, ctypes.c_double(self.cutoff),
             n, ng, n_elements, n_angular_grids, *(table.ctypes for table in tables),
             atoms.ctypes, adjust.ctypes,
-            panels_buf.ctypes, weights_buf.ctypes, screen_buf.ctypes, norm_offsets.ctypes,
+            panels_buf.ctypes, weights_buf.ctypes, atm_idx_buf.ctypes,
+            screen_buf.ctypes, norm_offsets.ctypes,
         )
         n_panels_act = (ng_act + PANEL_SIZE - 1) // PANEL_SIZE
         panels_buf.flags.writeable = False
         self._panels = panels_buf[:n_panels_act]
         self._screen = screen_buf[:n_panels_act]
         self.weights = weights_buf[:ng_act]
+        self._atm_idx = atm_idx_buf[:ng_act]
 
         # Shell screening sizes the cache. NumInt fills the AO norms lazily.
         offsets = norm_offsets[:n_panels_act + 1]

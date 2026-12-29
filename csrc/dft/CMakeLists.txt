@@ -1,4 +1,4 @@
-set(XC_SRCS grids.cpp nr_numint.cpp vv10.cpp gaussian.cpp pbe.cpp b3lyp.cpp r2scan.cpp wb97.cpp)
+set(XC_SRCS grids.cpp nr_numint.cpp grad_rks.cpp vv10.cpp gaussian.cpp pbe.cpp b3lyp.cpp r2scan.cpp wb97.cpp)
 add_library(xc_avx2 OBJECT ${XC_SRCS})
 add_library(xc_avx512 OBJECT ${XC_SRCS})
 

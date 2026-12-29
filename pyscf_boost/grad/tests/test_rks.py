@@ -1,10 +1,12 @@
 import numpy as np
 import pytest
 from pyscf import dft, gto, scf
+from pyscf.grad import rks
 
 from pyscf_boost.dft.gen_grid import Grids
 from pyscf_boost.dft.numint import NumInt
 from pyscf_boost.grad.rks import get_exc_full_response
+from pyscf_boost.tests.test_isa import isa
 
 
 @pytest.mark.parametrize('xc', ['LDA,VWN', 'PBE', 'R2SCAN'])
@@ -27,3 +29,23 @@ def test_exc_full_response(xc):
     step = 1e-4
     dz = (energy(step) - energy(-step)) / (2 * step)
     np.testing.assert_allclose(grad, [[0, 0, -dz], [0, 0, dz]], atol=1e-6)
+
+
+@pytest.mark.usefixtures('isa')
+@pytest.mark.parametrize('xc', ['B3LYP', 'WB97M-V', 'CAM-B3LYP', 'WB97X'])
+def test_low_rank_response(xc):
+    # A nonsymmetric geometry exercises all three components and f-shell Hessians.
+    mol = gto.M(atom='O 0 0 0; H .1 -.76 .59; H .35 .73 .6', basis='cc-pvtz', verbose=0)
+    dm = scf.RHF(mol).run().make_rdm1()
+    grids = Grids(mol)
+    ref_grid = dft.gen_grid.Grids(mol)
+    grids.level = ref_grid.level = 0
+    # Reuse the grid and AO norms populated by the SCF integration.
+    ni = NumInt()
+    ni.nr_rks(mol, grids, xc, dm)
+    grad, zero = get_exc_full_response(ni, mol, grids, xc, dm)
+    ref, vmat = rks.get_vxc_full_response(dft.numint.NumInt(), mol, ref_grid, xc, dm)
+    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
+        ref[ia] += 2 * np.einsum('xij,ji->x', vmat[:, p0:p1], dm[:, p0:p1])
+    assert zero == 0
+    np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)

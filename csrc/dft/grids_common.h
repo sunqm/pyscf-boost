@@ -31,6 +31,67 @@ static inline BVec complement_product(BVec p, BVec f) {
     return bfnma(p, f, p);  // p * (1 - f)
 }
 
+// Choose one set of nearby atoms for the whole spatial panel. Their
+// products and the denominator bound are still evaluated per point.
+// becke_near_products processes six atoms in two passes of three on AVX-512
+// or three passes of two on AVX2. Both loops assume this group size.
+constexpr int becke_near = 6;
+static void select_becke_atoms(int n, int n_pad, int m,
+                               const double *bx, const double *by, const double *bz,
+                               const double *atoms_x, const double *atoms_y, const double *atoms_z,
+                               double *d2_vec, uint8_t *tag, int *S, int *rest,
+                               double *prev_center, double &reuse, bool first) {
+    constexpr int K = becke_near;
+    const int kmid = m >> 1, klast = m - 1;
+    const double third = 1.0 / 3.0;
+    const double cx = (bx[0] + bx[kmid] + bx[klast]) * third;
+    const double cy = (by[0] + by[kmid] + by[klast]) * third;
+    const double cz = (bz[0] + bz[kmid] + bz[klast]) * third;
+
+    // Only the candidate indices are reused. The grid builder sets first
+    // at chunk boundaries for reproducible selection. Gradient workers
+    // retain their own candidates across chunks and recompute every weight.
+    double dx = cx - prev_center[0], dy = cy - prev_center[1], dz = cz - prev_center[2];
+    if (!first && dx * dx + dy * dy + dz * dz <= reuse) return;
+    prev_center[0] = cx;
+    prev_center[1] = cy;
+    prev_center[2] = cz;
+
+    const BVec vcx = bset1(cx), vcy = bset1(cy), vcz = bset1(cz);
+    for (int i = 0; i < n_pad; i += BLANES) {
+        BVec dx = bload(atoms_x + i) - vcx;
+        BVec dy = bload(atoms_y + i) - vcy;
+        BVec dz = bload(atoms_z + i) - vcz;
+        bstore(d2_vec + i, bfma(dx, dx, bfma(dy, dy, dz * dz)));
+    }
+
+    double S_dist[K];
+    for (int t = 0; t < K; ++t) { S[t] = -1; S_dist[t] = 1e300; }
+    for (int i = 0; i < n; ++i) {
+        double dr2 = d2_vec[i];
+        if (dr2 < S_dist[K - 1]) {
+            int pos = K - 1;
+            while (pos > 0 && dr2 < S_dist[pos - 1]) {
+                S_dist[pos] = S_dist[pos - 1];
+                S[pos] = S[pos - 1];
+                --pos;
+            }
+            S_dist[pos] = dr2;
+            S[pos] = i;
+        }
+    }
+
+    // Squared distances make this a displacement of up to one quarter
+    // of the sixth atom's distance. Reuse can change which products are
+    // completed first, but the omission budget is recomputed per point.
+    reuse = S_dist[K - 1] / 16;
+    for (int t = 0; t < K; ++t) tag[S[t]] = 1;
+    int n_rest = 0;
+    for (int i = 0; i < n; ++i)
+        if (!tag[i]) rest[n_rest++] = i;
+    for (int t = 0; t < K; ++t) tag[S[t]] = 0;
+}
+
 namespace {
 // Output and running bounds for one element's radial-angular product grid.
 struct AtomicGrid {

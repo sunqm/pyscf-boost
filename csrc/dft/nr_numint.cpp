@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstring>
 #include <omp.h>
 #include <cstdint>
@@ -9,26 +10,11 @@
 #include "gaussian.h"
 #include "../common/utils.h"
 
-#ifdef __AVX512F__
-#include "numint_avx512.h"
-#else
-#include "numint_avx2.h"
-#endif
+#include "density.h"
 
 namespace DFT_SIMD {
 
 using std::vector;
-constexpr int B = DFT_PANEL_SIZE;
-// Density fields per spin, matching _XC_FIELDS in numint.py.
-constexpr int lda_nvars = 1;  // rho
-constexpr int gga_nvars = 4;  // rho and its gradient
-constexpr int mgga_nvars = 5; // rho, gradient and tau
-// Four 64-point meta-GGA fields occupy 32 FP64 or 16 FP32 cache lines.
-// Pad each AO by one 64-byte line so successive AOs cycle through L1
-// sets instead of repeatedly hitting a few sets at the same point.
-constexpr int mgga_ao_stride = 4 * B + 8;
-constexpr int float_stride = 4 * B + 16;
-
 // Size the compact AO buffers before integration. A pair can contribute
 // when its two bins sum to at least bins, the smaller of dbins and vbins.
 // A shell below lowest[panel] fails even with the strongest partner.
@@ -53,10 +39,11 @@ static void panel_widths(int nb, int nbas, int bins, const int *ao_loc,
 
 // Evaluate one panel in shell order, writing directly into descending bin
 // order. Each AO's eligible partners then form a prefix of the packed panel.
-static void eval_panel(int panel, bool cart, int nbas, const int *atm, const int *bas,
-                       const double *env, const int *ao_loc, const double *coords,
-                       const uint8_t *mask, const int *lowest, int *active_shells, int *ao_index,
-                       uint8_t *ao_bins, double *ao, float *ao32, vector<double> &scratch, int nc) {
+int eval_panel(int panel, bool cart, int nbas, const int *atm, const int *bas,
+               const double *env, const int *ao_loc, const double *coords,
+               const uint8_t *mask, const int *lowest, int *active_shells, int *ao_index,
+               uint8_t *ao_bins, double *ao, float *ao32, std::vector<double> &scratch,
+               int nc, ShellRadials *save) {
     alignas(64) double xyz[4 * B];
     const uint8_t *shell_bins = mask + size_t(panel) * nbas;
     int nshell = 0;
@@ -86,12 +73,17 @@ static void eval_panel(int panel, bool cart, int nbas, const int *atm, const int
     // derivatives. Meta-GGA needs all four products for tau, its fifth
     // density component.
     //
-    // nc   ao layout                        ao_stride        field_stride   ao32 per AO
-    // 1    [AO][point]                      B                0              B values
-    // 4    [field][AO][point]               B                nao * B        B values
-    // 5    [AO][field][point] + padding     mgga_ao_stride   B              float_stride
+    // LDA gradients need first derivatives for the center response.
+    // Passing save requests those derivatives even when nc == 1.
+    //
+    // nc         ao layout                     ao_stride        field_stride   ao32 per AO
+    // 1, !save   [AO][point]                   B                0              B values
+    // 1, save    [field][AO][point]            B                nao * B        B values
+    // 4          [field][AO][point]            B                nao * B        B values
+    // 5          [AO][field][point] + padding  mgga_ao_stride   B              float_stride
     const int ao_stride = nc == mgga_nvars ? mgga_ao_stride : B;
-    const int field_stride = nc == lda_nvars ? 0 : (nc == mgga_nvars ? B : nao * B);
+    const int field_stride = nc == lda_nvars && !save ? 0 : (nc == mgga_nvars ? B : nao * B);
+    int rad_off = 0;
     int last_atom = -1;
     for (int i = 0; i < nshell; ++i) {
         const int shell = active_shells[i];
@@ -114,20 +106,17 @@ static void eval_panel(int panel, bool cart, int nbas, const int *atm, const int
         if (atom != last_atom) {
             last_atom = atom;
             const double *points = coords + size_t(panel) * 3 * B;
-#pragma omp simd
-            for (int g = 0; g < B; ++g) {
-                double x = points[g] - center[0];
-                double y = points[B + g] - center[1];
-                double z = points[2 * B + g] - center[2];
-                xyz[g] = x;
-                xyz[B + g] = y;
-                xyz[2 * B + g] = z;
-                xyz[3 * B + g] = x*x + y*y + z*z;
-            }
+            relative_coords(points, center, xyz);
         }
 
-        eval_ao(dst, ao_stride, field_stride, cart, l, xyz,
-                alpha, coeff, nprim, nctr, scratch);
+        double *rad = nullptr;
+        if (save && nc != lda_nvars) {
+            save->ao_offset[i] = first;
+            save->radial_offset[i] = rad_off;
+            rad = save->values + rad_off;
+            rad_off += shell_radial_size(cart, l, nprim, nctr);
+        }
+        eval_ao(dst, ao_stride, field_stride, cart, l, xyz, alpha, coeff, nprim, nctr, scratch, rad);
         // Convert once while this shell is hot. Both spins and both products
         // reuse the values. Only meta-GGA contracts all three derivatives.
         if (ao32) {
@@ -140,6 +129,7 @@ static void eval_panel(int panel, bool cart, int nbas, const int *atm, const int
             }
         }
     }
+    return nshell;
 }
 
 // Shell maxima of a Hermitian real density. Inspect just the lower
@@ -189,8 +179,7 @@ static void mask_dm(int nbas, const int *ao_loc, const uint8_t *pairs,
 // call to disable coefficient trimming, pointwise CS screening and FP32.
 static double screen_density(int ns, int nbas, const int *bas, const int *ao_loc,
                              const double *dm, const double *overlap, double cutoff,
-                             double *screened,
-                             double &max_dm, bool &imbalanced) {
+                             double *screened, double &max_dm, bool &imbalanced) {
     const size_t matrix_size = size_t(ao_loc[nbas]) * ao_loc[nbas];
     const size_t npairs = size_t(nbas) * nbas;
     std::unique_ptr<double[]> bounds(new double[ns * npairs]);
@@ -227,6 +216,48 @@ static double screen_density(int ns, int nbas, const int *bas, const int *ao_loc
         mask_dm(nbas, ao_loc, keep.data(), dm + spin * matrix_size, screened + spin * matrix_size);
     }
     return dcut;
+}
+
+DensityScreen::DensityScreen(int ns, int nbas, const int *bas, const int *ao_loc,
+                             const double *input, const double *overlap, int bins,
+                             double grid_cutoff, double cutoff, bool &imbalanced) {
+    // A product of two AO amplitudes adds their logarithmic labels.
+    // Large coefficients can rescue a pair below the nominal density cutoff.
+    const double bin_scale = -bins / std::log(std::min(grid_cutoff, .1));
+    auto pair_bins = [&](double tol) {
+        return 2 * bins - int(bins * std::log(tol) / std::log(grid_cutoff));
+    };
+    vbins = pair_bins(grid_cutoff * 100);
+    dbins = vbins;
+    // VV10's matrix-only pass reuses the first pass's imbalance decision.
+    if (input) {
+        const int nao = ao_loc[nbas];
+        dm.reset(new double[size_t(ns) * nao * nao]);
+        double max_dm;
+        dcut = screen_density(ns, nbas, bas, ao_loc, input, overlap, cutoff,
+                              dm.get(), max_dm, imbalanced);
+        dbins = pair_bins(dcut) - int(std::ceil(bin_scale * std::log(max_dm)));
+
+        // The screened density changes on every call. Share the larger row
+        // norm across spin channels so both halves of a UKS tile use one split.
+        if (!imbalanced) {
+            row_norm2.resize(nao);
+            for (int i = 0; i < nao * ns; ++i) {
+                const double *row = dm.get() + size_t(i)*nao;
+                double sum = 0.;
+#pragma omp simd reduction(+:sum)
+                for (int j = 0; j < nao; ++j) sum += row[j]*row[j];
+                row_norm2[i % nao] = std::max(row_norm2[i % nao], sum);
+            }
+
+            // Leave 10 bins of margin when trimming small D coefficients.
+            // Earlier trimming distorts density derivatives in diffuse tails.
+            constexpr int trim_margin = 10;
+            for (int t = std::max(dbins, 0); t <= 510; ++t)
+                threshold[t] = std::exp((dbins - trim_margin - 1 - t) / bin_scale);
+        }
+    }
+    scale = imbalanced ? 0. : bin_scale;
 }
 
 // Parallel-zero only the vpairs-eligible lower triangle of vs before chunk
@@ -311,15 +342,22 @@ static void finish_v(int ns, int nbas, const int *ao_loc, const uint8_t *vpairs,
     }
 }
 
-// Let LibXC handle its density floors for the whole panel if any spin
-// density is <= 1e-8 or the minority spin is below 1e-4 of the majority.
-static bool use_local_gga(const double *rho, int ns) {
-    for (int i = 0; i < B * ns; ++i)
-        if (rho[i] <= 1e-8) return false;
-    if (ns == 2) {
-        for (int i = 0; i < B; ++i) {
-            const double a = rho[2*i], b = rho[2*i+1];
-            if (a < 1e-4 * b || b < 1e-4 * a) return false;
+// LibXC 7.2.2 screens total density below 1e-15 and treats each spin
+// channel separately at the same floor. RKS has two channels at rho/2.
+// Defer these panels so each component applies its own limiting formula.
+static bool prepare_local_xc(const double *rho, double *sigma, double *tau, int ns, int nc) {
+    constexpr double density_floor = 1e-15;
+    const double floor = ns == 1 ? 2*density_floor : density_floor;
+    for (int i = 0; i < ns*B; ++i) {
+        if (rho[i] <= floor) return false;
+        const int j = ns == 1 ? i : 3*(i/2) + 2*(i%2);
+        // The same-spin sigma floor is density_floor^(8/3).
+        sigma[j] = std::max(sigma[j], 1e-40);
+        if (nc == mgga_nvars) {
+            tau[i] = std::max(tau[i], 1e-20);
+            // LibXC differentiates the von Weizsäcker bound when it
+            // replaces tau. Keep its rounding allowance at equality.
+            if (8*rho[i]*tau[i] < (1 - 256*DBL_EPSILON)*sigma[j]) return false;
         }
     }
     return true;
@@ -327,9 +365,9 @@ static bool use_local_gga(const double *rho, int ns) {
 
 // Keep spin-interleaved LibXC inputs, component outputs and the
 // derivative chain rule in worker-local storage.
-static void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
-                         const int *nvar, const double *fac, int ns, int nc, int size,
-                         const double *rho, const double *weights, double *exc, double *wv) {
+void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
+                  const int *nvar, const double *fac, int ns, int nc, int size,
+                  const double *rho, const double *weights, double *exc, double *wv) {
     alignas(64) double density[2 * B], sigma[3 * B], tau[2 * B], lapl[2 * B];
     const int nsigma = (ns == 1) ? 1 : 3;
     for (int s = 0; s < ns; ++s) {
@@ -362,16 +400,16 @@ static void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn,
     // RKS        1     1       1           1
     // UKS        1     a,b     aa,ab,bb    a,b
     alignas(64) double raw[8 * B] = {}, buf[8 * B];
-    // A declined panel uses LibXC for all its components.
-    if (local_xc == LocalXC::R2SCAN) {
-        if (r2scan(B, density, sigma, tau, raw, ns)) nfn = 0;
-    } else if (local_xc == LocalXC::WB97MV) {
-        if (wb97mv(B, density, sigma, tau, raw, ns)) nfn = 0;
-    } else if (local_xc != LocalXC::LibXC && use_local_gga(density, ns)) {
-        if (local_xc == LocalXC::B3LYP || local_xc == LocalXC::CAMB3LYP)
+    // LibXC evaluates all components of panels that need limiting formulas.
+    if (local_xc != LocalXC::LibXC && prepare_local_xc(density, sigma, tau, ns, nc)) {
+        if (local_xc == LocalXC::R2SCAN)
+            r2scan(B, density, sigma, tau, raw, ns);
+        else if (local_xc == LocalXC::WB97MV)
+            wb97mv(density, sigma, tau, raw, ns);
+        else if (local_xc == LocalXC::B3LYP || local_xc == LocalXC::CAMB3LYP)
             b3lyp(B, local_xc, density, sigma, raw, ns);
         else if (local_xc == LocalXC::WB97X || local_xc == LocalXC::WB97XD || local_xc == LocalXC::WB97XV)
-            wb97x(B, local_xc, density, sigma, raw, ns);
+            wb97x(local_xc, density, sigma, raw, ns);
         else
             pbe(B, local_xc == LocalXC::PBE0 ? 0.75 : 1.0, density, sigma, raw, ns);
         nfn = 0;
@@ -442,51 +480,6 @@ constexpr int mr = rows * lanes;
 // term occurs twice by symmetry and tau contributes 3 directions at
 // half weight each, giving the factors 2 and 1.5.
 constexpr int cs_floor = lanes == 8 ? 48 : 16;
-
-// Accumulate only after the contraction so FP32 products are widened
-// before addition and earlier FP64 contributions retain their precision.
-template<bool add>
-static inline void store_result(double *dst, Vec x) {
-    if constexpr (add) x += loadv(dst);
-    storev(dst, x);
-}
-
-template<bool add>
-static inline void store_result(double *dst, Vecf x) {
-    store_wide<add>(dst, x);
-}
-
-// GGA packs D_ij once. The direct product initializes T_i with D_ij * AO_j.
-// reflect reads that block transposed to add D_ij^T * AO_i to earlier
-// rows T_j. The separate add flag accumulates a split density product
-// without changing the indexing of D.
-template <bool reflect = false, int nr = rows, int nc = cols, bool add = false, class T>
-__attribute__((always_inline)) static inline void contract_tile(
-        int depth, const T *__restrict__ a, int lda,
-        const T *__restrict__ b, int ldb, double *__restrict__ v, int ldv,
-        int vector_stride = sizeof(Vec) / sizeof(T)) {
-    using V = decltype(loadv(a));
-    constexpr int width = sizeof(V)/sizeof(T);
-    V sum[nc][nr] = {};
-#pragma GCC unroll 2
-    for (int k = 0; k < depth; ++k) {
-        V x[nr];
-#pragma GCC unroll 4
-        for (int j = 0; j < nr; ++j) x[j] = loadv(a + size_t(k) * lda + vector_stride * j);
-#pragma GCC unroll 12
-        for (int i = 0; i < nc; ++i) {
-            const T y = b[reflect ? k * ldb + i : i * ldb + k];
-#pragma GCC unroll 4
-            for (int j = 0; j < nr; ++j) sum[i][j] += x[j] * y;
-        }
-    }
-#pragma GCC unroll 12
-    for (int i = 0; i < nc; ++i) {
-#pragma GCC unroll 4
-        for (int j = 0; j < nr; ++j)
-            store_result<reflect || add>(v + i * ldv + j * width, sum[i][j]);
-    }
-}
 
 template <int depth>
 __attribute__((noinline)) static void matrix_tile(const double *a, int lda, const double *b,
@@ -640,106 +633,6 @@ static inline int padded_cols(int n) {
     return (n + cols - 1) / cols * cols;
 }
 
-// Density contraction T[i,g] = sum_j D[i,j] * AO[j,g] for one spin and field.
-// A panel holds B = 64 grid points g (the last may be partial) and n active
-// AOs sorted by decreasing screening bin. A band packs consecutive output
-// rows i of D together. Its depth k counts screened partner AOs j in [0,k).
-// A tile computes six output columns (spin, i) with SIMD across points g.
-// GGA packs 24 rows per spin in four tiles and reuses the off-diagonal
-// coefficients for the reflected product, interchanging i and j. LDA and
-// meta-GGA pack one tile per band, six RKS rows or three rows per UKS spin.
-constexpr int density_cols = 6;
-constexpr int dm_rows = lanes / 2;
-constexpr int density_band = 24;
-static_assert(density_band % density_cols == 0); // Only the last band needs edge padding.
-
-static inline int padded_d(int n) {
-    return (n + density_cols - 1) / density_cols * density_cols;
-}
-
-template <int m, bool reflect = false, bool add = false, class T>
-__attribute__((always_inline)) static inline void density_product(
-        int k, const T *a, const T *d, int ldd, double *out) {
-    constexpr int lda = m == B ? B : (sizeof(T) == 4 ? float_stride : mgga_ao_stride);
-    constexpr int step = dm_rows * sizeof(Vec) / sizeof(T);
-    for (int g = 0; g < m; g += step) {
-        contract_tile<reflect, dm_rows, density_cols, add>(k, a + g, lda, d, ldd, out + g, m);
-    }
-}
-
-// Sorted bins give a staircase of admissible pairs. Shrink j until ao_bins[j - 1]
-// pairs with ao_bins[row] at or above the pair-bin cutoff.
-static inline int shrink_limit(const uint8_t *ao_bins, int bins, int row, int j) {
-    const int need = bins - ao_bins[row];
-    while (j > 0 && ao_bins[j - 1] < need) --j;
-    return j;
-}
-
-static inline void store_pair(double *dst, __m128d x) { _mm_storeu_pd(dst, x); }
-static inline void store_pair(float *dst, __m128d x) {
-    const __m128 pair = _mm_cvtpd_ps(x);
-    std::memcpy(dst, &pair, 2 * sizeof(float));
-}
-
-// Pack a horizontal band [i0, i0 + width) of the density matrix into tile,
-// trimming negligible coefficients and halving the diagonal block
-// for LDA and meta-GGA. Returns the maximum active column extent across the band.
-template<class T>
-static int pack_density_band(int i0, int width, int ld, int &end, int before,
-                             int nc, int group, int nao, int bins,
-                             const double *threshold, const int *ao_index,
-                             const uint8_t *ao_bins, const double *dm, T *tile) {
-    int max_extent = 0;
-    for (int u = 0; u < group; ++u) {
-        int extent = 0;
-        end = before;
-        const double *dm_u = dm + size_t(u) * nao * nao;
-        auto row_end = [&](int row_idx, const double *row) {
-            end = shrink_limit(ao_bins, bins, row_idx, end);
-            int stop = std::min(end, ld);
-            while (stop > extent &&
-                   std::abs(row[ao_index[stop - 1]]) <
-                   threshold[ao_bins[row_idx] + ao_bins[stop - 1]]) {
-                --stop;
-            }
-            extent = std::max(extent, stop);
-            return stop;
-        };
-
-        for (int i = i0; i < i0 + width; ++i) {
-            const double *row = dm_u + size_t(ao_index[i]) * nao;
-            const int stop = row_end(i, row);
-            T *dst = tile + (u * width + i - i0) * ld;
-            const int mid = (nc == gga_nvars) ? stop : std::min(i0, stop);
-            // Pair independent indexed loads into contiguous stores.
-            int j = 0;
-            if (nc == gga_nvars && i + 1 < i0 + width) {
-                // Reuse the index loads across adjacent rows.
-                ++i;
-                const double *other = dm_u + size_t(ao_index[i]) * nao;
-                const int second = row_end(i, other);
-                const int common = std::min(stop, second);
-                for (; j + 1 < common; j += 2) {
-                    const int x = ao_index[j], y = ao_index[j + 1];
-                    store_pair(dst + j, _mm_set_pd(row[y], row[x]));
-                    store_pair(dst + ld + j, _mm_set_pd(other[y], other[x]));
-                }
-                for (int h = j; h < second; ++h) dst[ld + h] = other[ao_index[h]];
-                std::fill(dst + ld + second, dst + 2 * ld, 0.0);
-            }
-            for (; j + 3 < mid; j += 4) {
-                store_pair(dst + j, _mm_set_pd(row[ao_index[j + 1]], row[ao_index[j]]));
-                store_pair(dst + j + 2, _mm_set_pd(row[ao_index[j + 3]], row[ao_index[j + 2]]));
-            }
-            for (; j < mid; ++j) dst[j] = row[ao_index[j]];
-            for (int h = mid; h < stop; ++h) dst[h] = 0.5 * row[ao_index[h]];
-            std::fill(dst + stop, dst + ld, 0.0);
-        }
-        max_extent = std::max(max_extent, extent);
-    }
-    return max_extent;
-}
-
 // Grids.build reserves _ao_norms. On first use, panel_norms caches AO
 // magnitudes so later SCF iterations can change D without rescanning
 // the panel. Both spins share one a_i per AO, the maximum absolute
@@ -754,9 +647,7 @@ static int pack_density_band(int i0, int width, int ld, int &end, int before,
 // With fixed grid bins, screening changes only the length of the
 // sorted prefix. Recompute from the first affected group, including
 // a partial group at the boundary, and refresh all suffix sums.
-struct AONorm { float band, tail; };
-
-static const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc) {
+const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc) {
     float &cached_nao = record->band;
     float &cached_fields = record->tail;
     AONorm *p = record + 1;
@@ -796,55 +687,6 @@ static const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc
         p[j].tail = tail;
     }
     return p;
-}
-
-// Return the number of partners to contract in FP64 before coefficient
-// trimming. Zero means the whole band qualifies for FP32. GGA reuses the
-// same packed D in both directions, so it needs one precision per band.
-// LDA and meta-GGA can instead split at a multiple of density_cols = 6 partners.
-// The cached suffix [j,n) covers all active partners from j onward.
-// After packing, the caller rechecks that a mixed suffix still has at
-// least 4*lanes partners to amortize the second product and FP64 update.
-static int split_depth(const AONorm *ao_norms, int band_start, int band_width,
-                       int n_partners, double max_dm_row_norm2, double fp32_limit, int density_components) {
-    double band_norm2 = 0;
-    for (int row = 0; row < band_width; row += 3)
-        band_norm2 += ao_norms[(band_start + row)/3].band;
-    const double scale2 = band_norm2 * max_dm_row_norm2;
-    if (scale2 * ao_norms[0].tail <= fp32_limit) return 0;
-    if (density_components == gga_nvars) return n_partners;
-
-    // Find the first eligible FP32 suffix. Each six-partner block spans
-    // two cached groups of three AOs.
-    constexpr int min_fp32_partners = 4 * lanes;
-    int lo_block = 0, hi_block = (n_partners - min_fp32_partners) / density_cols;
-    if (hi_block <= 0 || scale2 * ao_norms[2*hi_block].tail > fp32_limit) return n_partners;
-    while (lo_block + 1 < hi_block) {
-        int mid_block = (lo_block + hi_block) / 2;
-        if (scale2 * ao_norms[2*mid_block].tail <= fp32_limit) hi_block = mid_block;
-        else lo_block = mid_block;
-    }
-    return density_cols * hi_block;
-}
-
-// Use one packed band in both directions. Widen before adding a reflected
-// product to the double-precision sums of earlier bands.
-template<class T>
-static void gga_product(int i0, int width, int k, int ld, int bins, const uint8_t *ao_bins,
-                        const T *ao, const T *tile, double *tmp) {
-    int depth = k;
-    for (int i = 0; i < width; i += density_cols) {
-        // Later tiles cannot extend beyond their strongest row.
-        depth = shrink_limit(ao_bins, bins, i0 + i, depth);
-        density_product<B>(depth, ao, tile + i * ld, ld, tmp + (i0 + i) * B);
-    }
-    const int left = std::min(i0, k);
-    int last = i0 + width;
-    for (int j = 0; j < left; j += density_cols) {
-        // A preceding AO can meet only a prefix of this band.
-        last = shrink_limit(ao_bins, bins, j, last);
-        density_product<B, true>(last - i0, ao + i0 * B, tile + j, ld, tmp + j * B);
-    }
 }
 
 // Form rho and, when requested, its gradient and tau. GGA handles one spin
@@ -978,9 +820,9 @@ __attribute__((noinline)) static void eval_panel_density(int n, int nc, int grou
             // GGA shares the packed band across short reflected updates.
             // Use the same precision for both directions and all four tiles.
             if (!split) {
-                gga_product(i0, width, k, ld, bins, ao_bins, ao32, packed, tmp);
+                symmetric_product(i0, width, k, ld, bins, ao_bins, ao32, packed, tmp);
             } else {
-                gga_product(i0, width, k, ld, bins, ao_bins, ao, tile, tmp);
+                symmetric_product(i0, width, k, ld, bins, ao_bins, ao, tile, tmp);
             }
         }
     }
@@ -1964,45 +1806,9 @@ void integrate(
     const double matrix_limit = fp_scale * fp_scale / (double(nb) * depth);
     const int nao = ao_loc[nbas];
     const size_t matrix_size = size_t(nao) * nao;
-    // A product of two AO amplitudes adds their logarithmic labels.
-    // Large coefficients can rescue a pair below the nominal density cutoff.
-    const double bin_scale = -bins / std::log(std::min(grid_cutoff, .1));
-    auto pair_bins = [&](double tol) {
-        return 2 * bins - int(bins * std::log(tol) / std::log(grid_cutoff));
-    };
-    const int vbins = pair_bins(grid_cutoff * 100);
-    int dbins = vbins;
-    std::unique_ptr<double[]> dms;
-    vector<double> row_norm2;
-    // Two uint8_t AO labels sum to 0..510.
-    double threshold[511] = {};
-    if (build_density) {
-        dms.reset(new double[ns * matrix_size]);
-        double max_dm;
-        const double dcut = screen_density(ns, nbas, bas, ao_loc, dm, overlap, cutoff,
-                                           dms.get(), max_dm, imbalanced);
-        dbins = pair_bins(dcut) - int(std::ceil(bin_scale * std::log(max_dm)));
-
-        // The screened density changes on every call. Share the larger row
-        // norm across spin channels so both halves of a UKS tile use one split.
-        if (!imbalanced) {
-            row_norm2.resize(nao);
-            for (int i = 0; i < nao * ns; ++i) {
-                const double *row = dms.get() + size_t(i)*nao;
-                double sum = 0.;
-#pragma omp simd reduction(+:sum)
-                for (int j = 0; j < nao; ++j) sum += row[j]*row[j];
-                row_norm2[i % nao] = std::max(row_norm2[i % nao], sum);
-            }
-
-            // Leave 10 bins of margin when trimming small D coefficients.
-            // Earlier trimming distorts density derivatives in diffuse tails.
-            constexpr int trim_margin = 10;
-            for (int t = std::max(dbins, 0); t <= 510; ++t)
-                threshold[t] = std::exp((dbins - trim_margin - 1 - t) / bin_scale);
-        }
-    }
-    const double scale = imbalanced ? 0. : bin_scale;
+    const DensityScreen screen(ns, nbas, bas, ao_loc, dm, overlap, bins, grid_cutoff, cutoff, imbalanced);
+    const int dbins = screen.dbins, vbins = screen.vbins;
+    const double scale = screen.scale;
     vector<int> widths(nb), lowest(nb);
     // The optional density callback also needs the matrix-eligible AO prefix.
     const int active_bins = (build_matrix || store_panel) ? std::min(dbins, vbins) : dbins;
@@ -2127,11 +1933,11 @@ void integrate(
 
                     const int group = (nc == gga_nvars) ? 1 : ns;
                     for (int spin = 0; spin < ns; spin += group) {
-                        eval_panel_density(active_nao, nc, group, nao, dbins, threshold,
+                        eval_panel_density(active_nao, nc, group, nao, dbins, screen.threshold,
                                            ao_index.data(), ao_bins.data(), ao,
-                                           dms.get() + spin * matrix_size,
+                                           screen.dm.get() + spin * matrix_size,
                                            den + spin * nc * B, work, norms,
-                                           limit, row_norm2.data(), values, packed);
+                                           limit, screen.row_norm2.data(), values, packed);
                     }
 
                     if (build_matrix) {

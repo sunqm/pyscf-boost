@@ -182,66 +182,6 @@ static void becke_panel_small_simd(int n, int m, const double *bx, const double 
         weights_dst[k] = vol[k] * p[size_t(own[k]) * B + k] / sigma[k];
 }
 
-// Choose one set of nearby atoms for the whole spatial panel. Their
-// products and the denominator bound are still evaluated per point.
-// becke_near_products processes six atoms in two passes of three on AVX-512
-// or three passes of two on AVX2. Both loops assume this group size.
-constexpr int becke_near = 6;
-static void select_becke_atoms(int n, int n_pad, int m,
-                               const double *bx, const double *by, const double *bz,
-                               const double *atoms_x, const double *atoms_y, const double *atoms_z,
-                               double *d2_vec, uint8_t *tag, int *S, int *rest,
-                               double *prev_center, double &reuse, bool first) {
-    constexpr int K = becke_near;
-    const int kmid = m >> 1, klast = m - 1;
-    const double third = 1.0 / 3.0;
-    const double cx = (bx[0] + bx[kmid] + bx[klast]) * third;
-    const double cy = (by[0] + by[kmid] + by[klast]) * third;
-    const double cz = (bz[0] + bz[kmid] + bz[klast]) * third;
-
-    // Nearby panels can share the six candidates. Restart at chunk
-    // boundaries so the selection is independent of worker scheduling.
-    double dx = cx - prev_center[0], dy = cy - prev_center[1], dz = cz - prev_center[2];
-    if (!first && dx * dx + dy * dy + dz * dz <= reuse) return;
-    prev_center[0] = cx;
-    prev_center[1] = cy;
-    prev_center[2] = cz;
-
-    const BVec vcx = bset1(cx), vcy = bset1(cy), vcz = bset1(cz);
-    for (int i = 0; i < n_pad; i += BLANES) {
-        BVec dx = bload(atoms_x + i) - vcx;
-        BVec dy = bload(atoms_y + i) - vcy;
-        BVec dz = bload(atoms_z + i) - vcz;
-        bstore(d2_vec + i, bfma(dx, dx, bfma(dy, dy, dz * dz)));
-    }
-
-    double S_dist[K];
-    for (int t = 0; t < K; ++t) { S[t] = -1; S_dist[t] = 1e300; }
-    for (int i = 0; i < n; ++i) {
-        double dr2 = d2_vec[i];
-        if (dr2 < S_dist[K - 1]) {
-            int pos = K - 1;
-            while (pos > 0 && dr2 < S_dist[pos - 1]) {
-                S_dist[pos] = S_dist[pos - 1];
-                S[pos] = S[pos - 1];
-                --pos;
-            }
-            S_dist[pos] = dr2;
-            S[pos] = i;
-        }
-    }
-
-    // Squared distances make this a displacement of up to one quarter
-    // of the sixth atom's distance. Reuse can change which products are
-    // completed first, but the omission budget is recomputed per point.
-    reuse = S_dist[K - 1] / 16;
-    for (int t = 0; t < K; ++t) tag[S[t]] = 1;
-    int n_rest = 0;
-    for (int i = 0; i < n; ++i)
-        if (!tag[i]) rest[n_rest++] = i;
-    for (int t = 0; t < K; ++t) tag[S[t]] = 0;
-}
-
 // For each point with owner A, the Becke weight is vol * P_A / sum_i P_i,
 // where P_i is the product of switches s_ij over j != i. Each switch is
 // in [0, 1], so a partial product bounds the finished product from above.
@@ -707,7 +647,8 @@ int build_native_grid(
         const double *angular_coords_weights, const int *angular_offsets,
         const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets) {
+        double *panels_out, double *weights_out, int32_t *atm_idx_out,
+        uint8_t *screen_out, int64_t *norm_offsets) {
     // 1. Expand and bound each element's radial-angular grid once.
     const size_t u_tot = element_grid_offsets[n_elements];
     std::unique_ptr<double[]> storage(new double[4 * u_tot]);
@@ -1013,6 +954,7 @@ int build_native_grid(
 
             double *opan = panels_out + size_t(pb) * 3 * B;
             double *ow = weights_out + size_t(pb) * B;
+            int32_t *oown = atm_idx_out + size_t(pb) * B;
             int c = 0;
             for (int k = 0; k < m; ++k) {
                 double w = w_panel[k];
@@ -1021,6 +963,7 @@ int build_native_grid(
                     opan[B + c]     = by[k];
                     opan[2 * B + c] = bz[k];
                     ow[c]           = w;
+                    oown[c]         = own[k];
                     ++c;
                 }
             }
@@ -1032,6 +975,7 @@ int build_native_grid(
                 std::copy_n(by, m, opan + B);
                 std::copy_n(bz, m, opan + 2 * B);
                 std::copy_n(w_panel, m, ow);
+                std::copy_n(own, m, oown);
             }
         }
     }
@@ -1075,6 +1019,7 @@ int build_native_grid(
                             std::memmove(out + (3 + axis) * B, src + first, (c - first) * sizeof(double));
                     }
                     std::memmove(weights_out + dst, src_w, c * sizeof(double));
+                    std::memmove(atm_idx_out + dst, atm_idx_out + size_t(pb) * B, c * sizeof(int32_t));
                 }
                 lo = hi;
             }

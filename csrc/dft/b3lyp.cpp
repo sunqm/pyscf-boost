@@ -49,6 +49,8 @@ inline Gas vwn(double x, double A, double b, double c, double x0) {
     // For both RPA fits, t = q/(2x+b) < 0.059. Expand atan(t)/q
     // through t^11 so the loop vectorizes. The next term relative to
     // the leading term is bounded by 0.059^12/13 < 1.4e-16.
+    // CAM-B3LYP uses VWN5, where t can exceed one. Its scalar atan
+    // limited the benefit of vectorizing exchange attenuation alone.
     const double inv = 1.0 / (2.0 * x + b);
     const double t2 = q2 * inv * inv;
     const double angle_over_q = cam ? std::atan(std::sqrt(q2)*inv)/std::sqrt(q2)

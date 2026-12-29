@@ -530,13 +530,17 @@ def test_imbalanced_density(distance):
     c[mol.nao//2:] *= .002
     dm = c @ c.T
     ni = dft.numint.NumInt()
+    # The weak fragment reaches the old r²SCAN exchange cutoff (1e-11).
+    # Compare both integrators at the LibXC 7.2.2 threshold.
+    dft.libxc.register_custom_functional_('R2SCAN_REF', 'R2SCAN',
+                                          density_threshold=1e-15, omega=[0., 0.])
     try:
         _patch.enable()
         patched = dft.numint.NumInt()
         h = grids(mol)
         assert h.non0tab is None
         for fn, ref, d in [(patched.nr_rks, dft.numint.nr_rks, dm), (patched.nr_uks, dft.numint.nr_uks, np.array([dm*.6, dm*.4]))]:
-            expected = ref(ni, mol, g, 'R2SCAN', d)
+            expected = ref(ni, mol, g, 'R2SCAN_REF', d)
             result = fn(mol, h, 'R2SCAN', d, max_memory=1)
             for a, b in zip(expected, result):
                 np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
@@ -548,6 +552,7 @@ def test_imbalanced_density(distance):
             np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
     finally:
         _patch.disable()
+        dft.libxc.unregister_custom_functional_('R2SCAN_REF')
 
 
 def test_vv10(mol, isa):

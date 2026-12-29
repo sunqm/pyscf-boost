@@ -5,10 +5,9 @@ namespace DFT_SIMD {
 namespace {
 
 // Uniform::dn differentiates the energy per electron with respect to log(rho).
-inline Uniform short_range_exchange(double kf, double omega) {
+inline Uniform short_range_exchange(double kf, Attenuation f) {
     constexpr double pi = 3.14159265358979323846;
     const double lda = -0.75*kf/pi;
-    const auto f = exchange_attenuation(kf, omega);
     return {lda*f.value, lda*(f.value + f.dlogk)/3};
 }
 
@@ -53,20 +52,22 @@ inline GradientFactor b97_factor(double x, double gamma, const double *c) {
 }
 
 template<bool spin>
-void evaluate_gga(int n, const B97Parameters &p, const double *rho, const double *sigma, double *out) {
+void evaluate_gga(const B97Parameters &p, const double *rho, const double *sigma, double *out) {
+    constexpr int n = DFT_PANEL_SIZE;
     constexpr int ns = spin ? 2 : 1;
     double *v = out + n;
     double *vs = v + ns*n;
-#pragma omp simd
+    // As in evaluate_rks, GCC 9 vectorized both spin cases only after
+    // replacing both cbrt and erf. Forcing omp simd inhibited vectorization.
     for (int i = 0; i < n; ++i) {
         const int j = ns*i;
         const double d = spin ? rho[j] + rho[j+1] : rho[i];
-        const double root = std::cbrt(d);
+        const double root = std::exp(std::log(d)/3.);
         // RKS evaluates one of two identical channels at rho/2, sigma/4.
         const double a = spin ? rho[j] : 0.5*d;
         const double b = spin ? rho[j+1] : a;
-        const double ra = spin ? std::cbrt(a) : 0.7937005259840998*root;
-        const double rb = spin ? std::cbrt(b) : ra;
+        const double ra = spin ? std::exp(std::log(a)/3.) : 0.7937005259840998*root;
+        const double rb = spin ? std::exp(std::log(b)/3.) : ra;
         const double ca = 1.2599210498948732/root;
         double dz = 0.;
         const auto pw = uniform_pw92<spin>(0.6203504908994001/root, 2*a/d, 2*b/d,
@@ -82,7 +83,8 @@ void evaluate_gga(int n, const B97Parameters &p, const double *rho, const double
         const double ec = d*pw.e - a*pa.e - b*pb.e;
         auto channel_energy = [&](double r, double r13, double x, double dx, Uniform par,
                                   double total_v, double &vrho, double &vsigma) {
-            const auto ex = short_range_exchange(3.8977770897207535*r13, p.omega);
+            const double kf = 3.8977770897207535*r13;
+            const auto ex = short_range_exchange(kf, exchange_attenuation_simd(kf, p.omega));
             const auto fx = b97_factor(x, 0.004, p.exchange);
             const auto fc = b97_factor(x, 0.2, p.parallel);
             const double de = r*(ex.e*fx.dx + par.e*fc.dx) + 0.5*ec*os.dx;
@@ -112,12 +114,13 @@ struct Channel {
     Uniform exchange, parallel;
 };
 
-inline Channel channel(double rho, double sigma, double tau, double root) {
+inline Channel channel(double rho, double sigma, double tau, double root, bool spin) {
     // root = rho^(1/3), kf = (6*pi^2*rho)^(1/3) for one spin.
     const double kf = 3.8977770897207535*root;
     const double dx = 1./(rho*rho*root*root);
     const double dt = 1./(0.3*kf*kf*rho);
-    return {rho, sigma*dx, tau*dt, dx, dt, short_range_exchange(kf, 0.3),
+    const auto f = spin ? exchange_attenuation(kf, 0.3) : exchange_attenuation_simd(kf, 0.3);
+    return {rho, sigma*dx, tau*dt, dx, dt, short_range_exchange(kf, f),
             polarized_pw92(0.6203504908994001/root)};
 }
 
@@ -164,48 +167,60 @@ inline double spin_energy(const Channel &s, const Enhancement &os, double os_ene
     return ex*fx + ec*fc;
 }
 
-} // namespace
-
-void wb97x(int n, LocalXC xc, const double *rho, const double *sigma, double *out, int ns) {
-    const auto &params = xc == LocalXC::WB97X ? wb97x_params :
-                         xc == LocalXC::WB97XD ? wb97xd_params : wb97xv_params;
-    if (ns == 1) evaluate_gga<false>(n, params, rho, sigma, out);
-    else evaluate_gga<true>(n, params, rho, sigma, out);
+inline void evaluate_rks(const double *__restrict__ rho, const double *__restrict__ sigma,
+                         const double *__restrict__ tau, double *__restrict__ out) {
+    constexpr int n = DFT_PANEL_SIZE;
+    double *v = out + n, *vs = v + n, *vt = vs + n;
+    // GCC 9 kept the entire point loop scalar if either std::cbrt here
+    // or std::erf in the attenuation remained. A runtime panel length
+    // added too many alias checks, and omp simd spilled the Channel
+    // aggregate. Check both AVX2 and AVX-512 when changing this loop.
+    for (int i = 0; i < n; ++i) {
+        const double d = rho[i];
+        // Panel screening guarantees d > 0. Against 180-bit MPFR the
+        // largest relative error of exp(log(d)/3) was 2.34e-15 over
+        // 32,768 samples spanning densities from 1e-13 to 1e5.
+        const double root = std::exp(std::log(d)/3.);
+        // Each spin carries half the density and tau, and a quarter of sigma.
+        const auto s = channel(0.5*d, 0.25*sigma[i], 0.5*tau[i], 0.7937005259840998*root, false);
+        const auto pw = unpolarized_pw92(0.6203504908994001/root);
+        const auto os = opposite_spin(s.x, s.t);
+        const double ec = d*(pw.e - s.parallel.e);
+        double vrho, vsigma, vtau;
+        const double e = spin_energy(s, os, ec, 0.5, pw.e + pw.dn, vrho, vsigma, vtau);
+        out[i] = (2*e + ec*os.value)/d;
+        v[i] = vrho;
+        vs[i] = 0.5*vsigma;
+        vt[i] = vtau;
+    }
 }
 
-int wb97mv(int n, const double *rho, const double *sigma,
-           const double *tau, double *out, int ns) {
-    // Defer panels needing LibXC's density, polarization or tau limits.
-    for (int i = 0; i < ns*n; ++i) {
-        const int j = ns == 1 ? i : 3*(i/2) + 2*(i%2);
-        if (rho[i] < 1e-7 || tau[i] < 1e-14 || 8*rho[i]*tau[i] < sigma[j]) return 0;
-        if (ns == 2 && rho[i] < 1e-4*rho[i^1]) return 0;
-    }
-    double *v = out + n;
-    double *vs = v + ns*n;
-    double *vt = vs + (ns == 1 ? n : 3*n);
+} // namespace
+
+void wb97x(LocalXC xc, const double *rho, const double *sigma, double *__restrict__ out, int ns) {
+    const auto &params = xc == LocalXC::WB97X ? wb97x_params :
+                         xc == LocalXC::WB97XD ? wb97xd_params : wb97xv_params;
+    if (ns == 1) evaluate_gga<false>(params, rho, sigma, out);
+    else evaluate_gga<true>(params, rho, sigma, out);
+}
+
+void wb97mv(const double *rho, const double *sigma,
+            const double *tau, double *out, int ns) {
+    constexpr int n = DFT_PANEL_SIZE;
     if (ns == 1) {
-        // Each spin carries half the density and tau, and a quarter of sigma.
-#pragma omp simd
-        for (int i = 0; i < n; ++i) {
-            const double root = std::cbrt(rho[i]);
-            const auto s = channel(0.5*rho[i], 0.25*sigma[i], 0.5*tau[i], 0.7937005259840998*root);
-            const auto pw = unpolarized_pw92(0.6203504908994001/root);
-            const auto os = opposite_spin(s.x, s.t);
-            const double ec = rho[i]*(pw.e - s.parallel.e);
-            const double e = spin_energy(s, os, ec, 0.5, pw.e + pw.dn, v[i], vs[i], vt[i]);
-            out[i] = (2*e + ec*os.value)/rho[i];
-            vs[i] *= 0.5;
-        }
+        evaluate_rks(rho, sigma, tau, out);
     } else {
+        double *v = out + n;
+        double *vs = v + 2*n;
+        double *vt = vs + 3*n;
 #pragma omp simd
         for (int i = 0; i < n; ++i) {
             const int j = 2*i;
             const double d = rho[j] + rho[j+1];
             const double root = std::cbrt(d);
             const double ra = std::cbrt(rho[j]), rb = std::cbrt(rho[j+1]);
-            const auto a = channel(rho[j], sigma[3*i], tau[j], ra);
-            const auto b = channel(rho[j+1], sigma[3*i+2], tau[j+1], rb);
+            const auto a = channel(rho[j], sigma[3*i], tau[j], ra, true);
+            const auto b = channel(rho[j+1], sigma[3*i+2], tau[j+1], rb, true);
             double dz = 0.;
             const double ca = 1.2599210498948732/root;
             const auto pw = uniform_pw92<true>(0.6203504908994001/root, 2*a.rho/d, 2*b.rho/d,
@@ -221,7 +236,6 @@ int wb97mv(int n, const double *rho, const double *sigma,
             vs[3*i+1] = 0.;
         }
     }
-    return 1;
 }
 
 } // namespace DFT_SIMD

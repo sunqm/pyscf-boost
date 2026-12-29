@@ -21,13 +21,14 @@ extern "C" int dft_build_native_grid(
         const double *angular_coords_weights, const int *angular_offsets,
         const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets) {
+        double *panels_out, double *weights_out, int32_t *atm_idx_out,
+        uint8_t *screen_out, int64_t *norm_offsets) {
     auto fn = boost_get_isa() == 2 ? dft_avx512::build_native_grid : dft_avx2::build_native_grid;
     return fn(cart, nbas, atm, bas, env, shell_sizes, bins, grid_cutoff, n, ng,
               n_elements, n_angular_grids, radial_coords, radial_weights, angular_grid_ids,
               element_radial_offsets, element_grid_offsets, angular_coords_weights, angular_offsets,
               atom_element_ids, atom_grid_offsets, atoms, adjust,
-              panels_out, weights_out, screen_out, norm_offsets);
+              panels_out, weights_out, atm_idx_out, screen_out, norm_offsets);
 }
 
 extern "C" void dft_integrate(
@@ -74,4 +75,18 @@ extern "C" void dft_vv10(
     run(dm, nullptr, rho.data(), store);
     eval_vv10(size, coords, weights, n_nlc_terms, params, rho.data(), wv, totals, coarse_graining);
     run(nullptr, vs, wv, nullptr);
+}
+
+extern "C" void dft_grad_rks(
+        int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm, int rank, const double *factor,
+        int size, const double *coords, const double *weights, const int32_t *atm_idx,
+        const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
+        double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
+        LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
+        const double *fac, const int64_t *offsets, float *stats, double *grad_out) {
+    auto fn = boost_get_isa() == 2 ? dft_avx512::grad_rks : dft_avx2::grad_rks;
+    fn(nc, cart, natm, nbas, atm, bas, env, ao_loc, dm, rank, factor, size, coords, weights, atm_idx,
+       mask, overlap, bins, grid_cutoff, cutoff, atoms, adjust, local_xc,
+       lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats, grad_out);
 }

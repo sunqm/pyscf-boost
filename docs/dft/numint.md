@@ -174,9 +174,9 @@ For a mixed band, `pack_density_band` gathers the coefficients in FP64. Only the
 
 ---
 
-## 5. Functional Evaluation, XC Matrix and Parallel Reduction
+## 5. XC Matrix and Parallel Reduction
 
-### 5.1 Functional evaluation
+### 5.1 Weighted AO products
 
 For each spin, absorb quadrature weights into the energy derivatives $u_g$, $\mathbf q_g$ and $t_g$ with respect to $\rho$, $\nabla\rho$ and $\tau$. The matrix contribution is
 
@@ -184,12 +184,7 @@ $$V_{ij}=\sum_g\left[u_g\phi_i\phi_j+
 \mathbf q_g\cdot(\phi_i\nabla\phi_j+\phi_j\nabla\phi_i)
 +\tfrac12 t_g\nabla\phi_i\cdot\nabla\phi_j\right]_g.$$
 
-For LDA only the first term contributes. LibXC receives the density for each spin and the matrix kernel contracts $\phi_i$ with $u_g\phi_j$ over 64 points. The incremental cache stores one weighted derivative per point and spin. The last term vanishes for GGA. The two gradient terms explain why screening on sampled AO values alone can lose significant contributions.
-
-For GGA and meta-GGA, the worker forms $\sigma$ from gradient dot products,
-including the mixed-spin term for UKS. It converts derivatives with respect
-to $\sigma$ into Cartesian gradient derivatives and applies the quadrature
-weights while the panel is still in cache.
+For LDA the matrix kernel contracts $\phi_i$ with $u_g\phi_j$ over 64 points. The incremental cache stores one weighted derivative per point and spin. GGA adds the two value-gradient products. Meta-GGA also needs the gradient-gradient product. Screening on AO values alone can therefore discard significant matrix contributions for either GGA or meta-GGA.
 
 ### 5.2 Cauchy–Schwarz screening
 
@@ -299,7 +294,6 @@ Each timing compares a variant with the implementation used as its baseline. Per
 |---|---|
 | Trim density products by absolute magnitude or by a global spin maximum | Scaling $D$ by $10^{-7}$ gave a B3LYP matrix error of $2.40\times10^{-7}$. Global scaling passed that case but missed a weak fragment beside a populated one by $1.28\times10^{-8}$. The corrected screen scales the cutoff using the weakest atom. Test both distributions. |
 | Reuse PySCF's 56-point labels for strongly imbalanced densities | This fixed large transient r²SCAN errors on sparse grids, but a 12-hydrogen chain gave $9.39\times10^{-10}$ against the dense reference. The corrected screen uses separate spin masks and a tighter density cutoff for dense grids. Check both reference paths. |
-| Use a separate density cutoff for ωB97M-V | An earlier penicillin UKS build exceeded the matrix tolerance. On the current (99, 590) grids with the common cutoff, the largest absolute matrix errors against saved PySCF results were `3.72e-11` for PBE and ωB97X-V and `3.93e-11` for r²SCAN and ωB97M-V across penicillin V and 47 waters (AVX-512, eight threads, frozen RKS and 60/40 UKS densities). Both groups passed the `1e-10` tolerance. |
 | Pad meta-GGA AO columns by one cache line | A fixed stride in the `libcgto` copy caused an electron-count error of 25.85 in the $h$-shell test. Padding worked once the fallback used the correct pitch. Test Cartesian and high spherical shells through the fallback. |
 | Give each six-column density tile an independent cutoff or shorten the AVX2 bands | Full water-pentamer/cc-pVTZ r²SCAN RKS errors reached $1.58\times10^{-10}$ and $1.73\times10^{-10}$ after samples passed. Tightening the edge tolerance recovered accuracy but cost 1.27% for r²SCAN. Later screening changes enabled the current smaller bands. Repeat the full-grid check after any change to band edges. |
 | Tighten the contracted Gaussian tail estimate | On vitamin C/cc-pVDZ a UKS spin density changed sign near $10^{-14}$ and LibXC returned NaN. Recomputing affected panels with all active pairs avoided this failure. Check the signs of both $\rho$ and $\tau$ before XC evaluation. |

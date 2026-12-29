@@ -243,16 +243,8 @@ inline Result evaluate(double d, double sigma, double tau, double kf, Polarizati
 }
 } // namespace
 
-int r2scan(int n, const double *rho, const double *sigma,
-           const double *tau, double *out, int ns) {
-    // Return 0 before writing output if any point requires LibXC's
-    // low-density or kinetic-energy treatment. Compare each spin to its
-    // own tau_W = sigma_ss/(8*rho_s). In UKS sigma is packed aa, ab, bb.
-    // Equality at tau_W gives a = 0 and is valid for the polynomial.
-    for (int i = 0; i < n * ns; ++i) {
-        const int j = (ns == 1) ? i : 3 * (i / 2) + 2 * (i % 2);
-        if (rho[i] < 1e-7 || tau[i] < 1e-14 || 8.0 * rho[i] * tau[i] < sigma[j]) return 0;
-    }
+void r2scan(int n, const double *rho, const double *sigma,
+            const double *tau, double *out, int ns) {
     constexpr Polarization unpolarized = {0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
     double *v = out + n;
     double *vs = v + ns * n;
@@ -268,13 +260,7 @@ int r2scan(int n, const double *rho, const double *sigma,
             vs[i] = r.vs;
             vt[i] = r.vt;
         }
-        return 1;
-    }
-    // The derivative of phi contains inverse cube roots of the spin
-    // fractions. Hand nearly fully polarized panels back to LibXC.
-    for (int i = 0; i < n; ++i) {
-        const double a = rho[2 * i], b = rho[2 * i + 1];
-        if (a < 1e-4 * b || b < 1e-4 * a) return 0;
+        return;
     }
 #pragma omp simd
     for (int i = 0; i < n; ++i) {
@@ -303,7 +289,6 @@ int r2scan(int n, const double *rho, const double *sigma,
         vt[2 * i] = x.vt + c.vt;
         vt[2 * i + 1] = y.vt + c.vt;
     }
-    return 1;
 }
 
 } // namespace DFT_SIMD

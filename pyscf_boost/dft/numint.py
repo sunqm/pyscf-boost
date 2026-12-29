@@ -20,11 +20,14 @@ _LOCAL_XC = {'pbe': 1, 'pbe0': 2, 'b3lyp': 3, 'r2scan': 4,
 
 @lru_cache(100)
 def _cached_functional(xc_code, spin):
-    functional = libxc.XCFunctionalCache(xc_code, spin-1)
+    local_xc = _LOCAL_XC.get(xc_code.lower(), 0)
+    # Use the LibXC 7.2.2 density threshold on fallback panels too.
+    functional = libxc.XCFunctionalCache(xc_code, spin-1,
+                                         density_threshold=1e-15 if local_xc else None)
     assert functional.xc_type in _XC_FIELDS
     n = functional.nfunc
     variables = [_XC_FIELDS[libxc.xc_type(fid)] for fid in functional.fn_ids]
-    args = (_LOCAL_XC.get(xc_code.lower(), 0),
+    args = (local_xc,
             libxc._itrf.xc_lda_exc_vxc, libxc._itrf.xc_gga_exc_vxc, libxc._itrf.xc_mgga_exc_vxc,
             n, (ctypes.c_void_p*n)(*functional.xc_objs),
             (ctypes.c_int*n)(*variables), (ctypes.c_double*n)(*functional.facs))

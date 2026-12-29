@@ -31,7 +31,8 @@ using BuildNativeGrid = int(
         const double *angular_coords_weights, const int *angular_offsets,
         const int *atom_element_ids, const int *atom_grid_offsets,
         const double *atoms, const double *adjust,
-        double *panels_out, double *weights_out, uint8_t *screen_out, int64_t *norm_offsets);
+        double *panels_out, double *weights_out, int32_t *atm_idx_out,
+        uint8_t *screen_out, int64_t *norm_offsets);
 
 // Matches _LOCAL_XC in numint.py.
 enum class LocalXC : int { LibXC = 0, PBE, PBE0, B3LYP, R2SCAN, WB97MV, WB97X, WB97XD, WB97XV, CAMB3LYP };
@@ -55,11 +56,23 @@ using Integrate = void(
         double *totals, double *cache_v, const double *prev_wv, double *fields,
         StorePanel *store_panel, bool &imbalanced);
 
+using GradRKS = void(
+        int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm, int rank, const double *factor,
+        int size, const double *coords, const double *weights, const int32_t *atm_idx,
+        const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
+        double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
+        LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
+        const double *fac, const int64_t *offsets, float *stats, double *grad_out);
+
+struct AONorm { float band, tail; };
+
 namespace dft_avx2 {
 BuildNativeGrid build_native_grid;
 Integrate integrate;
 StorePanel vv10_panel;
 VV10 eval_vv10;
+GradRKS grad_rks;
 }
 
 namespace dft_avx512 {
@@ -67,12 +80,17 @@ BuildNativeGrid build_native_grid;
 Integrate integrate;
 StorePanel vv10_panel;
 VV10 eval_vv10;
+GradRKS grad_rks;
 }
 
 namespace DFT_SIMD {
 void pbe(int, double, const double *, const double *, double *, int);
 void b3lyp(int, LocalXC, const double *, const double *, double *, int);
-void wb97x(int, LocalXC, const double *, const double *, double *, int);
-int wb97mv(int, const double *, const double *, const double *, double *, int);
-int r2scan(int, const double *, const double *, const double *, double *, int);
+void wb97x(LocalXC, const double *, const double *, double *, int);
+void wb97mv(const double *, const double *, const double *, double *, int ns);
+void r2scan(int, const double *, const double *, const double *, double *, int);
+void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
+                  const int *nvar, const double *fac, int ns, int nc, int size,
+                  const double *rho, const double *weights, double *exc, double *wv);
+const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc);
 }
