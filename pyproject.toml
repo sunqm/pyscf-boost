@@ -64,4 +64,5 @@ pyflakes.allowed-unused-imports = ["pyscf_boost.tests.test_isa.isa"]
 # Pytest injects the imported isa fixture by name. test_vhf also saves
 # the original PySCF methods before importing the plugin.
 "pyscf_boost/dft/tests/test_xc.py" = ["F811"]
+"pyscf_boost/grad/tests/test_rhf.py" = ["F811"]
 "pyscf_boost/scf/tests/test_vhf.py" = ["F811", "E402"]

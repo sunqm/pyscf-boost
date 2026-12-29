@@ -187,7 +187,7 @@ void range_quadrature(int n, double x, double rho, double* roots, double* weight
     // for each squared node and end for each weight. If low >= end,
     // only the LR part of a mixed rule remains.
     const double end = x > 100 ? std::sqrt(100/x) : 1;
-    if (!rsh.ratio)
+    if (rsh.ratio == 0)
         return short_range(n, x, low, end, roots, weights);
 
     static const Interpolation fit;

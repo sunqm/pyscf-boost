@@ -568,7 +568,7 @@ void build_grad_k(double* grad, const double* dm, int nspin, double k_factor,
             bra_rows.push_back({pair_class,row_start,row_end-row_start,row_bound});
         }
     }
-    auto mixed_table = ratio && lmax >= 2 ? jk::mixed_table(2*lmax+1, ratio) : nullptr;
+    auto mixed_table = ratio != 0 && lmax >= 2 ? jk::mixed_table(2*lmax+1, ratio) : nullptr;
     const jk::RangeSeparation op{omega, ratio, mixed_table.get()};
     #pragma omp parallel reduction(+:grad[:3*natm])
     {

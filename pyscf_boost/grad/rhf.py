@@ -1,5 +1,4 @@
 import ctypes
-
 import numpy as np
 from scipy.sparse import csr_matrix
 from pyscf.gto import ANG_OF, NCTR_OF, NPRIM_OF, PTR_EXP, PTR_COEFF
@@ -47,6 +46,8 @@ def _build_grad_data(vhfopt):
     loc = np.empty(n+1, dtype=np.int32)
     rows, cols, values = [], [], []
     prim = row = 0
+    # Converting once to Python integers avoids repeated NumPy scalar
+    # indexing and arithmetic in the per-shell loop.
     for shell, col in zip(bas.tolist(), cart_loc.tolist()):
         nprim, nctr = shell[NPRIM_OF], shell[NCTR_OF]
         l = shell[ANG_OF]
@@ -105,17 +106,11 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
 
     dms = dms.reshape(-1, mol.nao, mol.nao)
     assert len(dms) in (1, 2)
-    if len(dms) == 1:
+    unrestricted = len(dms) == 2
+    if not unrestricted:
         # Two equal spin blocks contribute 2 * (D/2) * (D/2) to exchange.
         k_factor *= .5
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
-    factor = lr_factor if omega >= 0 else sr_factor
-    ratio = lr_factor / sr_factor if omega < 0 else 0.
-    if ratio != 0 and not 0.2 <= ratio <= 7:
-        # Outside the mixed Rys table, combine full and long-range exchange.
-        terms = [(0., 0., sr_factor), (-omega, 0., lr_factor - sr_factor)]
-    else:
-        terms = [(omega, ratio, factor)]
 
     tol = vhfopt.direct_scf_tol
     bas, env, loc, coeff, q = _build_grad_data(vhfopt)
@@ -123,18 +118,29 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     grad = np.zeros((mol.natm, 3))
 
     if j_factor != 0:
-        total_dm = dms[0] if len(dms) == 1 else dms[0] + dms[1]
-        _lib.jk_build_grad_j(grad.ctypes, total_dm.ctypes, j_factor, loc.ctypes, mol.natm,
+        dm_sf = dms[0]
+        if unrestricted:
+            dm_sf = dms[0] + dms[1]
+        _lib.jk_build_grad_j(grad.ctypes, dm_sf.ctypes, j_factor, loc.ctypes, mol.natm,
                              bas.ctypes, len(bas), env.ctypes, q.ctypes, tol)
-        del total_dm
+        del dm_sf
 
-    for w, ratio, factor in terms:
+    def build_k(omega, factor, ratio=0.):
         exchange_factor = k_factor * factor
         if exchange_factor == 0:
-            continue
+            return
         # Mixed exchange factors out the short-range coefficient. Allow
         # for a larger long-range coefficient in the screening threshold.
-        _lib.jk_build_grad_k(grad.ctypes, dms.ctypes, len(dms), exchange_factor, w, ratio,
+        _lib.jk_build_grad_k(grad.ctypes, dms.ctypes, len(dms), exchange_factor, omega, ratio,
                              loc.ctypes, mol.natm, bas.ctypes, len(bas), env.ctypes, q.ctypes,
                              tol / max(1., abs(ratio)))
+
+    factor = lr_factor if omega >= 0 else sr_factor
+    ratio = lr_factor / sr_factor if omega < 0 else 0.
+    if ratio != 0 and not 0.2 <= ratio <= 7:
+        # Outside the mixed Rys table, combine full and long-range exchange.
+        build_k(0., sr_factor)
+        build_k(-omega, lr_factor - sr_factor)
+    else:
+        build_k(omega, factor, ratio)
     return grad

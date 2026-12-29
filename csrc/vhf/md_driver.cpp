@@ -14,8 +14,8 @@ static uint64_t bits(double x)
         return u;
 }
 
-// Hermite derivatives only depend on the Gaussian product. Combine the
-// densities of identical products (e.g. shared sp exponents) at maximum l.
+// The exponent sum and product center identify the Gaussian factor.
+// Exclude angular order so pairs with shared s and p exponents can match.
 static uint64_t product_hash(const MDPair *p)
 {
         uint64_t h = bits(p->a);
@@ -27,6 +27,7 @@ static uint64_t product_hash(const MDPair *p)
         return h ^ (h >> 32);
 }
 
+// Find the retained pair with exactly the same Gaussian factor, or an empty slot.
 static size_t product_slot(const MDPair *p, const MDPair *pairs, const int *table, size_t mask)
 {
         size_t slot = product_hash(p) & mask;
@@ -39,13 +40,18 @@ static size_t product_slot(const MDPair *p, const MDPair *pairs, const int *tabl
         return slot;
 }
 
+// Records a primitive pair merged into a parent with the same Gaussian
+// product. The parent has all Hermite components needed by the pair, so
+// both can share one Coulomb contraction.
 struct MergedPair {
-        size_t loc, parent;
-        int l, order;
-        double scale;
+        size_t loc, parent;  // Pair and parent offsets in rho and jvec
+        int l, order;        // Pair and parent Hermite orders (l <= order)
+        double scale;        // Pair output scale divided by the parent's
 };
 
-// The v indices in each (t,u) row form a contiguous prefix of the parent.
+// With gather set, add the pair's already scaled rho to the parent.
+// Otherwise, rescale the parent's jvec by the output scale ratio and copy it back.
+// For each (t,u), the pair's v range is a contiguous prefix of the parent's.
 static void transfer_pair(MergedPair m, double *data, int gather)
 {
         double *small = data + m.loc;
@@ -118,10 +124,11 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
                 prim[li] += ni;
                 for (int l = 0; l <= jk::kMaxL; ++l)
                         size += ni * prim[l] * hermite_count(li+l);
-                if (size > INT32_MAX) {
+                // Hermite offsets are size_t. Only primitive pair indices use int.
+                n += ni;
+                if (npair + n * ni > INT32_MAX) {
                         return -2;
                 }
-                n += ni;
                 npair += n * ni;
                 lmax = std::max(lmax, 2*li);
         }
@@ -208,6 +215,10 @@ int md_build_j(double *vj, double *dm, int *ao_loc,
         return -1;
 }
 
+// SCF J and gradient J share this Hermite Coulomb contraction. Primitive
+// pairs with identical Gaussian products share the same Coulomb derivatives.
+// Combine their densities at the highest Hermite order, contract once per
+// distinct product, then restore jvec at each original pair's offset.
 static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                          int lmax, int nao, double tol, int nthreads)
 {
@@ -222,10 +233,6 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
         while (capacity < 2*(size_t)npair) capacity *= 2;
         int *table = integers.get(capacity);
         std::fill_n(table, capacity, 0);
-        // Equal exponents and centers give the same Coulomb derivatives.
-        // Keep the highest order so every member's derivatives fit. rho
-        // already includes each member's scale. Save the ratio to undo
-        // the parent's output scaling when distributing the potential.
         int nmerged = 0, unique = 0;
         for (int i = 0; i < npair; ++i) {
                 MDPair *p = pairs+i;
@@ -395,7 +402,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                 g->count = end - g->start;
                 g->nf = hermite_count(l);
                 g->offset = nvec;
-                int blocks = (g->count + kSimdW-1) / kSimdW;
+                int blocks = (size_t(g->count) + kSimdW-1) / kSimdW;
                 // One packed FP32 vector covers two consecutive FP64 blocks.
                 // Pad only groups that can use the mixed kernels.
                 if (mixed && l <= 3) {
@@ -493,7 +500,8 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                 for (int u = 0; u <= l-t; ++u)
                 for (int v = 0; v <= l-t-u; ++v)
                         g->sign[n++] = (t+u+v)%2 ? -1 : 1;
-                for (int i = 0; i < g->blocks*kSimdW; i += kSimdW) {
+                for (int block = 0; block < g->blocks; ++block) {
+                        int i = block*kSimdW;
                         for (int lane = 0; lane < kSimdW; ++lane) {
                                 MDPair *p = pairs + g->start + std::min(i+lane, g->count-1);
                                 ptr[0][lane] = p->a;
@@ -539,7 +547,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                         int n = (offset+tile-g->offset) / g->nf;
                         if (mixed && l <= 3) n &= ~1;
                         stop = g->start + n*kSimdW;
-                        next = g->offset + n*g->nf;
+                        next = g->offset + size_t(n)*g->nf;
                 }
                 int l1 = pairs[stop-1].l;
                 size_t stride = next - offset;
@@ -555,13 +563,14 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
 #pragma omp for schedule(dynamic)
                         for (int block = 0; block < blocks; ++block) {
                                 int start = begin + (team > 1 ? blocks-1-block : block) * block_size;
-                                int end = std::min(start + block_size, nactive);
+                                int end = start + std::min(block_size, nactive-start);
                                 for (int l = l0; l <= std::min(l1, int(pairs[end-1].l)); ++l) {
                                         PairGroup *g = groups + l;
                                         int base = std::max(begin - g->start, 0);
                                         int limit = stop - g->start;
-                                        Vec *ket = g->data + base/kSimdW*(g->nf+4);
-                                        Vec *out = ket_j + tid*stride + (g->offset + base/kSimdW*g->nf - offset);
+                                        size_t first_block = base/kSimdW;
+                                        Vec *ket = g->data + first_block*(g->nf+4);
+                                        Vec *out = ket_j + tid*stride + (g->offset + first_block*g->nf - offset);
                                         int first32 = limit, end32 = 0;
                                         const int *targets = ends + 2*l*width;
                                         for (int i = std::max(start, g->start); i < end; ++i) {
@@ -584,7 +593,8 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                                                         int full = strong[p->bin-first];
                                                         if (p->dbin >= first) full = std::max(full, strong[width+p->dbin-first]);
                                                         // Round the strong prefix up to a packed vector.
-                                                        mid = std::min(lo, (full+kFloatWidth-1)/kFloatWidth*kFloatWidth);
+                                                        size_t rounded = (size_t(full)+kFloatWidth-1)/kFloatWidth*kFloatWidth;
+                                                        mid = std::min<size_t>(lo, rounded);
                                                         mid = std::max(mid, base);
                                                 }
                                                 if (mid > base)
@@ -596,7 +606,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                                                         first32 = std::min(first32, b);
                                                         end32 = std::max(end32, (lo-base+kFloatWidth-1)/kFloatWidth);
                                                         MD_j_row_fp32(p, l, lo-mid, last-mid, to_bra-mid, to_ket-mid,
-                                                                      g->data32 + mid/kFloatWidth*(g->nf+4), origin,
+                                                                      g->data32 + size_t(mid/kFloatWidth)*(g->nf+4), origin,
                                                                       out32+b*g->nf, rho, jvec);
                                                 }
                                         }
@@ -618,7 +628,7 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                         for (int i = begin; i < stop; ++i) {
                                 MDPair *p = pairs + i;
                                 PairGroup *g = groups + p->l;
-                                int j = i - g->start;
+                                size_t j = i - g->start;
                                 Vec *src = ket_j + (g->offset + j/kSimdW*g->nf - offset);
                                 for (int k = 0; k < g->nf; ++k) {
                                         double sum = 0.;
@@ -630,7 +640,8 @@ static void md_eval_jvec(MDPair *pairs, int npair, double *rho, double *jvec,
                 begin = stop;
                 offset = next;
         }
-        // A higher-order product can become the new parent of an earlier group.
+        // Undo merges in reverse order because a parent can itself be merged
+        // into a higher-order pair and must recover its potential first.
         for (int i = nmerged-1; i >= 0; --i) transfer_pair(merged[i], jvec, 0);
 }
 

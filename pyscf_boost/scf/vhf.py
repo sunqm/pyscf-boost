@@ -173,7 +173,7 @@ def get_j(mol, dm, hermi=1, vhfopt=None, omega=None, *, direct_scf_tol=None, out
             bas.ctypes, len(bas), env.ctypes, pair_bounds)
         del cart_dm  # Release the Cartesian density before transforming the potential.
         if rc == -2:
-            raise OverflowError('MD J pair offsets exceed the SIMD index range')
+            raise OverflowError('MD J primitive pair count exceeds the 32-bit index range')
         if rc:
             raise MemoryError('MD J workspace allocation failed')
         if c2s is not None:

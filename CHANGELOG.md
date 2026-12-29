@@ -9,11 +9,6 @@ All notable changes to this project will be documented in this file.
 - Native VV10 nonlocal correlation for RKS and UKS. Experimental coarse-graining of weak interactions is enabled by default. Set `mf._numint.vv10_coarse_graining = False` to disable it.
 - Optimized kernels for CAM-B3LYP, ωB97X, ωB97X-D and the semilocal parts of ωB97X-V and ωB97M-V.
 
-### Changed
-- Direct Coulomb and exchange builds, density evaluation and XC matrix integration now select single or double precision according to estimated rounding error.
-- Boys and Rys tables are generated on demand and cached for reuse.
-- Incremental XC matrix updates follow the direct SCF update in `get_veff`. Standalone `nr_rks` and `nr_uks` calls rebuild the matrix unless passed `incremental_xc=True`.
-
 ## [0.2.0]
 
 ### Added

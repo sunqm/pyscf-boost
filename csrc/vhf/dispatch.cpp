@@ -55,7 +55,7 @@ JK_EXPORT void jk_build_k(const jk::KCache* opt, const double* dm, double* vk,
                           double omega, double ratio) {
     auto build = boost_get_isa() == 2 ? jk_avx512::build_k : jk_avx2::build_k;
     // Hold the table for all workers even if another caller changes ratio.
-    auto table = ratio ? jk::mixed_table(opt->max_roots, ratio) : nullptr;
+    auto table = ratio != 0 ? jk::mixed_table(opt->max_roots, ratio) : nullptr;
     build(*opt, dm, vk, n_dm, hermi, tol, use_statistical_screening, {omega, ratio, table.get()});
 }
 
