@@ -1,5 +1,5 @@
 #include "pw92.h"
-#include "range_exchange.h"
+#include "rsh.h"
 
 namespace DFT_SIMD {
 namespace {

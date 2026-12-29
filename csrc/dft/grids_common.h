@@ -31,38 +31,41 @@ static inline BVec complement_product(BVec p, BVec f) {
     return bfnma(p, f, p);  // p * (1 - f)
 }
 
-// Initialize the selected atoms' products over two SIMD vectors of points.
-// Each unordered pair contributes f to one product and 1-f to the other.
+// Compute partial Becke partition products among the selected nearby atoms.
+// For each i in near_atoms, multiply f_ij over the other selected atoms j.
+// Each unordered pair updates both products since f_ji = 1 - f_ij.
+// Rows span two SIMD vectors of points. Rows outside near_atoms are untouched.
+// If atoms remain, becke_near_products completes the selected rows against them.
 __attribute__((always_inline)) static inline void becke_mutual_products(
-        int n, const PairParam *pairs, const double *r, double *p,
-        const int *S, int n_near) {
-    constexpr int B2 = 2 * BLANES;
+        int natm, const PairParam *pairs, const double *distances, double *products,
+        const int *near_atoms, int n_near) {
+    constexpr int block_size = 2 * BLANES;
     const BVec vone = bset1(1.0);
-    for (int t = 0; t < n_near; ++t) {
-        double *pt = p + size_t(S[t]) * B2;
-        bstore(pt, vone);
-        bstore(pt + BLANES, vone);
+    for (int a = 0; a < n_near; ++a) {
+        double *product = products + size_t(near_atoms[a]) * block_size;
+        bstore(product, vone);
+        bstore(product + BLANES, vone);
     }
-    for (int t = 1; t < n_near; ++t) {
-        const int st = S[t];
-        const PairParam *row_st = pairs + size_t(st) * n;
-        const double *rt_p = r + size_t(st) * B2;
-        double *pt_p = p + size_t(st) * B2;
-        BVec rt0 = bload(rt_p), rt1 = bload(rt_p + BLANES);
-        BVec pt0 = bload(pt_p), pt1 = bload(pt_p + BLANES);
-        for (int u = 0; u < t; ++u) {
-            const int su = S[u];
-            const double *ru_p = r + size_t(su) * B2;
-            double *pu_p = p + size_t(su) * B2;
-            BVec f0 = becke_pair_switch(rt0, bload(ru_p), row_st[su]);
-            BVec f1 = becke_pair_switch(rt1, bload(ru_p + BLANES), row_st[su]);
-            pt0 *= f0;
-            pt1 *= f1;
-            bstore(pu_p,          complement_product(bload(pu_p), f0));
-            bstore(pu_p + BLANES, complement_product(bload(pu_p + BLANES), f1));
+    for (int a = 1; a < n_near; ++a) {
+        const int i = near_atoms[a];
+        const PairParam *pair_row = pairs + size_t(i) * natm;
+        const double *ri = distances + size_t(i) * block_size;
+        double *pi = products + size_t(i) * block_size;
+        BVec ri0 = bload(ri), ri1 = bload(ri + BLANES);
+        BVec pi0 = bload(pi), pi1 = bload(pi + BLANES);
+        for (int b = 0; b < a; ++b) {
+            const int j = near_atoms[b];
+            const double *rj = distances + size_t(j) * block_size;
+            double *pj = products + size_t(j) * block_size;
+            BVec f0 = becke_pair_switch(ri0, bload(rj), pair_row[j]);
+            BVec f1 = becke_pair_switch(ri1, bload(rj + BLANES), pair_row[j]);
+            pi0 *= f0;
+            pi1 *= f1;
+            bstore(pj, complement_product(bload(pj), f0));
+            bstore(pj + BLANES, complement_product(bload(pj + BLANES), f1));
         }
-        bstore(pt_p, pt0);
-        bstore(pt_p + BLANES, pt1);
+        bstore(pi, pi0);
+        bstore(pi + BLANES, pi1);
     }
 }
 

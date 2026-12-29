@@ -82,7 +82,7 @@ int eval_panel(int panel, bool cart, int nbas, const int *atm, const int *bas,
     // 4          [field][AO][point]            B                nao * B        B values
     // 5          [AO][field][point] + padding  mgga_ao_stride   B              float_stride
     const int ao_stride = nc == mgga_nvars ? mgga_ao_stride : B;
-    const int field_stride = nc == lda_nvars && !save ? 0 : (nc == mgga_nvars ? B : nao * B);
+    const int field_stride = nc == lda_nvars && save == nullptr ? 0 : (nc == mgga_nvars ? B : nao * B);
     int rad_off = 0;
     int last_atom = -1;
     for (int i = 0; i < nshell; ++i) {
@@ -110,7 +110,7 @@ int eval_panel(int panel, bool cart, int nbas, const int *atm, const int *bas,
         }
 
         double *rad = nullptr;
-        if (save && nc != lda_nvars) {
+        if (save != nullptr && nc != lda_nvars) {
             save->ao_offset[i] = first;
             save->radial_offset[i] = rad_off;
             rad = save->values + rad_off;

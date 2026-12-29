@@ -174,7 +174,13 @@ $$
 
 ### Forward pass and the six nearby atoms
 
-Use the [grid partition routines](../../csrc/dft/grids_common.h) to select six nearby atoms per panel, or take all atoms if there are six or fewer. Evaluate each unordered pair within this group once and update both products with the switch and its complement. If the group covers the molecule, the products are complete. Otherwise finish the six products against **all** remaining atoms. Each remaining atom now has a partial product from its switches against those six.
+Select a set $A$ of six nearby atoms per panel, or take all atoms if there are six or fewer. [`becke_mutual_products`](../../csrc/dft/grids_common.h) computes the **partial Becke partition products among the selected atoms** at each grid point,
+
+$$
+P_i^{(A)}=\prod_{j\in A,\,j\ne i} f_{ij},\qquad i\in A.
+$$
+
+Each unordered pair updates both products using $f_{ij}$ and $1-f_{ij}$. Six atoms therefore require 15 switch evaluations per point. If $A$ covers the molecule, these products are complete. Otherwise `becke_near_products` finishes the selected products against **all** remaining atoms and initializes each remaining atom's partial product from its switches against $A$.
 
 Let $S_6$ be the sum of the completed products and $\widetilde P_i$ a remaining partial product. Every missing factor lies in $[0,1]$, hence $S\ge S_6$ and $P_i\le\widetilde P_i$. If $\widetilde P_i\le10^{-18}S_6$ in every lane of the group, omit the remaining work for that row unless the atom owns a point in the group.
 
@@ -227,9 +233,9 @@ Both SCF and gradients need the energy per electron and the same first derivativ
 
 ### One vectorized ωB97M-V evaluator for RKS
 
-[`evaluate_rks`](../../csrc/dft/wb97.cpp) serves SCF and gradients. For two equal spins the channel inputs are $\rho/2$, $\sigma/4$ and $\tau/2$. Evaluate the common spin channel once, combine it with opposite-spin correlation and return the energy per electron and all three derivatives. Differentiating the two equal contributions with respect to $\sigma$ gives the factor $2/4$ in the returned gradient-invariant derivative.
+[`evaluate_rks`](../../csrc/dft/xc/wb97.cpp) serves SCF and gradients. For two equal spins the channel inputs are $\rho/2$, $\sigma/4$ and $\tau/2$. Evaluate the common spin channel once, combine it with opposite-spin correlation and return the energy per electron and all three derivatives. Differentiating the two equal contributions with respect to $\sigma$ gives the factor $2/4$ in the returned gradient-invariant derivative.
 
-Replacing both scalar cube roots and error functions let the compiler vectorize the whole point loop. The shared evaluator ran about three times faster than the former scalar SCF evaluator on AVX-512 and twice as fast on AVX2. The original gradient path already had most of this benefit. The [ωB97 kernels](../../csrc/dft/wb97.cpp) and [short-range exchange factor](../../csrc/dft/range_exchange.h) document the compiler constraints and measured errors.
+Replacing both scalar cube roots and error functions let the compiler vectorize the whole point loop. The shared evaluator ran about three times faster than the former scalar SCF evaluator on AVX-512 and twice as fast on AVX2. The original gradient path already had most of this benefit. The [ωB97 kernels](../../csrc/dft/xc/wb97.cpp) and [short-range exchange factor](../../csrc/dft/xc/rsh.h) document the compiler constraints and measured errors.
 
 ### Shared LibXC limits
 

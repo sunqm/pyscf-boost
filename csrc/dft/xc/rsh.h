@@ -1,12 +1,13 @@
 #pragma once
-#include "dispatch.h"
+#include "../dispatch.h"
 #include <algorithm>
 #include <cmath>
 
 namespace DFT_SIMD {
 namespace {
 
-// Short-range attenuation of exchange for the erf range separation.
+// Shared short-range exchange attenuation and its derivative for
+// range-separated hybrid (RSH) functionals using erf range separation.
 // CAM-B3LYP uses the B88 effective wave vector, while ωB97 uses k_F.
 // value multiplies full-range exchange to retain its short-range part.
 // dlogk is the derivative of that factor with respect to log(k).

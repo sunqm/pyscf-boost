@@ -1,5 +1,5 @@
 #pragma once
-#include "dispatch.h"
+#include "../dispatch.h"
 #include <cmath>
 
 namespace DFT_SIMD {
