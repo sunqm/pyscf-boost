@@ -133,14 +133,16 @@ static void becke_panel_small_simd(int n, int m, const double *bx, const double 
                                    const int32_t *own, const double *vol, const double *atoms,
                                    const PairParam *pairs,
                                    double *r, double *p, double *weights_dst) {
-    const BVec vone = bset1(1.0);
+    const BVec vone = simd::splat(1.0);
     for (int i = 0; i < n; ++i) {
-        const BVec ax = bset1(atoms[3 * i]), ay = bset1(atoms[3 * i + 1]), az = bset1(atoms[3 * i + 2]);
+        const BVec ax = simd::splat(atoms[3 * i]);
+        const BVec ay = simd::splat(atoms[3 * i + 1]);
+        const BVec az = simd::splat(atoms[3 * i + 2]);
         double *ri = r + size_t(i) * B, *pi = p + size_t(i) * B;
         for (int k = 0; k < B; k += BLANES) {
-            BVec dx = bload(bx + k) - ax, dy = bload(by + k) - ay, dz = bload(bz + k) - az;
-            bstore(ri + k, bsqrt_fast(bfma(dx, dx, bfma(dy, dy, dz * dz))));
-            bstore(pi + k, vone);
+            BVec dx = simd::load(bx + k) - ax, dy = simd::load(by + k) - ay, dz = simd::load(bz + k) - az;
+            simd::store(ri + k, bsqrt_fast(simd::fmadd(dx, dx, simd::fmadd(dy, dy, dz * dz))));
+            simd::store(pi + k, vone);
         }
     }
     for (int v0 = 0; v0 < BVECS; v0 += 4) {
@@ -149,34 +151,34 @@ static void becke_panel_small_simd(int n, int m, const double *bx, const double 
             const PairParam *pi_row = pairs + size_t(i) * n;
             const double *ri_p = r + size_t(i) * B + off;
             double *pi_p = p + size_t(i) * B + off;
-            BVec ri0 = bload(ri_p), ri1 = bload(ri_p + BLANES);
-            BVec ri2 = bload(ri_p + 2 * BLANES), ri3 = bload(ri_p + 3 * BLANES);
-            BVec pi0 = bload(pi_p), pi1 = bload(pi_p + BLANES);
-            BVec pi2 = bload(pi_p + 2 * BLANES), pi3 = bload(pi_p + 3 * BLANES);
+            BVec ri0 = simd::load(ri_p), ri1 = simd::load(ri_p + BLANES);
+            BVec ri2 = simd::load(ri_p + 2 * BLANES), ri3 = simd::load(ri_p + 3 * BLANES);
+            BVec pi0 = simd::load(pi_p), pi1 = simd::load(pi_p + BLANES);
+            BVec pi2 = simd::load(pi_p + 2 * BLANES), pi3 = simd::load(pi_p + 3 * BLANES);
             for (int j = 0; j < i; ++j) {
                 const double *rj_p = r + size_t(j) * B + off;
                 double *pj_p = p + size_t(j) * B + off;
-                BVec f0 = becke_pair_switch(ri0, bload(rj_p), pi_row[j]);
-                BVec f1 = becke_pair_switch(ri1, bload(rj_p + BLANES), pi_row[j]);
-                BVec f2 = becke_pair_switch(ri2, bload(rj_p + 2 * BLANES), pi_row[j]);
-                BVec f3 = becke_pair_switch(ri3, bload(rj_p + 3 * BLANES), pi_row[j]);
+                BVec f0 = becke_pair_switch(ri0, simd::load(rj_p), pi_row[j]);
+                BVec f1 = becke_pair_switch(ri1, simd::load(rj_p + BLANES), pi_row[j]);
+                BVec f2 = becke_pair_switch(ri2, simd::load(rj_p + 2 * BLANES), pi_row[j]);
+                BVec f3 = becke_pair_switch(ri3, simd::load(rj_p + 3 * BLANES), pi_row[j]);
                 pi0 *= f0; pi1 *= f1; pi2 *= f2; pi3 *= f3;
-                bstore(pj_p, complement_product(bload(pj_p), f0));
-                bstore(pj_p + BLANES, complement_product(bload(pj_p + BLANES), f1));
-                bstore(pj_p + 2 * BLANES, complement_product(bload(pj_p + 2 * BLANES), f2));
-                bstore(pj_p + 3 * BLANES, complement_product(bload(pj_p + 3 * BLANES), f3));
+                simd::store(pj_p, complement_product(simd::load(pj_p), f0));
+                simd::store(pj_p + BLANES, complement_product(simd::load(pj_p + BLANES), f1));
+                simd::store(pj_p + 2 * BLANES, complement_product(simd::load(pj_p + 2 * BLANES), f2));
+                simd::store(pj_p + 3 * BLANES, complement_product(simd::load(pj_p + 3 * BLANES), f3));
             }
-            bstore(pi_p, pi0);
-            bstore(pi_p + BLANES, pi1);
-            bstore(pi_p + 2 * BLANES, pi2);
-            bstore(pi_p + 3 * BLANES, pi3);
+            simd::store(pi_p, pi0);
+            simd::store(pi_p + BLANES, pi1);
+            simd::store(pi_p + 2 * BLANES, pi2);
+            simd::store(pi_p + 3 * BLANES, pi3);
         }
     }
     alignas(64) double sigma[B] = {};
     for (int i = 0; i < n; ++i) {
         const double *pi = p + size_t(i) * B;
         for (int k = 0; k < B; k += BLANES)
-            bstore(sigma + k, bload(sigma + k) + bload(pi + k));
+            simd::store(sigma + k, simd::load(sigma + k) + simd::load(pi + k));
     }
     for (int k = 0; k < m; ++k)
         weights_dst[k] = vol[k] * p[size_t(own[k]) * B + k] / sigma[k];
@@ -206,32 +208,32 @@ static void becke_vec2_simd(int n, int ms,
     constexpr int B2 = 2 * BLANES;
 
     // Two atoms per iteration give four independent distance calculations.
-    const BVec vx0 = bload(bx), vx1 = bload(bx + BLANES);
-    const BVec vy0 = bload(by), vy1 = bload(by + BLANES);
-    const BVec vz0 = bload(bz), vz1 = bload(bz + BLANES);
+    const BVec vx0 = simd::load(bx), vx1 = simd::load(bx + BLANES);
+    const BVec vy0 = simd::load(by), vy1 = simd::load(by + BLANES);
+    const BVec vz0 = simd::load(bz), vz1 = simd::load(bz + BLANES);
     int ir = 0;
     for (; ir + 2 <= n; ir += 2) {
-        BVec ax0 = bset1(atoms_x[ir]),     ay0 = bset1(atoms_y[ir]),     az0 = bset1(atoms_z[ir]);
-        BVec ax1 = bset1(atoms_x[ir + 1]), ay1 = bset1(atoms_y[ir + 1]), az1 = bset1(atoms_z[ir + 1]);
+        BVec ax0 = simd::splat(atoms_x[ir]),     ay0 = simd::splat(atoms_y[ir]),     az0 = simd::splat(atoms_z[ir]);
+        BVec ax1 = simd::splat(atoms_x[ir + 1]), ay1 = simd::splat(atoms_y[ir + 1]), az1 = simd::splat(atoms_z[ir + 1]);
         BVec dx0a = vx0 - ax0, dy0a = vy0 - ay0, dz0a = vz0 - az0;
         BVec dx1a = vx1 - ax0, dy1a = vy1 - ay0, dz1a = vz1 - az0;
         BVec dx0b = vx0 - ax1, dy0b = vy0 - ay1, dz0b = vz0 - az1;
         BVec dx1b = vx1 - ax1, dy1b = vy1 - ay1, dz1b = vz1 - az1;
-        BVec d0a = bfma(dx0a, dx0a, bfma(dy0a, dy0a, dz0a * dz0a));
-        BVec d1a = bfma(dx1a, dx1a, bfma(dy1a, dy1a, dz1a * dz1a));
-        BVec d0b = bfma(dx0b, dx0b, bfma(dy0b, dy0b, dz0b * dz0b));
-        BVec d1b = bfma(dx1b, dx1b, bfma(dy1b, dy1b, dz1b * dz1b));
-        bstore(r + size_t(ir) * B2,              bsqrt_fast(d0a));
-        bstore(r + size_t(ir) * B2 + BLANES,     bsqrt_fast(d1a));
-        bstore(r + size_t(ir + 1) * B2,          bsqrt_fast(d0b));
-        bstore(r + size_t(ir + 1) * B2 + BLANES, bsqrt_fast(d1b));
+        BVec d0a = simd::fmadd(dx0a, dx0a, simd::fmadd(dy0a, dy0a, dz0a * dz0a));
+        BVec d1a = simd::fmadd(dx1a, dx1a, simd::fmadd(dy1a, dy1a, dz1a * dz1a));
+        BVec d0b = simd::fmadd(dx0b, dx0b, simd::fmadd(dy0b, dy0b, dz0b * dz0b));
+        BVec d1b = simd::fmadd(dx1b, dx1b, simd::fmadd(dy1b, dy1b, dz1b * dz1b));
+        simd::store(r + size_t(ir) * B2,              bsqrt_fast(d0a));
+        simd::store(r + size_t(ir) * B2 + BLANES,     bsqrt_fast(d1a));
+        simd::store(r + size_t(ir + 1) * B2,          bsqrt_fast(d0b));
+        simd::store(r + size_t(ir + 1) * B2 + BLANES, bsqrt_fast(d1b));
     }
     for (; ir < n; ++ir) {
-        BVec ax = bset1(atoms_x[ir]), ay = bset1(atoms_y[ir]), az = bset1(atoms_z[ir]);
+        BVec ax = simd::splat(atoms_x[ir]), ay = simd::splat(atoms_y[ir]), az = simd::splat(atoms_z[ir]);
         BVec dx0 = vx0 - ax, dy0 = vy0 - ay, dz0 = vz0 - az;
         BVec dx1 = vx1 - ax, dy1 = vy1 - ay, dz1 = vz1 - az;
-        bstore(r + size_t(ir) * B2,          bsqrt_fast(bfma(dx0, dx0, bfma(dy0, dy0, dz0 * dz0))));
-        bstore(r + size_t(ir) * B2 + BLANES, bsqrt_fast(bfma(dx1, dx1, bfma(dy1, dy1, dz1 * dz1))));
+        simd::store(r + size_t(ir) * B2,          bsqrt_fast(simd::fmadd(dx0, dx0, simd::fmadd(dy0, dy0, dz0 * dz0))));
+        simd::store(r + size_t(ir) * B2 + BLANES, bsqrt_fast(simd::fmadd(dx1, dx1, simd::fmadd(dy1, dy1, dz1 * dz1))));
     }
 
     becke_mutual_products(n, pairs, r, p, S, K);
@@ -255,19 +257,19 @@ static void becke_vec2_simd(int n, int ms,
     // For a complete block owned by S[0], its two
     // numerator vectors are already final and contiguous.
     const bool same = all_owned_by(own, S[0]);
-    const bool uniform = same && ms == B2 && bhmin(bmin(vsig0, vsig1)) > 0;
+    const bool uniform = same && ms == B2 && simd::hmin(simd::min(vsig0, vsig1)) > 0;
     const double *owner_p = p + size_t(S[0])*B2;
     if (uniform) {
         auto budget = [&](int off, BVec sig) {
-            BVec w = bload(vol + off) * bload(owner_p + off);
-            BVec ub = bmax(w, -w) / sig;
-            return (bset1(abs_tol) * sig) / bmax(bset1(floor), ub);
+            BVec w = simd::load(vol + off) * simd::load(owner_p + off);
+            BVec ub = simd::max(w, -w) / sig;
+            return (simd::splat(abs_tol) * sig) / simd::max(simd::splat(floor), ub);
         };
         vthr0 = budget(0, vsig0);
         vthr1 = budget(BLANES, vsig1);
     } else {
-        bstore(sigma, vsig0);
-        bstore(sigma + BLANES, vsig1);
+        simd::store(sigma, vsig0);
+        simd::store(sigma + BLANES, vsig1);
 
         alignas(64) double thr[B2];
         bool any_alive = false;
@@ -294,8 +296,8 @@ static void becke_vec2_simd(int n, int ms,
             return;
         }
 
-        vthr0 = bload(thr);
-        vthr1 = bload(thr + BLANES);
+        vthr0 = simd::load(thr);
+        vthr1 = simd::load(thr + BLANES);
     }
     // Dropping P_i from the denominator increases the magnitude of a
     // retained weight in exact arithmetic. The errors can accumulate.
@@ -305,7 +307,7 @@ static void becke_vec2_simd(int n, int ms,
     for (int idx = 0; idx < n_rest; ++idx) {
         int i = rest[idx];
         const double *pi_p = p + size_t(i) * B2;
-        BVec pi0 = bload(pi_p), pi1 = bload(pi_p + BLANES);
+        BVec pi0 = simd::load(pi_p), pi1 = simd::load(pi_p + BLANES);
         if (need_owner[i] || bvec2_any_gt(pi0, pi1, vthr0, vthr1)) {
             act[n_act_in++] = i;
         } else {
@@ -322,18 +324,18 @@ static void becke_vec2_simd(int n, int ms,
         for (int u = 1; u < n_act_in; ++u) {
             const int a = act[u];
             const PairParam *row_a = pairs + size_t(a) * n;
-            BVec ra0 = bload(r + size_t(a)*B2), ra1 = bload(r + size_t(a)*B2 + BLANES);
-            BVec pa0 = bload(p + size_t(a)*B2), pa1 = bload(p + size_t(a)*B2 + BLANES);
+            BVec ra0 = simd::load(r + size_t(a)*B2), ra1 = simd::load(r + size_t(a)*B2 + BLANES);
+            BVec pa0 = simd::load(p + size_t(a)*B2), pa1 = simd::load(p + size_t(a)*B2 + BLANES);
 
             for (int v = 0; v < n_al; ++v) {
                 int b = act[v];
-                BVec f0 = becke_pair_switch(ra0, bload(r + size_t(b)*B2), row_a[b]);
-                BVec f1 = becke_pair_switch(ra1, bload(r + size_t(b)*B2 + BLANES), row_a[b]);
+                BVec f0 = becke_pair_switch(ra0, simd::load(r + size_t(b)*B2), row_a[b]);
+                BVec f1 = becke_pair_switch(ra1, simd::load(r + size_t(b)*B2 + BLANES), row_a[b]);
                 pa0 *= f0;
                 pa1 *= f1;
                 double *pb_p = p + size_t(b) * B2;
-                bstore(pb_p,          complement_product(bload(pb_p), f0));
-                bstore(pb_p + BLANES, complement_product(bload(pb_p + BLANES), f1));
+                simd::store(pb_p,          complement_product(simd::load(pb_p), f0));
+                simd::store(pb_p + BLANES, complement_product(simd::load(pb_p + BLANES), f1));
             }
             if (n_act_in > 16 && !need_owner[a] && !bvec2_any_gt(pa0, pa1, vthr0, vthr1)) {
                 vthr0 -= pa0;
@@ -343,21 +345,21 @@ static void becke_vec2_simd(int n, int ms,
             if (n_al < u) {
                 for (int v = n_al; v < u; ++v) {
                     const int j = act[v];
-                    pa0 *= becke_pair_switch(ra0, bload(r + size_t(j)*B2), row_a[j]);
-                    pa1 *= becke_pair_switch(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
+                    pa0 *= becke_pair_switch(ra0, simd::load(r + size_t(j)*B2), row_a[j]);
+                    pa1 *= becke_pair_switch(ra1, simd::load(r + size_t(j)*B2 + BLANES), row_a[j]);
                 }
                 act[u] = act[n_al];
                 act[n_al] = a;
             }
             ++n_al;
-            bstore(p + size_t(a)*B2, pa0);
-            bstore(p + size_t(a)*B2 + BLANES, pa1);
+            simd::store(p + size_t(a)*B2, pa0);
+            simd::store(p + size_t(a)*B2 + BLANES, pa1);
         }
 
         for (int u = 0; u < n_al; ++u) {
             const int a = act[u];
             uint8_t mk = need_owner[a];
-            BVec pa0 = bload(p + size_t(a)*B2), pa1 = bload(p + size_t(a)*B2 + BLANES);
+            BVec pa0 = simd::load(p + size_t(a)*B2), pa1 = simd::load(p + size_t(a)*B2 + BLANES);
             if (!bvec2_any_gt(pa0, pa1, vthr0, vthr1)) {
                 // The mutual factors may now put every remaining point
                 // of this owner below the existing active weight cutoff.
@@ -377,13 +379,13 @@ static void becke_vec2_simd(int n, int ms,
                 }
             }
 
-            const BVec ra0 = bload(r + size_t(a)*B2), ra1 = bload(r + size_t(a)*B2 + BLANES);
+            const BVec ra0 = simd::load(r + size_t(a)*B2), ra1 = simd::load(r + size_t(a)*B2 + BLANES);
             const PairParam *row_a = pairs + size_t(a) * n;
             // A distant atom often contributes to only one vector.
             // Retest both after each batch, always completing required lanes.
             auto apply_pair = [&](int j) {
-                pa0 *= becke_pair_switch(ra0, bload(r + size_t(j)*B2), row_a[j]);
-                pa1 *= becke_pair_switch(ra1, bload(r + size_t(j)*B2 + BLANES), row_a[j]);
+                pa0 *= becke_pair_switch(ra0, simd::load(r + size_t(j)*B2), row_a[j]);
+                pa1 *= becke_pair_switch(ra1, simd::load(r + size_t(j)*B2 + BLANES), row_a[j]);
             };
             int d = 0;
             bool use0, use1;
@@ -405,7 +407,7 @@ static void becke_vec2_simd(int n, int ms,
                 BVec pa = use1 ? pa1 : pa0;
                 const BVec ra = use1 ? ra1 : ra0;
                 auto apply_one = [&](int j) {
-                    pa *= becke_pair_switch(ra, bload(r + size_t(j)*B2 + off), row_a[j]);
+                    pa *= becke_pair_switch(ra, simd::load(r + size_t(j)*B2 + off), row_a[j]);
                 };
                 for (; d + 8 <= n_dead; d += 8) {
 #pragma GCC unroll 8
@@ -418,15 +420,15 @@ static void becke_vec2_simd(int n, int ms,
                     continue;
                 }
                 for (; d < n_dead; ++d) apply_one(dead[d]);
-                if (mk) bstore(p + size_t(a)*B2 + off, pa);
+                if (mk) simd::store(p + size_t(a)*B2 + off, pa);
                 if (use1) { vsig1 += pa; vthr0 -= pa0; }
                 else      { vsig0 += pa; vthr1 -= pa1; }
                 continue;
             }
             for (; d < n_dead; ++d) apply_pair(dead[d]);
             if (mk) {
-                bstore(p + size_t(a)*B2, pa0);
-                bstore(p + size_t(a)*B2 + BLANES, pa1);
+                simd::store(p + size_t(a)*B2, pa0);
+                simd::store(p + size_t(a)*B2 + BLANES, pa1);
             }
             vsig0 += pa0;
             vsig1 += pa1;
@@ -434,12 +436,12 @@ static void becke_vec2_simd(int n, int ms,
     }
 
     if (uniform) {
-        bstore(weights_dst, bload(vol) * bload(owner_p) / vsig0);
-        bstore(weights_dst + BLANES, bload(vol + BLANES) * bload(owner_p + BLANES) / vsig1);
+        simd::store(weights_dst, simd::load(vol) * simd::load(owner_p) / vsig0);
+        simd::store(weights_dst + BLANES, simd::load(vol + BLANES) * simd::load(owner_p + BLANES) / vsig1);
         return;
     }
-    bstore(sigma, vsig0);
-    bstore(sigma + BLANES, vsig1);
+    simd::store(sigma, vsig0);
+    simd::store(sigma + BLANES, vsig1);
     for (int k = 0; k < ms; ++k) need_owner[own[k]] = 0;
     for (int k = 0; k < ms; ++k) {
         if (lane_dead[k]) {
@@ -673,8 +675,8 @@ int build_native_grid(
             }
         }
         u_boxes[element_id] = {
-            {bhmin(grid.xmin), bhmin(grid.ymin), bhmin(grid.zmin)},
-            {bhmax(grid.xmax), bhmax(grid.ymax), bhmax(grid.zmax)}};
+            {simd::hmin(grid.xmin), simd::hmin(grid.ymin), simd::hmin(grid.zmin)},
+            {simd::hmax(grid.xmax), simd::hmax(grid.ymax), simd::hmax(grid.zmax)}};
     }
     double origin[3] = {1e300, 1e300, 1e300};
     double max_c[3] = {-1e300, -1e300, -1e300};
@@ -728,8 +730,10 @@ int build_native_grid(
             const int i0 = int((int64_t(ng) * tid) / nt);
             const int i1 = int((int64_t(ng) * (tid + 1)) / nt);
             int *h = th_hist.data() + size_t(tid) * NBK;
-            const BVec vox = bset1(origin[0]), voy = bset1(origin[1]), voz = bset1(origin[2]);
-            const BVec vscale = bset1(scale10);
+            const BVec vox = simd::splat(origin[0]);
+            const BVec voy = simd::splat(origin[1]);
+            const BVec voz = simd::splat(origin[2]);
+            const BVec vscale = simd::splat(scale10);
             alignas(64) uint32_t kbatch[HILB_W];
 
             if (i0 < i1) {
@@ -740,7 +744,7 @@ int build_native_grid(
                     int g_end = std::min(i1, atom_grid_offsets[o + 1]);
                     int u_base = element_grid_offsets[atom_element_ids[o]] - atom_grid_offsets[o];
                     double ax = atoms[3 * o], ay = atoms[3 * o + 1], az = atoms[3 * o + 2];
-                    BVec vax = bset1(ax), vay = bset1(ay), vaz = bset1(az);
+                    BVec vax = simd::splat(ax), vay = simd::splat(ay), vaz = simd::splat(az);
                     int g = g_start;
                     for (; g + HILB_W <= g_end; g += HILB_W) {
                         int u = u_base + g;

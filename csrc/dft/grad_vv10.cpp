@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "../common/simd.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,15 +9,15 @@
 #include <omp.h>
 #include <vector>
 
-#ifdef __AVX512F__
-#include "numint_avx512.h"
-#else
-#include "numint_avx2.h"
-#endif
-
 namespace DFT_SIMD {
 
 namespace {
+
+using simd::F32;
+using simd::fmadd;
+using simd::splat;
+using simd::load;
+using simd::store;
 
 constexpr int B = DFT_PANEL_SIZE;
 constexpr double kVV10Thresh = 1e-8;
@@ -33,24 +34,14 @@ struct RawBuf {
     const T &operator[](size_t i) const { return ptr[i]; }
 };
 
-constexpr int VLF = 2 * lanes;
+constexpr int VLF = simd::lanes_f32;
 #ifdef __AVX512F__
-static inline void vf_store(float *p, Vecf v) { _mm512_storeu_ps(p, v); }
-static inline Vecf vf_set1(float x) { return _mm512_set1_ps(x); }
-static inline Vecf vf_fma(Vecf a, Vecf b, Vecf c) { return _mm512_fmadd_ps(a, b, c); }
-static inline Vecf vf_fnma(Vecf a, Vecf b, Vecf c) { return _mm512_fnmadd_ps(a, b, c); }
-static inline double vf_hsum_d(Vecf v) {
-    Vec lo = _mm512_cvtps_pd(_mm512_castps512_ps256(v));
-    Vec hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1));
-    return _mm512_reduce_add_pd(lo + hi);
-}
-static inline Vecf vf_sum_rows(const Vecf v[4]) {
+static inline F32 vf_sum_rows(const F32 v[4]) {
     return (v[0] + v[1]) + (v[2] + v[3]);
 }
-static inline void vf_add_row_sums(double *dst, const Vecf v[4]) {
-    auto to4d = [](Vecf v) -> __m256d {
-        Vec s8 = _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(v)),
-                              _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+static inline void vf_add_row_sums(double *dst, const F32 v[4]) {
+    auto to4d = [](F32 v) -> __m256d {
+        simd::F64 s8 = simd::widen_lo(v) + simd::widen_hi(v);
         return _mm256_add_pd(_mm512_castpd512_pd256(s8), _mm512_extractf64x4_pd(s8, 1));
     };
     __m256d t01 = _mm256_hadd_pd(to4d(v[0]), to4d(v[1]));
@@ -60,27 +51,9 @@ static inline void vf_add_row_sums(double *dst, const Vecf v[4]) {
     _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), sum));
 }
 #else
-static inline void vf_store(float *p, Vecf v) { _mm256_storeu_ps(p, v); }
-static inline Vecf vf_set1(float x) { return _mm256_set1_ps(x); }
-static inline Vecf vf_fma(Vecf a, Vecf b, Vecf c) { return _mm256_fmadd_ps(a, b, c); }
-static inline Vecf vf_fnma(Vecf a, Vecf b, Vecf c) { return _mm256_fnmadd_ps(a, b, c); }
-static inline double vf_hsum_d(Vecf v) {
-    Vec lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
-    Vec hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
-    return hsum(lo + hi);
-}
-static inline Vecf vf_sum_rows(const Vecf v[1]) { return v[0]; }
-static inline void vf_add_row_sums(double *dst, const Vecf v[1]) { *dst += vf_hsum_d(v[0]); }
+static inline F32 vf_sum_rows(const F32 v[1]) { return v[0]; }
+static inline void vf_add_row_sums(double *dst, const F32 v[1]) { *dst += simd::hsum_wide(v[0]); }
 #endif
-
-static inline Vecf vf_rcp(Vecf a) {
-#ifdef __AVX512F__
-    const Vecf seed = _mm512_rcp14_ps(a);
-#else
-    const Vecf seed = _mm256_rcp_ps(a);
-#endif
-    return vf_fma(seed, vf_fnma(a, seed, vf_set1(1.f)), seed);
-}
 
 constexpr int pair_tile = 384;
 constexpr int fit_block = 384;
@@ -293,19 +266,20 @@ static void vv10_pair_block_f32(
     alignas(64) float uj_blk[pair_tile];
     alignas(64) float wj_blk[pair_tile];
     for (int j = 0; j < nj; j += VLF) {
-        vf_store(fj_blk + j, vf_set1(0.0f));
-        vf_store(uj_blk + j, vf_set1(0.0f));
-        vf_store(wj_blk + j, vf_set1(0.0f));
+        store(fj_blk + j, splat(0.0f));
+        store(uj_blk + j, splat(0.0f));
+        store(wj_blk + j, splat(0.0f));
     }
 
+    // Explicit FMAs prevent fast-math from reassociating the row sums.
     // AVX-512 shares 16 partners across four rows. AVX2 processes
     // one row at a time to keep the accumulators in registers.
     constexpr int rows = VLF == 16 ? 4 : 1;
     struct Row { float x, y, z, om, k, q, qo; };
-    Vecf bfx{}, bfy{}, bfz{};
+    F32 bfx{}, bfy{}, bfz{};
     for (int i = 0; i < ni; i += rows) {
         alignas(64) Row row[rows];
-        Vecf fi[rows]{}, ui[rows]{}, wi[rows]{};
+        F32 fi[rows]{}, ui[rows]{}, wi[rows]{};
         for (int m = 0; m < rows; ++m) {
             const int h = i + m;
             row[m] = {vxi[h], vyi[h], vzi[h], W0i[h], Ki[h], rpwi_p[h], rwi_p[h]};
@@ -318,62 +292,62 @@ static void vv10_pair_block_f32(
 #endif
             // Separate the three loops so GCC can overlap the four independent
             // reciprocal refinements before updating the shared partner sums.
-            Vecf r2[rows], gi[rows], gj[rows], gg[rows], gt[rows], inv[rows];
+            F32 r2[rows], gi[rows], gj[rows], gg[rows], gt[rows], inv[rows];
 #pragma GCC unroll 4
             for (int m = 0; m < rows; ++m) {
-                const Vecf dx = loadv(p.x) - vf_set1(row[m].x);
-                const Vecf dy = loadv(p.y) - vf_set1(row[m].y);
-                const Vecf dz = loadv(p.z) - vf_set1(row[m].z);
-                r2[m] = vf_fma(dz, dz, vf_fma(dy, dy, dx * dx));
+                const F32 dx = load(p.x) - splat(row[m].x);
+                const F32 dy = load(p.y) - splat(row[m].y);
+                const F32 dz = load(p.z) - splat(row[m].z);
+                r2[m] = fmadd(dz, dz, fmadd(dy, dy, dx * dx));
             }
 #pragma GCC unroll 4
             for (int m = 0; m < rows; ++m) {
-                gi[m] = vf_fma(r2[m], vf_set1(row[m].om), vf_set1(row[m].k));
-                gj[m] = vf_fma(r2[m], loadv(p.om), loadv(p.k));
+                gi[m] = fmadd(r2[m], splat(row[m].om), splat(row[m].k));
+                gj[m] = fmadd(r2[m], load(p.om), load(p.k));
                 gg[m] = gi[m] * gj[m];
                 gt[m] = gi[m] + gj[m];
-                inv[m] = vf_rcp(gg[m] * gt[m]);
+                inv[m] = simd::rcp_nr(gg[m] * gt[m]);
             }
-            Vecf b[rows], tj[rows], wj = loadv(wj_blk + j);
+            F32 b[rows], tj[rows], wj = load(wj_blk + j);
 #pragma GCC unroll 4
             for (int m = 0; m < rows; ++m) {
-                const Vecf a = loadv(p.q) * inv[m];
-                b[m] = vf_set1(row[m].q) * inv[m];
-                const Vecf inv_gt = gg[m] * inv[m];
-                const Vecf gt_inv = gt[m] * inv[m];
-                const Vecf ti = a * vf_fma(gj[m], gt_inv, inv_gt);
-                tj[m] = b[m] * vf_fma(gi[m], gt_inv, inv_gt);
+                const F32 a = load(p.q) * inv[m];
+                b[m] = splat(row[m].q) * inv[m];
+                const F32 inv_gt = gg[m] * inv[m];
+                const F32 gt_inv = gt[m] * inv[m];
+                const F32 ti = a * fmadd(gj[m], gt_inv, inv_gt);
+                tj[m] = b[m] * fmadd(gi[m], gt_inv, inv_gt);
                 fi[m] += a;
                 ui[m] += ti;
-                wi[m] = vf_fma(ti, r2[m], wi[m]);
-                wj = vf_fma(tj[m], r2[m], wj);
+                wi[m] = fmadd(ti, r2[m], wi[m]);
+                wj = fmadd(tj[m], r2[m], wj);
                 if constexpr (DoForce) {
-                    const Vecf fm = vf_fma(vf_set1(row[m].qo), ti, loadv(p.qo) * tj[m]);
-                    bfx = vf_fma(fm, loadv(p.x) - vf_set1(row[m].x), bfx);
-                    bfy = vf_fma(fm, loadv(p.y) - vf_set1(row[m].y), bfy);
-                    bfz = vf_fma(fm, loadv(p.z) - vf_set1(row[m].z), bfz);
+                    const F32 fm = fmadd(splat(row[m].qo), ti, load(p.qo) * tj[m]);
+                    bfx = fmadd(fm, load(p.x) - splat(row[m].x), bfx);
+                    bfy = fmadd(fm, load(p.y) - splat(row[m].y), bfy);
+                    bfz = fmadd(fm, load(p.z) - splat(row[m].z), bfz);
                 }
             }
-            vf_store(fj_blk + j, loadv(fj_blk + j) + vf_sum_rows(b));
-            vf_store(uj_blk + j, loadv(uj_blk + j) + vf_sum_rows(tj));
-            vf_store(wj_blk + j, wj);
+            store(fj_blk + j, load(fj_blk + j) + vf_sum_rows(b));
+            store(uj_blk + j, load(uj_blk + j) + vf_sum_rows(tj));
+            store(wj_blk + j, wj);
         }
         vf_add_row_sums(Fi + i, fi);
         vf_add_row_sums(Ui + i, ui);
         vf_add_row_sums(Wi + i, wi);
         // Widen AVX2 forces per row and AVX-512 forces once per tile.
         if (DoForce && (rows == 1 || i + rows == ni)) {
-            fx_tot += vf_hsum_d(bfx);
-            fy_tot += vf_hsum_d(bfy);
-            fz_tot += vf_hsum_d(bfz);
-            bfx = bfy = bfz = vf_set1(0.f);
+            fx_tot += simd::hsum_wide(bfx);
+            fy_tot += simd::hsum_wide(bfy);
+            fz_tot += simd::hsum_wide(bfz);
+            bfx = bfy = bfz = splat(0.f);
         }
     }
 
     for (int j = 0; j < nj; j += VLF) {
-        store_wide<true>(Fj + j, loadv(fj_blk + j));
-        store_wide<true>(Uj + j, loadv(uj_blk + j));
-        store_wide<true>(Wj + j, loadv(wj_blk + j));
+        simd::store_wide<true>(Fj + j, load(fj_blk + j));
+        simd::store_wide<true>(Uj + j, load(uj_blk + j));
+        simd::store_wide<true>(Wj + j, load(wj_blk + j));
     }
 }
 

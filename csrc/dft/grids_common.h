@@ -7,28 +7,28 @@ struct PairParam { double linear, quadratic, constant; };
 static constexpr double kSqrt0p5 = 0.70710678118654752440084436210484903928483593768847;
 
 __attribute__((always_inline)) static inline BVec becke_switch(BVec u) {
-    const BVec v1p5 = bset1(1.5);
+    const BVec v1p5 = simd::splat(1.5);
     for (int t = 0; t < 3; ++t)
-        u = u * bfnma(u, u, v1p5);
-    return bmax(bset1(0.), bfnma(bset1(kSqrt0p5), u, bset1(0.5)));
+        u = u * simd::fnmadd(u, u, v1p5);
+    return simd::max(simd::splat(0.), simd::fnmadd(simd::splat(kSqrt0p5), u, simd::splat(0.5)));
 }
 
 __attribute__((always_inline)) static inline BVec becke_pair_switch(
         BVec ri, BVec rj, const PairParam &p) {
     BVec d = ri - rj;
-    return becke_switch(bfma(d, bfnma(d, bset1(p.quadratic), bset1(p.linear)),
-                             bset1(p.constant)));
+    return becke_switch(simd::fmadd(
+        d, simd::fnmadd(d, simd::splat(p.quadratic), simd::splat(p.linear)), simd::splat(p.constant)));
 }
 
 __attribute__((always_inline)) static inline BVec becke_pair_switch_rev(
         BVec ri, BVec rj, const PairParam &p) {
     BVec d = ri - rj;
-    return becke_switch(bfms(d, bfma(d, bset1(p.quadratic), bset1(p.linear)),
-                             bset1(p.constant)));
+    return becke_switch(simd::fmsub(
+        d, simd::fmadd(d, simd::splat(p.quadratic), simd::splat(p.linear)), simd::splat(p.constant)));
 }
 
 static inline BVec complement_product(BVec p, BVec f) {
-    return bfnma(p, f, p);  // p * (1 - f)
+    return simd::fnmadd(p, f, p);  // p * (1 - f)
 }
 
 // Compute partial Becke partition products among the selected nearby atoms.
@@ -40,32 +40,32 @@ __attribute__((always_inline)) static inline void becke_mutual_products(
         int natm, const PairParam *pairs, const double *distances, double *products,
         const int *near_atoms, int n_near) {
     constexpr int block_size = 2 * BLANES;
-    const BVec vone = bset1(1.0);
+    const BVec vone = simd::splat(1.0);
     for (int a = 0; a < n_near; ++a) {
         double *product = products + size_t(near_atoms[a]) * block_size;
-        bstore(product, vone);
-        bstore(product + BLANES, vone);
+        simd::store(product, vone);
+        simd::store(product + BLANES, vone);
     }
     for (int a = 1; a < n_near; ++a) {
         const int i = near_atoms[a];
         const PairParam *pair_row = pairs + size_t(i) * natm;
         const double *ri = distances + size_t(i) * block_size;
         double *pi = products + size_t(i) * block_size;
-        BVec ri0 = bload(ri), ri1 = bload(ri + BLANES);
-        BVec pi0 = bload(pi), pi1 = bload(pi + BLANES);
+        BVec ri0 = simd::load(ri), ri1 = simd::load(ri + BLANES);
+        BVec pi0 = simd::load(pi), pi1 = simd::load(pi + BLANES);
         for (int b = 0; b < a; ++b) {
             const int j = near_atoms[b];
             const double *rj = distances + size_t(j) * block_size;
             double *pj = products + size_t(j) * block_size;
-            BVec f0 = becke_pair_switch(ri0, bload(rj), pair_row[j]);
-            BVec f1 = becke_pair_switch(ri1, bload(rj + BLANES), pair_row[j]);
+            BVec f0 = becke_pair_switch(ri0, simd::load(rj), pair_row[j]);
+            BVec f1 = becke_pair_switch(ri1, simd::load(rj + BLANES), pair_row[j]);
             pi0 *= f0;
             pi1 *= f1;
-            bstore(pj, complement_product(bload(pj), f0));
-            bstore(pj + BLANES, complement_product(bload(pj + BLANES), f1));
+            simd::store(pj, complement_product(simd::load(pj), f0));
+            simd::store(pj + BLANES, complement_product(simd::load(pj + BLANES), f1));
         }
-        bstore(pi, pi0);
-        bstore(pi + BLANES, pi1);
+        simd::store(pi, pi0);
+        simd::store(pi + BLANES, pi1);
     }
 }
 
@@ -95,12 +95,12 @@ static void select_becke_atoms(int n, int n_pad, int m,
     prev_center[1] = cy;
     prev_center[2] = cz;
 
-    const BVec vcx = bset1(cx), vcy = bset1(cy), vcz = bset1(cz);
+    const BVec vcx = simd::splat(cx), vcy = simd::splat(cy), vcz = simd::splat(cz);
     for (int i = 0; i < n_pad; i += BLANES) {
-        BVec dx = bload(atoms_x + i) - vcx;
-        BVec dy = bload(atoms_y + i) - vcy;
-        BVec dz = bload(atoms_z + i) - vcz;
-        bstore(d2_vec + i, bfma(dx, dx, bfma(dy, dy, dz * dz)));
+        BVec dx = simd::load(atoms_x + i) - vcx;
+        BVec dy = simd::load(atoms_y + i) - vcy;
+        BVec dz = simd::load(atoms_z + i) - vcz;
+        simd::store(d2_vec + i, simd::fmadd(dx, dx, simd::fmadd(dy, dy, dz * dz)));
     }
 
     double S_dist[K];
@@ -135,9 +135,9 @@ namespace {
 struct AtomicGrid {
     double *x, *y, *z, *vol;
     int out;
-    BVec xmin = bset1(1e300), xmax = bset1(-1e300);
-    BVec ymin = bset1(1e300), ymax = bset1(-1e300);
-    BVec zmin = bset1(1e300), zmax = bset1(-1e300);
+    BVec xmin = simd::splat(1e300), xmax = simd::splat(-1e300);
+    BVec ymin = simd::splat(1e300), ymax = simd::splat(-1e300);
+    BVec zmin = simd::splat(1e300), zmax = simd::splat(-1e300);
 
     void expand(int cnt, const double *rv_pad, const double *rw_pad,
                 int n_a, const double *ang);

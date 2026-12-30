@@ -18,18 +18,6 @@
 #include <omp.h>
 #include <vector>
 
-static inline void storev(float *a, Vecf x) {
-    __builtin_memcpy(a, &x, sizeof(x));
-}
-
-static inline Vecf set1f(float x) {
-#ifdef __AVX512F__
-    return _mm512_set1_ps(x);
-#else
-    return _mm256_set1_ps(x);
-#endif
-}
-
 namespace DFT_SIMD {
 using std::vector;
 constexpr int panel_size = DFT_PANEL_SIZE;
@@ -88,16 +76,16 @@ void vv10_panel(int index, int matrix_nao, int active_nao,
 #pragma GCC unroll 4
             for (int j = 0; j < unroll; ++j) {
                 const int g = off + j*lanes;
-                const Vec dot = loadv(v+stride+g)*loadv(den+panel_size+g)
-                              + loadv(v+2*stride+g)*loadv(den+2*panel_size+g)
-                              + loadv(v+3*stride+g)*loadv(den+3*panel_size+g);
-                amplitude[j] = max_abs(amplitude[j], loadv(v+g));
+                const Vec dot = simd::load(v+stride+g)*simd::load(den+panel_size+g)
+                              + simd::load(v+2*stride+g)*simd::load(den+2*panel_size+g)
+                              + simd::load(v+3*stride+g)*simd::load(den+3*panel_size+g);
+                amplitude[j] = max_abs(amplitude[j], simd::load(v+g));
                 projection[j] = max_abs(projection[j], dot);
             }
         }
         for (int j = 0; j < unroll; ++j) {
-            storev(a+off+j*lanes, amplitude[j]);
-            storev(d+off+j*lanes, projection[j]);
+            simd::store(a+off+j*lanes, amplitude[j]);
+            simd::store(d+off+j*lanes, projection[j]);
         }
     }
 }
@@ -438,18 +426,18 @@ struct Reverse {
 template<bool symmetric, bool reg_rev>
 static inline void accumulate_pair_fp64(const Points64 &p, int i, int j, Vec &gi, Vec &wi,
                                         Reverse &reverse, double *__restrict g, double *__restrict w) {
-    const Vec dx = p.x[i] - loadv(&p.x[j]);
-    const Vec dy = p.y[i] - loadv(&p.y[j]);
-    const Vec dz = p.z[i] - loadv(&p.z[j]);
+    const Vec dx = p.x[i] - simd::load(&p.x[j]);
+    const Vec dy = p.y[i] - simd::load(&p.y[j]);
+    const Vec dz = p.z[i] - simd::load(&p.z[j]);
     const Vec r2 = dx*dx + dy*dy + dz*dz;
     const Vec a = p.omega[i]*r2 + p.kappa[i];
-    const Vec b = loadv(&p.omega[j])*r2 + loadv(&p.kappa[j]);
+    const Vec b = simd::load(&p.omega[j])*r2 + simd::load(&p.kappa[j]);
     const Vec s = a + b;
     const Vec ab = a*b;
     const Vec denominator = ab*s;
     // ab*(4*s+b) gives the G factor and b*(a+s) = s*b+ab gives the
     // W factor after extracting t^2. Both reuse ab from the denominator.
-    const Vec weight = (p.q[i]*loadv(&p.q[j]))/(denominator*denominator);
+    const Vec weight = (p.q[i]*simd::load(&p.q[j]))/(denominator*denominator);
     const Vec tg = weight*ab;
     const Vec tw = weight*r2;
     gi += tg*(4.0*s + b);
@@ -461,8 +449,8 @@ static inline void accumulate_pair_fp64(const Points64 &p, int i, int j, Vec &gi
             reverse.g += dj;
             reverse.w += tj;
         } else {
-            storev(g, loadv(g) + dj);
-            storev(w, loadv(w) + tj);
+            simd::store(g, simd::load(g) + dj);
+            simd::store(w, simd::load(w) + tj);
         }
     }
 }
@@ -493,18 +481,18 @@ static void eval_pair_tile(const Points64 &p, int i0, int i1, int j0, int j1,
         for (int j = 0; j < j1-j0; j += lanes) {
             Reverse r;
             if constexpr (multi)
-                r = {loadv(gj+j), loadv(wj+j)};
+                r = {simd::load(gj+j), simd::load(wj+j)};
 #pragma GCC unroll 4
             for (int m = 0; m < rows; ++m)
                 accumulate_pair_fp64<symmetric, multi>(p, i+m, j0+j, gi[m], wi[m], r, gj+j, wj+j);
             if constexpr (multi) {
-                storev(gj+j, r.g);
-                storev(wj+j, r.w);
+                simd::store(gj+j, r.g);
+                simd::store(wj+j, r.w);
             }
         }
         for (int m = 0; m < rows; ++m) {
-            g[i+m] += hsum(gi[m]);
-            w[i+m] += hsum(wi[m]);
+            g[i+m] += simd::hsum(gi[m]);
+            w[i+m] += simd::hsum(wi[m]);
         }
     }
 }
@@ -569,51 +557,55 @@ static void eval_pair_tile(const Points32 &p, int i0, int i1, int j0, int j1,
                 _mm512_store_ps(cs + width, rw);
             }
             for (int m = 0; m < 4; ++m) {
-                g[i+m] += hsum(gi[m]);
-                w[i+m] += hsum(wi[m]);
+                g[i+m] += simd::hsum(gi[m]);
+                w[i+m] += simd::hsum(wi[m]);
             }
         }
         for (int j = 0; j < j1-j0; j += width) {
-            store_wide<true>(g+j0+j, _mm512_load_ps(scratch + 2*j));
-            store_wide<true>(w+j0+j, _mm512_load_ps(scratch + 2*j + width));
+            simd::store_wide<true>(g+j0+j, _mm512_load_ps(scratch + 2*j));
+            simd::store_wide<true>(w+j0+j, _mm512_load_ps(scratch + 2*j + width));
         }
         return;
     }
 #endif
     for (int i = i0; i < i1; ++i) {
         const float *ci = p.chunk(i & ~(width-1)) + (i & (width-1));
-        const Vecf xi = set1f(ci[0*width]), yi = set1f(ci[1*width]), zi = set1f(ci[2*width]);
-        const Vecf oi = set1f(ci[3*width]), ki = set1f(ci[4*width]), qi = set1f(ci[5*width]);
+        const Vecf xi = simd::splat(ci[0*width]);
+        const Vecf yi = simd::splat(ci[1*width]);
+        const Vecf zi = simd::splat(ci[2*width]);
+        const Vecf oi = simd::splat(ci[3*width]);
+        const Vecf ki = simd::splat(ci[4*width]);
+        const Vecf qi = simd::splat(ci[5*width]);
         Vecf gi{}, wi{};
         for (int j = 0; j < j1-j0; j += width) {
             const float *cj = p.chunk(j0 + j);
-            const Vecf dx = xi - loadv(cj + 0*width);
-            const Vecf dy = yi - loadv(cj + 1*width);
-            const Vecf dz = zi - loadv(cj + 2*width);
+            const Vecf dx = xi - simd::load(cj + 0*width);
+            const Vecf dy = yi - simd::load(cj + 1*width);
+            const Vecf dz = zi - simd::load(cj + 2*width);
             const Vecf r2 = dx*dx + dy*dy + dz*dz;
             const Vecf a = oi*r2 + ki;
-            const Vecf b = loadv(cj + 3*width)*r2 + loadv(cj + 4*width);
+            const Vecf b = simd::load(cj + 3*width)*r2 + simd::load(cj + 4*width);
             const Vecf s = a + b;
             const Vecf ab = a*b;
             const Vecf den = ab*s;
-            const Vecf weight = (qi*loadv(cj + 5*width))/(den*den);
+            const Vecf weight = (qi*simd::load(cj + 5*width))/(den*den);
             const Vecf tg = weight*ab;
             const Vecf tw = weight*r2;
             gi += tg*(4.f*s + b);
             wi += tw*(s*b + ab);
             if constexpr (symmetric) {
                 float *cs = scratch + 2*j;
-                storev(cs, loadv(cs) + tg*(4.f*s + a));
-                storev(cs + width, loadv(cs + width) + tw*(s*a + ab));
+                simd::store(cs, simd::load(cs) + tg*(4.f*s + a));
+                simd::store(cs + width, simd::load(cs + width) + tw*(s*a + ab));
             }
         }
-        g[i] += hsum(gi);
-        w[i] += hsum(wi);
+        g[i] += simd::hsum(gi);
+        w[i] += simd::hsum(wi);
     }
     if constexpr (symmetric) {
         for (int j = 0; j < j1-j0; j += width) {
-            store_wide<true>(g+j0+j, loadv(scratch + 2*j));
-            store_wide<true>(w+j0+j, loadv(scratch + 2*j + width));
+            simd::store_wide<true>(g+j0+j, simd::load(scratch + 2*j));
+            simd::store_wide<true>(w+j0+j, simd::load(scratch + 2*j + width));
         }
     }
 }

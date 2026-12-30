@@ -82,13 +82,13 @@ static inline void relative_coords(const double *points, const double *center, d
 // before addition and earlier FP64 contributions retain their precision.
 template<bool add>
 static inline void store_result(double *dst, Vec x) {
-    if constexpr (add) x += loadv(dst);
-    storev(dst, x);
+    if constexpr (add) x += simd::load(dst);
+    simd::store(dst, x);
 }
 
 template<bool add>
 static inline void store_result(double *dst, Vecf x) {
-    store_wide<add>(dst, x);
+    simd::store_wide<add>(dst, x);
 }
 
 // GGA packs D_ij once. The direct product initializes T_i with D_ij * AO_j.
@@ -100,14 +100,14 @@ __attribute__((always_inline)) static inline void contract_tile(
         int depth, const T *__restrict__ a, int lda,
         const T *__restrict__ b, int ldb, double *__restrict__ v, int ldv,
         int vector_stride = sizeof(Vec) / sizeof(T)) {
-    using V = decltype(loadv(a));
+    using V = decltype(simd::load(a));
     constexpr int width = sizeof(V)/sizeof(T);
     V sum[nc][nr] = {};
 #pragma GCC unroll 2
     for (int k = 0; k < depth; ++k) {
         V x[nr];
 #pragma GCC unroll 4
-        for (int j = 0; j < nr; ++j) x[j] = loadv(a + size_t(k) * lda + vector_stride * j);
+        for (int j = 0; j < nr; ++j) x[j] = simd::load(a + size_t(k) * lda + vector_stride * j);
 #pragma GCC unroll 12
         for (int i = 0; i < nc; ++i) {
             const T y = b[reflect ? k * ldb + i : i * ldb + k];
@@ -282,14 +282,14 @@ static void reduce_gga_density(int stride, int used, const double *ao, const dou
         for (int i = 0; i < used; i += B) {
             for (int j = 0; j < dm_rows; ++j) {
                 const int h = i + g + j * lanes;
-                const Vec t = loadv(tmp + h);
-                for (int c = 0; c < 4; ++c) sum[c][j] += t * loadv(ao + c * stride + h);
+                const Vec t = simd::load(tmp + h);
+                for (int c = 0; c < 4; ++c) sum[c][j] += t * simd::load(ao + c * stride + h);
             }
         }
         for (int c = 0; c < 4; ++c) {
             for (int j = 0; j < dm_rows; ++j) {
                 const Vec t = sum[c][j];
-                storev(rho_out + c * B + g + j * lanes, (c == 0) ? t : t + t);
+                simd::store(rho_out + c * B + g + j * lanes, (c == 0) ? t : t + t);
             }
         }
     }

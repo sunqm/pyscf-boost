@@ -140,28 +140,28 @@ struct BeckeResponse {
             int atom, const double *bx, const double *by, const double *bz,
             const double *atoms, const double *r, const double *wa, double *grad_a,
             double *gf_x, double *gf_y, double *gf_z) {
-        const BVec ax = bset1(atoms[3 * atom]);
-        const BVec ay = bset1(atoms[3 * atom + 1]);
-        const BVec az = bset1(atoms[3 * atom + 2]);
+        const BVec ax = simd::splat(atoms[3 * atom]);
+        const BVec ay = simd::splat(atoms[3 * atom + 1]);
+        const BVec az = simd::splat(atoms[3 * atom + 2]);
         // wa is minus the radial derivative. The grid and atom move in
         // opposite directions relative to one another. Suppress the undefined
         // unit vector for coincident points (within 1e-14 Bohr).
-        const BVec vcut = bset1(1e-14);
-        BVec vg_x = bset1(0.0), vg_y = bset1(0.0), vg_z = bset1(0.0);
+        const BVec vcut = simd::splat(1e-14);
+        BVec vg_x = simd::splat(0.0), vg_y = simd::splat(0.0), vg_z = simd::splat(0.0);
         for (int k = 0; k < B; k += BLANES) {
-            BVec dx = ax - bload(bx + k);
-            BVec dy = ay - bload(by + k);
-            BVec dz = az - bload(bz + k);
-            BVec w_inv = bmask_div_gt(bload(wa + k), bload(r + k), vcut);
+            BVec dx = ax - simd::load(bx + k);
+            BVec dy = ay - simd::load(by + k);
+            BVec dz = az - simd::load(bz + k);
+            BVec w_inv = bmask_div_gt(simd::load(wa + k), simd::load(r + k), vcut);
             BVec fx = dx * w_inv, fy = dy * w_inv, fz = dz * w_inv;
             vg_x += fx; vg_y += fy; vg_z += fz;
-            bstore(gf_x + k, bload(gf_x + k) + fx);
-            bstore(gf_y + k, bload(gf_y + k) + fy);
-            bstore(gf_z + k, bload(gf_z + k) + fz);
+            simd::store(gf_x + k, simd::load(gf_x + k) + fx);
+            simd::store(gf_y + k, simd::load(gf_y + k) + fy);
+            simd::store(gf_z + k, simd::load(gf_z + k) + fz);
         }
-        grad_a[0] -= hsum(vg_x);
-        grad_a[1] -= hsum(vg_y);
-        grad_a[2] -= hsum(vg_z);
+        grad_a[0] -= simd::hsum(vg_x);
+        grad_a[1] -= simd::hsum(vg_y);
+        grad_a[2] -= simd::hsum(vg_z);
     }
 
     void accumulate(int npoints, const double *points, const int32_t *own, const double *e_g,
@@ -190,20 +190,22 @@ void BeckeResponse::accumulate(
 
     // Both the partition and its derivative use the same distances.
     for (int i = 0; i < natm; ++i) {
-        const BVec ax = bset1(atoms_x[i]), ay = bset1(atoms_y[i]), az = bset1(atoms_z[i]);
+        const BVec ax = simd::splat(atoms_x[i]);
+        const BVec ay = simd::splat(atoms_y[i]);
+        const BVec az = simd::splat(atoms_z[i]);
         double *ri = r_buf + size_t(i) * B;
         for (int k = 0; k < B; k += BLANES) {
-            BVec dx = bload(bx + k) - ax;
-            BVec dy = bload(by + k) - ay;
-            BVec dz = bload(bz + k) - az;
-            bstore(ri + k, bsqrt_fast(bfma(dx, dx, bfma(dy, dy, dz * dz))));
+            BVec dx = simd::load(bx + k) - ax;
+            BVec dy = simd::load(by + k) - ay;
+            BVec dz = simd::load(bz + k) - az;
+            simd::store(ri + k, bsqrt_fast(simd::fmadd(dx, dx, simd::fmadd(dy, dy, dz * dz))));
         }
     }
 
     // Form the mutual products of up to six nearby atoms. If there are
     // other atoms, complete these six products to bound the denominator.
-    const BVec vone = bset1(1.0);
-    const BVec vzero = bset1(0.0);
+    const BVec vone = simd::splat(1.0);
+    const BVec vzero = simd::splat(0.0);
     const int n_near = std::min(natm, becke_near);
     const int n_rest = natm - n_near;
     if (n_rest > 0) {
@@ -222,8 +224,8 @@ void BeckeResponse::accumulate(
     for (int g0 = 0; g0 < npoints; g0 += block_size) {
         const int nvalid = std::min(block_size, npoints - g0);
         for (int i = 0; i < natm; ++i) {
-            bstore(r2_buf + size_t(i) * block_size, bload(r_buf + size_t(i) * B + g0));
-            bstore(r2_buf + size_t(i) * block_size + BLANES, bload(r_buf + size_t(i) * B + g0 + BLANES));
+            simd::store(r2_buf + size_t(i) * block_size, simd::load(r_buf + size_t(i) * B + g0));
+            simd::store(r2_buf + size_t(i) * block_size + BLANES, simd::load(r_buf + size_t(i) * B + g0 + BLANES));
         }
         becke_mutual_products(natm, pairs, r2_buf, p2_buf, S, n_near);
         if (n_rest > 0) {
@@ -234,32 +236,32 @@ void BeckeResponse::accumulate(
             // the final value from above. Keep owners for the numerator and
             // retain every atom as a partner in surviving products.
             for (int k = 0; k < nvalid; ++k) need_owner[own[g0 + k]] = 1;
-            const BVec vtol0 = vsig0 * bset1(1e-18);
-            const BVec vtol1 = vsig1 * bset1(1e-18);
+            const BVec vtol0 = vsig0 * simd::splat(1e-18);
+            const BVec vtol1 = vsig1 * simd::splat(1e-18);
             // Complete surviving products against all other remaining atoms.
             for (int a = 0; a < n_rest; ++a) {
                 const int ia = rest[a];
-                BVec pa0 = bload(p2_buf + size_t(ia) * block_size);
-                BVec pa1 = bload(p2_buf + size_t(ia) * block_size + BLANES);
+                BVec pa0 = simd::load(p2_buf + size_t(ia) * block_size);
+                BVec pa1 = simd::load(p2_buf + size_t(ia) * block_size + BLANES);
                 if (!need_owner[ia] && !bvec2_any_gt(pa0, pa1, vtol0, vtol1)) continue;
                 const PairParam *pa_row = pairs + size_t(ia) * natm;
-                BVec ra0 = bload(r2_buf + size_t(ia) * block_size);
-                BVec ra1 = bload(r2_buf + size_t(ia) * block_size + BLANES);
+                BVec ra0 = simd::load(r2_buf + size_t(ia) * block_size);
+                BVec ra1 = simd::load(r2_buf + size_t(ia) * block_size + BLANES);
                 for (int idx = 0; idx < n_rest; ++idx) {
                     const int ib = rest[idx];
                     if (ib == ia) continue;
-                    pa0 *= becke_pair_switch(ra0, bload(r2_buf + size_t(ib) * block_size), pa_row[ib]);
-                    pa1 *= becke_pair_switch(ra1, bload(r2_buf + size_t(ib) * block_size + BLANES), pa_row[ib]);
+                    pa0 *= becke_pair_switch(ra0, simd::load(r2_buf + size_t(ib) * block_size), pa_row[ib]);
+                    pa1 *= becke_pair_switch(ra1, simd::load(r2_buf + size_t(ib) * block_size + BLANES), pa_row[ib]);
                 }
-                bstore(p_buf + size_t(ia) * B + g0, pa0);
-                bstore(p_buf + size_t(ia) * B + g0 + BLANES, pa1);
+                simd::store(p_buf + size_t(ia) * B + g0, pa0);
+                simd::store(p_buf + size_t(ia) * B + g0 + BLANES, pa1);
             }
             for (int k = 0; k < nvalid; ++k) need_owner[own[g0 + k]] = 0;
         }
         for (int t = 0; t < n_near; ++t) {
             const int ia = S[t];
-            bstore(p_buf + size_t(ia) * B + g0, bload(p2_buf + size_t(ia) * block_size));
-            bstore(p_buf + size_t(ia) * B + g0 + BLANES, bload(p2_buf + size_t(ia) * block_size + BLANES));
+            simd::store(p_buf + size_t(ia) * B + g0, simd::load(p2_buf + size_t(ia) * block_size));
+            simd::store(p_buf + size_t(ia) * B + g0 + BLANES, simd::load(p2_buf + size_t(ia) * block_size + BLANES));
         }
     }
 
@@ -270,7 +272,7 @@ void BeckeResponse::accumulate(
     for (int i = 0; i < natm; ++i) {
         const double *pi = p_buf + size_t(i) * B;
         for (int k = 0; k < B; k += BLANES)
-            bstore(sigma + k, bload(sigma + k) + bload(pi + k));
+            simd::store(sigma + k, simd::load(sigma + k) + simd::load(pi + k));
     }
     alignas(64) double e_inv_sig[B] = {};
     for (int g = 0; g < npoints; ++g)
@@ -280,7 +282,7 @@ void BeckeResponse::accumulate(
         const double *pi = p_buf + size_t(i) * B;
         double *ci = c_buf + size_t(i) * B;
         for (int k = 0; k < B; k += BLANES)
-            bstore(ci + k, vzero - bload(e_inv_sig + k) * bload(pi + k));
+            simd::store(ci + k, vzero - simd::load(e_inv_sig + k) * simd::load(pi + k));
     }
     // Subtract before scaling so nearly equal owner and total products
     // do not incur independent rounding from multiplication by e_g / sigma.
@@ -316,10 +318,10 @@ void BeckeResponse::accumulate(
     // vector per point. The second term shares (R_i-R_j)/R^3 across points.
     double *w_buf = p_buf;
     std::fill_n(w_buf, size_t(natm) * B, 0.0);
-    const BVec v1p5 = bset1(1.5), v0p5 = bset1(0.5);
-    const BVec vsqrt0p5 = bset1(kSqrt0p5);
-    const BVec v13p5 = bset1(13.5);
-    const BVec vcut14 = bset1(1e-14);
+    const BVec v1p5 = simd::splat(1.5), v0p5 = simd::splat(0.5);
+    const BVec vsqrt0p5 = simd::splat(kSqrt0p5);
+    const BVec v13p5 = simd::splat(13.5);
+    const BVec vcut14 = simd::splat(1e-14);
 
     // Visit each pair with at least one active atom once. Only pairs with
     // two active atoms can appear in both orders.
@@ -342,13 +344,15 @@ void BeckeResponse::accumulate(
             // PairParam stores linear = 1/(sqrt(2) R) and constant = a_ij/sqrt(2).
             const double inv_R = std::sqrt(2.0) * pp.linear;
             const double two_a_inv_R = 4.0 * pp.constant * pp.linear;
-            const BVec vlin = bset1(pp.linear), vquad = bset1(pp.quadratic), vconst = bset1(pp.constant);
-            const BVec vinv_R = bset1(inv_R), vtwo_a = bset1(two_a_inv_R);
+            const BVec vlin = simd::splat(pp.linear);
+            const BVec vquad = simd::splat(pp.quadratic);
+            const BVec vconst = simd::splat(pp.constant);
+            const BVec vinv_R = simd::splat(inv_R), vtwo_a = simd::splat(two_a_inv_R);
             BVec vfdr = vzero;
 #pragma GCC unroll 4
             for (int k = 0; k < B; k += BLANES) {
-                const BVec dr = bload(ri + k) - bload(rj + k);
-                BVec u = bfma(dr, bfnma(dr, vquad, vlin), vconst);
+                const BVec dr = simd::load(ri + k) - simd::load(rj + k);
+                BVec u = simd::fmadd(dr, simd::fnmadd(dr, vquad, vlin), vconst);
                 // In the grid builder's scaled variable u, each cubic
                 // u*(1.5-u^2) has derivative 3*(0.5-u^2). The input and
                 // output each supply 1/sqrt(2), giving 3^3/2 = 13.5.
@@ -356,19 +360,19 @@ void BeckeResponse::accumulate(
                 BVec q = v13p5;
 #pragma GCC unroll 3
                 for (int t = 0; t < 3; ++t) {
-                    q *= bfnma(u, u, v0p5);
-                    u *= bfnma(u, u, v1p5);
+                    q *= simd::fnmadd(u, u, v0p5);
+                    u *= simd::fnmadd(u, u, v1p5);
                 }
-                const BVec deriv = q * bfnma(vtwo_a, dr, vone);
-                BVec fij = bmask_div_gt(vzero - bload(ci + k) * deriv, bfnma(vsqrt0p5, u, v0p5), vcut14);
+                const BVec deriv = q * simd::fnmadd(vtwo_a, dr, vone);
+                BVec fij = bmask_div_gt(vzero - simd::load(ci + k) * deriv, simd::fnmadd(vsqrt0p5, u, v0p5), vcut14);
                 if (act_j)
-                    fij += bmask_div_gt(bload(cj + k) * deriv, bfma(vsqrt0p5, u, v0p5), vcut14);
-                vfdr = bfma(fij, dr, vfdr);
+                    fij += bmask_div_gt(simd::load(cj + k) * deriv, simd::fmadd(vsqrt0p5, u, v0p5), vcut14);
+                vfdr = simd::fmadd(fij, dr, vfdr);
                 const BVec fr = fij * vinv_R;
-                bstore(wi + k, bload(wi + k) - fr);
-                bstore(wj + k, bload(wj + k) + fr);
+                simd::store(wi + k, simd::load(wi + k) - fr);
+                simd::store(wj + k, simd::load(wj + k) + fr);
             }
-            const double scale = hsum(vfdr) * (inv_R * inv_R * inv_R);
+            const double scale = simd::hsum(vfdr) * (inv_R * inv_R * inv_R);
             const double dtx = scale * (atoms[3 * i] - atoms[3 * j]);
             const double dty = scale * (atoms[3 * i + 1] - atoms[3 * j + 1]);
             const double dtz = scale * (atoms[3 * i + 2] - atoms[3 * j + 2]);

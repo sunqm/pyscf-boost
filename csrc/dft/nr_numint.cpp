@@ -849,23 +849,23 @@ __attribute__((noinline)) static void eval_panel_density(int n, int nc, int grou
                 double *out = rho_out + u * nc * B;
                 for (int g = 0; g < B; g += lanes) {
                     Vec v[5];
-                    for (int c = 0; c < 5; ++c) v[c] = loadv(out + c * B + g);
+                    for (int c = 0; c < 5; ++c) v[c] = simd::load(out + c * B + g);
                     for (int i = 0; i < width; ++i) {
                         const int h = (i0 + i) * mgga_ao_stride + g;
                         const int t = (u * width + i) * fields + g;
-                        const Vec x = loadv(tmp + t);
-                        const Vec y = loadv(ao + h);
+                        const Vec x = simd::load(tmp + t);
+                        const Vec y = simd::load(ao + h);
                         v[0] += x * y;
                         Vec tau = {};
                         for (int c = 1; c < 4; ++c) {
-                            const Vec da = loadv(ao + h + c * B);
-                            const Vec dt = loadv(tmp + t + c * B);
+                            const Vec da = simd::load(ao + h + c * B);
+                            const Vec dt = simd::load(tmp + t + c * B);
                             v[c] += x * da + y * dt;
                             tau += da * dt;
                         }
                         v[4] += tau;
                     }
-                    for (int c = 0; c < 5; ++c) storev(out + c * B + g, v[c]);
+                    for (int c = 0; c < 5; ++c) simd::store(out + c * B + g, v[c]);
                 }
             }
         } else {
@@ -937,7 +937,7 @@ template<int spins, class T, class Save>
 static void mgga_scores(int n, const T *ao, const double *wv, Save save) {
     constexpr int pitch = sizeof(T) == 4 ? float_stride : mgga_ao_stride;
     constexpr int step = sizeof(Vec) / sizeof(T);
-    using V = decltype(loadv(ao));
+    using V = decltype(simd::load(ao));
     alignas(64) T c0[spins][B], cg[spins][B];
     for (int u = 0; u < spins; ++u) {
         const double *w = wv + u * 5 * B;
@@ -954,14 +954,14 @@ static void mgga_scores(int n, const T *ao, const double *wv, Save save) {
         const T *k = ao + size_t(r) * pitch;
         V acc[spins] = {};
         for (int g = 0; g < B; g += step) {
-            const V val = loadv(k + g), gx = loadv(k + B + g);
-            const V gy = loadv(k + 2*B + g), gz = loadv(k + 3*B + g);
+            const V val = simd::load(k + g), gx = simd::load(k + B + g);
+            const V gy = simd::load(k + 2*B + g), gz = simd::load(k + 3*B + g);
             const V g2 = gx*gx + gy*gy + gz*gz;
             for (int u = 0; u < spins; ++u)
-                acc[u] += loadv(c0[u] + g) * (val * val) + loadv(cg[u] + g) * g2;
+                acc[u] += simd::load(c0[u] + g) * (val * val) + simd::load(cg[u] + g) * g2;
         }
-        if constexpr (spins == 2) save(r, hsum(acc[0]), hsum(acc[1]));
-        else save(r, hsum(acc[0]));
+        if constexpr (spins == 2) save(r, simd::hsum(acc[0]), simd::hsum(acc[1]));
+        else save(r, simd::hsum(acc[0]));
     }
 }
 
@@ -1181,14 +1181,14 @@ static void eval_panel_matrix_uks(int n, int nc, int pocket_rows, int pocket_col
                 const double *p = ao + size_t(r) * B;
                 Vec a0 = {}, a1 = {};
                 for (int g = 0; g < B; g += lanes) {
-                    const Vec v2 = loadv(p + g) * loadv(p + g);
-                    a0 += loadv(aw0 + g) * v2;
-                    a1 += loadv(aw1 + g) * v2;
+                    const Vec v2 = simd::load(p + g) * simd::load(p + g);
+                    a0 += simd::load(aw0 + g) * v2;
+                    a1 += simd::load(aw1 + g) * v2;
                 }
-                const uint8_t b0 = (r < n_s[0]) ? cap0(r, cs_score_bin(hsum(a0), grid_bins, scale)) : 0;
-                const uint8_t b1 = (r < n_s[1]) ? cap1(r, cs_score_bin(hsum(a1), grid_bins, scale)) : 0;
+                const uint8_t b0 = (r < n_s[0]) ? cap0(r, cs_score_bin(simd::hsum(a0), grid_bins, scale)) : 0;
+                const uint8_t b1 = (r < n_s[1]) ? cap1(r, cs_score_bin(simd::hsum(a1), grid_bins, scale)) : 0;
                 const uint8_t b = std::max(b0, b1);
-                mp.bound[b] = std::max(mp.bound[b], std::max(hsum(a0), hsum(a1)));
+                mp.bound[b] = std::max(mp.bound[b], std::max(simd::hsum(a0), simd::hsum(a1)));
                 raw_bins[r] = b;
                 bin_cnt[b]++;
                 if (b > max_cbin) max_cbin = b;
@@ -1448,16 +1448,16 @@ static void eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
                 double *hr = h_all + size_t(r) * B;
                 Vec acc = {};
                 for (int g = 0; g < B; g += lanes) {
-                    const Vec val = loadv(p + g);
-                    const Vec h = loadv(half_wv0 + g) * val
-                                + loadv(wv + B + g) * loadv(gx + g)
-                                + loadv(wv + 2 * B + g) * loadv(gy + g)
-                                + loadv(wv + 3 * B + g) * loadv(gz + g);
-                    storev(hr + g, h);
-                    acc += loadv(w2 + g) * (val * val) + loadv(inv_w2 + g) * (h * h);
+                    const Vec val = simd::load(p + g);
+                    const Vec h = simd::load(half_wv0 + g) * val
+                                + simd::load(wv + B + g) * simd::load(gx + g)
+                                + simd::load(wv + 2 * B + g) * simd::load(gy + g)
+                                + simd::load(wv + 3 * B + g) * simd::load(gz + g);
+                    simd::store(hr + g, h);
+                    acc += simd::load(w2 + g) * (val * val) + simd::load(inv_w2 + g) * (h * h);
                 }
-                const uint8_t b = cap_bin(r, cs_score_bin(hsum(acc), grid_bins, scale));
-                mp.bound[b] = std::max(mp.bound[b], hsum(acc));
+                const uint8_t b = cap_bin(r, cs_score_bin(simd::hsum(acc), grid_bins, scale));
+                mp.bound[b] = std::max(mp.bound[b], simd::hsum(acc));
                 raw_bins[r] = b;
                 bin_cnt[b]++;
                 if (b > max_cbin) max_cbin = b;
@@ -1470,11 +1470,11 @@ static void eval_panel_matrix(int n, int nc, int pocket_rows, int pocket_cols,
                 const double *p = ao + size_t(r) * B;
                 Vec acc = {};
                 for (int g = 0; g < B; g += lanes) {
-                    const Vec val = loadv(p + g);
-                    acc += loadv(aw + g) * (val * val);
+                    const Vec val = simd::load(p + g);
+                    acc += simd::load(aw + g) * (val * val);
                 }
-                const uint8_t b = cap_bin(r, cs_score_bin(hsum(acc), grid_bins, scale));
-                mp.bound[b] = std::max(mp.bound[b], hsum(acc));
+                const uint8_t b = cap_bin(r, cs_score_bin(simd::hsum(acc), grid_bins, scale));
+                mp.bound[b] = std::max(mp.bound[b], simd::hsum(acc));
                 raw_bins[r] = b;
                 bin_cnt[b]++;
                 if (b > max_cbin) max_cbin = b;

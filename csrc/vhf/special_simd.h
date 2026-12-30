@@ -4,7 +4,7 @@
 // or namespace jk_avx512 (JK_SIMD_WIDTH == 8) to prevent cross-ISA ODR/COMDAT leaks.
 #pragma once
 
-#include <immintrin.h>
+#include "../common/simd.h"
 #include <cstdint>
 #include "special_tables.h"
 #include "rsh.h"
@@ -19,6 +19,34 @@ namespace jk_avx2 {
 namespace jk_avx512 {
 #endif
 
+// Preserve the operations used by the generated integral kernels.
+using Vec = simd::F64;
+using Mask = simd::Mask64;
+constexpr int kSimdW = simd::lanes_f64;
+static_assert(JK_SIMD_WIDTH == kSimdW);
+
+static inline Vec v_set1(double x) { return simd::splat(x); }
+static inline Vec v_zero() { return Vec{}; }
+static inline Vec v_loadu(const double *p) { return simd::load(p); }
+static inline void v_storeu(double *p, Vec v) { simd::store(p, v); }
+static inline Vec v_add(Vec a, Vec b) { return a + b; }
+static inline Vec v_sub(Vec a, Vec b) { return a - b; }
+static inline Vec v_mul(Vec a, Vec b) { return a * b; }
+static inline Vec v_div(Vec a, Vec b) { return a / b; }
+static inline Vec v_neg(Vec a) { return -a; }
+static inline Vec v_sqrt(Vec x) { return simd::sqrt(x); }
+static inline Vec v_fmadd(Vec a, Vec b, Vec c) { return simd::fmadd(a, b, c); }
+static inline Vec v_fmsub(Vec a, Vec b, Vec c) { return simd::fmsub(a, b, c); }
+static inline Vec v_fnmadd(Vec a, Vec b, Vec c) { return simd::fnmadd(a, b, c); }
+static inline Vec v_min(Vec a, Vec b) { return simd::min(a, b); }
+static inline Vec v_max(Vec a, Vec b) { return simd::max(a, b); }
+static inline Mask v_cmp_ge(Vec a, Vec b) { return simd::cmp_ge(a, b); }
+static inline Mask v_cmp_lt(Vec a, Vec b) { return simd::cmp_lt(a, b); }
+static inline Vec v_blend(Vec a, Vec b, Mask m) { return simd::select(m, b, a); }
+static inline bool v_any(Mask m) { return simd::any(m); }
+static inline bool v_all(Mask m) { return simd::all(m); }
+static inline double v_hsum(Vec v) { return simd::hsum(v); }
+
 static inline void v_transpose4x4_256(__m256d& r0, __m256d& r1, __m256d& r2, __m256d& r3) {
     __m256d t0 = _mm256_unpacklo_pd(r0, r1);
     __m256d t1 = _mm256_unpackhi_pd(r0, r1);
@@ -32,32 +60,8 @@ static inline void v_transpose4x4_256(__m256d& r0, __m256d& r1, __m256d& r2, __m
 
 #if JK_SIMD_WIDTH == 4
 
-using Vec = __m256d;
-using Mask = __m256d;
-static constexpr int kSimdW = 4;
-
-static inline Vec v_set1(double x) { return _mm256_set1_pd(x); }
-static inline Vec v_zero() { return _mm256_setzero_pd(); }
-static inline Vec v_loadu(const double* p) { return _mm256_loadu_pd(p); }
-static inline void v_storeu(double* p, Vec v) { _mm256_storeu_pd(p, v); }
-static inline Vec v_add(Vec a, Vec b) { return _mm256_add_pd(a, b); }
-static inline Vec v_sub(Vec a, Vec b) { return _mm256_sub_pd(a, b); }
-static inline Vec v_mul(Vec a, Vec b) { return _mm256_mul_pd(a, b); }
-static inline Vec v_div(Vec a, Vec b) { return _mm256_div_pd(a, b); }
-static inline Vec v_sqrt(Vec a) { return _mm256_sqrt_pd(a); }
 static inline Vec v_rsqrt(Vec x) { return _mm256_div_pd(_mm256_set1_pd(1.0), _mm256_sqrt_pd(x)); }
 static inline Vec v_rcp(Vec x) { return _mm256_div_pd(_mm256_set1_pd(1.0), x); }
-static inline Vec v_fmadd(Vec a, Vec b, Vec c) { return _mm256_fmadd_pd(a, b, c); }
-static inline Vec v_fmsub(Vec a, Vec b, Vec c) { return _mm256_fmsub_pd(a, b, c); }
-static inline Vec v_fnmadd(Vec a, Vec b, Vec c) { return _mm256_fnmadd_pd(a, b, c); }
-static inline Vec v_min(Vec a, Vec b) { return _mm256_min_pd(a, b); }
-static inline Vec v_max(Vec a, Vec b) { return _mm256_max_pd(a, b); }
-static inline Vec v_neg(Vec a) { return _mm256_xor_pd(a, _mm256_set1_pd(-0.0)); }
-static inline Mask v_cmp_ge(Vec a, Vec b) { return _mm256_cmp_pd(a, b, _CMP_GE_OQ); }
-static inline Mask v_cmp_lt(Vec a, Vec b) { return _mm256_cmp_pd(a, b, _CMP_LT_OQ); }
-static inline Vec v_blend(Vec a, Vec b, Mask m) { return _mm256_blendv_pd(a, b, m); }
-static inline bool v_any(Mask m) { return _mm256_movemask_pd(m) != 0; }
-static inline bool v_all(Mask m) { return _mm256_movemask_pd(m) == 0xF; }
 static inline void v_transpose4x4(__m256d& r0, __m256d& r1, __m256d& r2, __m256d& r3) {
     v_transpose4x4_256(r0, r1, r2, r3);
 }
@@ -92,29 +96,8 @@ static inline void v_unpack_lanes(const Vec* __restrict__ src,
     }
 }
 
-static inline double v_hsum(Vec v) {
-    __m128d lo = _mm256_castpd256_pd128(v);
-    __m128d hi = _mm256_extractf128_pd(v, 1);
-    __m128d s = _mm_add_pd(lo, hi);
-    __m128d sh = _mm_unpackhi_pd(s, s);
-    return _mm_cvtsd_f64(_mm_add_sd(s, sh));
-}
-
 #else // JK_SIMD_WIDTH == 8
 
-using Vec = __m512d;
-using Mask = __mmask8;
-static constexpr int kSimdW = 8;
-
-static inline Vec v_set1(double x) { return _mm512_set1_pd(x); }
-static inline Vec v_zero() { return _mm512_setzero_pd(); }
-static inline Vec v_loadu(const double* p) { return _mm512_loadu_pd(p); }
-static inline void v_storeu(double* p, Vec v) { _mm512_storeu_pd(p, v); }
-static inline Vec v_add(Vec a, Vec b) { return _mm512_add_pd(a, b); }
-static inline Vec v_sub(Vec a, Vec b) { return _mm512_sub_pd(a, b); }
-static inline Vec v_mul(Vec a, Vec b) { return _mm512_mul_pd(a, b); }
-static inline Vec v_div(Vec a, Vec b) { return _mm512_div_pd(a, b); }
-static inline Vec v_sqrt(Vec a) { return _mm512_sqrt_pd(a); }
 static inline Vec v_rsqrt(Vec x) {
     const Vec half_x = _mm512_mul_pd(_mm512_set1_pd(0.5), x);
     const Vec three_half = _mm512_set1_pd(1.5);
@@ -130,17 +113,6 @@ static inline Vec v_rcp(Vec x) {
     r = _mm512_fmadd_pd(r, _mm512_fnmadd_pd(x, r, one), r);
     return r;
 }
-static inline Vec v_fmadd(Vec a, Vec b, Vec c) { return _mm512_fmadd_pd(a, b, c); }
-static inline Vec v_fmsub(Vec a, Vec b, Vec c) { return _mm512_fmsub_pd(a, b, c); }
-static inline Vec v_fnmadd(Vec a, Vec b, Vec c) { return _mm512_fnmadd_pd(a, b, c); }
-static inline Vec v_min(Vec a, Vec b) { return _mm512_min_pd(a, b); }
-static inline Vec v_max(Vec a, Vec b) { return _mm512_max_pd(a, b); }
-static inline Vec v_neg(Vec a) { return _mm512_xor_pd(a, _mm512_set1_pd(-0.0)); }
-static inline Mask v_cmp_ge(Vec a, Vec b) { return _mm512_cmp_pd_mask(a, b, _CMP_GE_OQ); }
-static inline Mask v_cmp_lt(Vec a, Vec b) { return _mm512_cmp_pd_mask(a, b, _CMP_LT_OQ); }
-static inline Vec v_blend(Vec a, Vec b, Mask m) { return _mm512_mask_blend_pd(m, a, b); }
-static inline bool v_any(Mask m) { return m != 0; }
-static inline bool v_all(Mask m) { return m == __mmask8(0xFF); }
 static inline void v_transpose8x8(__m512d& r0, __m512d& r1, __m512d& r2, __m512d& r3,
                                   __m512d& r4, __m512d& r5, __m512d& r6, __m512d& r7) {
     __m512d t0 = _mm512_unpacklo_pd(r0, r1);
@@ -228,10 +200,6 @@ static inline void v_unpack_lanes(const Vec* __restrict__ src,
             for (int l = 0; l < 8; ++l) lane_out[l * ls + i] = tmp[l];
         }
     }
-}
-
-static inline double v_hsum(Vec v) {
-    return _mm512_reduce_add_pd(v);
 }
 
 static inline __m512d pack2x4_pd(const double* p_lo, const double* p_hi) {

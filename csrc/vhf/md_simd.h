@@ -11,40 +11,11 @@
 #include "special_simd.h"
 
 namespace MD_SIMD {
-#ifdef __AVX512F__
-using F32 = __m512;
-#else
-using F32 = __m256;
-#endif
-constexpr int kFloatWidth = 2*kSimdW;
-
-// A packed FP32 ket block has the same field order as two FP64 blocks.
-inline F32 pack_f32(Vec lo, Vec hi)
-{
-#ifdef __AVX512F__
-        return _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(lo)), _mm512_cvtpd_ps(hi), 1);
-#else
-        return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(lo)), _mm256_cvtpd_ps(hi), 1);
-#endif
-}
-
-inline Vec widen_lo(F32 v)
-{
-#ifdef __AVX512F__
-        return _mm512_cvtps_pd(_mm512_castps512_ps256(v));
-#else
-        return _mm256_cvtps_pd(_mm256_castps256_ps128(v));
-#endif
-}
-
-inline Vec widen_hi(F32 v)
-{
-#ifdef __AVX512F__
-        return _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1));
-#else
-        return _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
-#endif
-}
+using simd::F32;
+using simd::pack_f32;
+using simd::widen_lo;
+using simd::widen_hi;
+constexpr int kFloatWidth = simd::lanes_f32;
 
 using md::MDPair;
 using md::hermite_count;
