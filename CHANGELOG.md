@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0]
+
+### Added
+- Native nuclear gradients for RHF, UHF, RKS and UKS, including range-separated exchange.
+- Full grid response for semilocal and VV10 contributions to RKS and UKS gradients.
+
 ## [0.3.0]
 
 ### Added

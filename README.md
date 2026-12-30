@@ -45,6 +45,10 @@ RKS and UKS with real, Hermitian float64 densities. The native integrator
 supports LDA, GGA, meta-GGA and VV10 energy and potential calculations.
 Response kernels are unsupported.
 
+For RHF, UHF, RKS and UKS, call `mf.nuc_grad_method().kernel()` after SCF to
+compute nuclear gradients. RKS and UKS gradients support full grid response
+for semilocal and VV10 functionals.
+
 Call `pyscf_boost.patch_pyscf.disable()` to restore unpatched PySCF.
 
 ### Direct API
