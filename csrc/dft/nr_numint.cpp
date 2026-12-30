@@ -689,27 +689,6 @@ const AONorm *panel_norms(AONorm *record, int n, const double *ao, int nc) {
     return p;
 }
 
-static void reduce_gga_density(int stride, int used, const double *ao, const double *tmp,
-                               double *rho_out) {
-    // Keep four field reductions in registers across all AOs.
-    for (int g = 0; g < B; g += lanes * dm_rows) {
-        Vec sum[4][dm_rows] = {};
-        for (int i = 0; i < used; i += B) {
-            for (int j = 0; j < dm_rows; ++j) {
-                const int h = i + g + j * lanes;
-                const Vec t = loadv(tmp + h);
-                for (int c = 0; c < 4; ++c) sum[c][j] += t * loadv(ao + c * stride + h);
-            }
-        }
-        for (int c = 0; c < 4; ++c) {
-            for (int j = 0; j < dm_rows; ++j) {
-                const Vec t = sum[c][j];
-                storev(rho_out + c * B + g + j * lanes, (c == 0) ? t : t + t);
-            }
-        }
-    }
-}
-
 // D = L L^T. Pack L^T in active AO order and form U = L^T A. Process a
 // grid strip across all occupied orbitals to reuse the same AO values.
 template<int nc>

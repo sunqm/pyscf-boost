@@ -68,8 +68,10 @@ def test_fractional_occupations():
     np.testing.assert_allclose(projected, direct, atol=1e-9, rtol=0)
 
 
-def test_vv10_full_response():
-    mol = gto.M(atom='H 0 0 0; F 0 0 1', basis='sto-3g', verbose=0)
+# cc-pV5Z exercises the solid harmonic recurrence for h shells.
+@pytest.mark.parametrize('basis', ['sto-3g', 'cc-pv5z'])
+def test_vv10_full_response(basis):
+    mol = gto.M(atom='H 0 0 0; F 0 0 1', basis=basis, verbose=0)
     dm = scf.RHF(mol).run().make_rdm1()
     grids = Grids(mol)
     grids.level = 0
@@ -88,3 +90,15 @@ def test_vv10_full_response():
     assert extra == 0
     np.testing.assert_allclose(grad.sum(axis=0), 0, atol=1e-10)
     np.testing.assert_allclose(grad[1, 2], (energy(h) - energy(-h)) / (2*h), atol=1e-8)
+
+
+@pytest.mark.usefixtures('isa')
+def test_vv10_uhf_orbitals():
+    mol = gto.M(atom='O 0 0 0; H 0 0 .97', basis='cc-pvtz', spin=1, verbose=0)
+    dm = scf.UHF(mol).run().make_rdm1()
+    grids = Grids(mol)
+    grids.level = 0
+    ni = NumInt()
+    grad, _ = get_nlc_exc_full_response(ni, mol, grids, 'WB97M-V', dm)
+    ref, _ = get_nlc_exc_full_response(ni, mol, grids, 'WB97M-V', np.asarray(dm))
+    np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)

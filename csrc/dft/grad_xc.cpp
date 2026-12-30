@@ -28,13 +28,12 @@ static bool any_negative(const double *field) {
 // For AO values A and symmetric D, rho = A^T D A. Both factors give
 // the same derivative, so grad rho = 2 (grad A)^T D A. Only tau needs
 // D applied to each derivative, with tau = sum_k (d_k A)^T D (d_k A)/2.
-// GGA stores derivatives by component, meta-GGA by AO or projected orbital.
+// Meta-GGA stores derivatives by AO or projected orbital.
 // orb and dm_orb hold A and D*A. For projected meta-GGA, both point to L^T A.
 template<int nc>
 static void reduce_density(int norb, const double *orb, int orb_stride,
                            const double *dm_orb, double *__restrict__ density) {
     constexpr bool meta = nc == mgga_nvars;
-    const int field_stride = meta ? B : norb * B;
     std::fill_n(density, nc * B, 0.0);
     for (int i = 0; i < norb; ++i) {
         const double *v = orb + i * orb_stride;
@@ -42,15 +41,14 @@ static void reduce_density(int norb, const double *orb, int orb_stride,
 #pragma omp simd
         for (int g = 0; g < B; ++g) {
             density[g] += v[g] * u[g];
-            if constexpr (nc != lda_nvars) {
-                const double x = v[field_stride + g];
-                const double y = v[2 * field_stride + g];
-                const double z = v[3 * field_stride + g];
+            if constexpr (meta) {
+                const double x = v[B + g];
+                const double y = v[2 * B + g];
+                const double z = v[3 * B + g];
                 density[B + g] += 2 * x * u[g];
                 density[2 * B + g] += 2 * y * u[g];
                 density[3 * B + g] += 2 * z * u[g];
-                if constexpr (meta)
-                    density[4 * B + g] += 0.5 * (x * u[B + g] + y * u[2 * B + g] + z * u[3 * B + g]);
+                density[4 * B + g] += 0.5 * (x * u[B + g] + y * u[2 * B + g] + z * u[3 * B + g]);
             }
         }
     }
@@ -458,9 +456,9 @@ static void contract_gga_deriv1(
 
 } // namespace
 
-// Fixed-D derivative of the semilocal RKS or UKS energy, in Hartree/Bohr.
+// Fixed-D derivative of the semilocal or VV10 energy, in Hartree/Bohr.
 // grad_out[atom][xyz] includes both AO factors, grid motion and the
-// partition response. Exact exchange and nonlocal correlation are separate.
+// partition response. VV10 uses spin-summed GGA fields (ns=1, nc=4).
 // coords[panel][xyz][point] has B lanes even in the last panel. Only
 // the first size points have weights and owners in the compact grid order.
 void grad_xc(
@@ -471,7 +469,8 @@ void grad_xc(
         const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
-        const double *fac, const int64_t *offsets, float *stats, double *grad_out) {
+        const double *fac, const int64_t *offsets, float *stats, double *grad_out,
+        const double *nlc) {
     std::fill_n(grad_out, size_t(natm) * 3, 0.0);
     if (size <= 0) return;
 
@@ -561,8 +560,11 @@ void grad_xc(
     const int nthreads = omp_get_max_threads();
     vector<double> thread_grads(size_t(nthreads) * natm * 3, 0.0);
 
-#pragma omp parallel
-    {
+    // VV10 needs the density on the full grid before the response pass.
+    // The pair calculation replaces those four fields with weighted potentials.
+    vector<double> rho_wv(nlc ? size_t(nb) * gga_nvars * B : 0);
+    vector<double> nlc_dweight(nlc ? size : 0);
+    auto run_panels = [&](bool collect_density) {
         const int tid = omp_get_thread_num();
         double *grad_loc = thread_grads.data() + size_t(tid) * natm * 3;
 
@@ -629,7 +631,7 @@ void grad_xc(
             const int nshell = eval_panel(
                 panel, cart, nbas, atm, bas, env, ao_loc, coords, mask, lowest.data(),
                 active_shells.data(), ao_index.data(), ao_bins.data(), ao,
-                use_fp32_panel ? ao32 : nullptr, shell_scratch, nc, &saved);
+                use_fp32_panel ? ao32 : nullptr, shell_scratch, nc, collect_density ? nullptr : &saved);
 
             const int npoints = std::min(B, size - panel * B);
             alignas(64) double density[10 * B], weights_xc[10 * B] = {}, exc[B];
@@ -689,7 +691,7 @@ void grad_xc(
                     } else if (nc == mgga_nvars) {
                         reduce_density<mgga_nvars>(n, ao, mgga_ao_stride, T, den);
                     } else if (nc == gga_nvars) {
-                        reduce_density<gga_nvars>(n, ao, B, T, den);
+                        reduce_gga_density(n * B, n * B, ao, T, den);
                     } else {
                         reduce_density<lda_nvars>(n, ao, B, T, den);
                     }
@@ -698,10 +700,21 @@ void grad_xc(
                 }
             }
 
-            // Evaluate both spins together so the mixed gradient invariant
-            // contributes to each spin's Cartesian derivative weights.
-            eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, npoints,
-                         density, weights + size_t(panel) * B, exc, weights_xc);
+            if (collect_density) {
+                std::copy_n(density, gga_nvars * B, rho_wv.data() + size_t(panel) * gga_nvars * B);
+                continue;
+            }
+
+            if (nlc) {
+                // The weight derivative includes the response of both VV10 points.
+                std::copy_n(nlc_dweight.data() + size_t(panel) * B, npoints, exc);
+                std::copy_n(rho_wv.data() + size_t(panel) * gga_nvars * B, gga_nvars * B, weights_xc);
+            } else {
+                // Evaluate both spins together so the mixed gradient invariant
+                // contributes to each spin's Cartesian derivative weights.
+                eval_weights(local_xc, lda, gga, mgga, nfn, xc, nvar, fac, ns, nc, npoints,
+                             density, weights + size_t(panel) * B, exc, weights_xc);
+            }
 
             // Contract the XC potential with AO derivatives for nuclear and
             // grid-point motion. LDA uses the stored AO gradients. GGA and
@@ -784,7 +797,16 @@ void grad_xc(
                 grad_loc[3 * o + 2] += grid_fz[g];
             }
         }
+    };
+
+    if (nlc) {
+#pragma omp parallel
+        { run_panels(true); }
+        vv10_grad_weights(natm, size, atoms, coords, weights, atm_idx, nlc,
+                          rho_wv.data(), nlc_dweight.data(), thread_grads.data());
     }
+#pragma omp parallel
+    { run_panels(false); }
 
     for (int t = 0; t < nthreads; ++t) {
         const double *g = thread_grads.data() + size_t(t) * natm * 3;

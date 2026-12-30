@@ -89,5 +89,19 @@ extern "C" void dft_grad_xc(
     auto fn = boost_get_isa() == 2 ? dft_avx512::grad_xc : dft_avx2::grad_xc;
     fn(ns, nc, cart, natm, nbas, atm, bas, env, ao_loc, dm, ranks, factors, size, coords, weights, atm_idx,
        mask, overlap, bins, grid_cutoff, cutoff, atoms, adjust, local_xc,
-       lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats, grad_out);
+       lda, gga, mgga, nfn, xc, nvar, fac, offsets, stats, grad_out, nullptr);
+}
+
+extern "C" void dft_grad_vv10(
+        int cart, int natm, int nbas, const int *atm, const int *bas,
+        const double *env, const int *ao_loc, const double *dm,
+        const int *ranks, const double *factors,
+        int size, const double *coords, const double *weights, const int32_t *atm_idx,
+        const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
+        double cutoff, const double *atoms, const double *adjust, const double *nlc,
+        const int64_t *offsets, float *stats, double *grad_out) {
+    auto fn = boost_get_isa() == 2 ? dft_avx512::grad_xc : dft_avx2::grad_xc;
+    fn(1, 4, cart, natm, nbas, atm, bas, env, ao_loc, dm, ranks, factors, size, coords, weights, atm_idx,
+       mask, overlap, bins, grid_cutoff, cutoff, atoms, adjust, LocalXC::LibXC,
+       nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, offsets, stats, grad_out, nlc);
 }

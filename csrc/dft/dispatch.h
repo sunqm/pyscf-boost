@@ -64,7 +64,8 @@ using GradXC = void(
         const uint8_t *mask, const double *overlap, int bins, double grid_cutoff,
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
-        const double *fac, const int64_t *offsets, float *stats, double *grad_out);
+        const double *fac, const int64_t *offsets, float *stats, double *grad_out,
+        const double *nlc);
 
 struct AONorm { float band, tail; };
 
@@ -90,6 +91,9 @@ void b3lyp(int, LocalXC, const double *, const double *, double *, int);
 void wb97x(LocalXC, const double *, const double *, double *, int);
 void wb97mv(const double *, const double *, const double *, double *, int ns);
 void r2scan(int, const double *, const double *, const double *, double *, int);
+void vv10_grad_weights(int natm, int size, const double *atoms, const double *coords,
+                       const double *weights, const int32_t *atm_idx, const double *nlc,
+                       double *rho_wv, double *dweight, double *thread_grads);
 void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
                   const int *nvar, const double *fac, int ns, int nc, int size,
                   const double *rho, const double *weights, double *exc, double *wv);
