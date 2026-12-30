@@ -5,8 +5,7 @@ from pyscf.grad import uks
 
 from pyscf_boost.dft.gen_grid import Grids
 from pyscf_boost.dft.numint import NumInt
-from pyscf_boost.grad import rks
-from pyscf_boost.grad.uks import get_exc_full_response
+from pyscf_boost.grad.rks import _exc_response
 from pyscf_boost.tests.test_isa import isa
 
 
@@ -27,12 +26,11 @@ def test_exc_full_response(xc, basis):
     grids.level = ref_grid.level = 0
     ni = NumInt()
     ni.nr_uks(mol, grids, xc, dm)
-    grad, zero = get_exc_full_response(ni, mol, grids, xc, dm)
+    grad = _exc_response(ni, mol, grids, xc, dm, hermi=1, grid_response=True)
 
     ref, vmat = uks.get_vxc_full_response(dft.numint.NumInt(), mol, ref_grid, xc, dm)
     for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
         ref[ia] += 2 * np.einsum('sxij,sji->x', vmat[:, :, p0:p1], dm[:, :, p0:p1])
-    assert zero == 0
     np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)
 
 
@@ -44,6 +42,7 @@ def test_equal_spin_response():
     grids = Grids(mol)
     grids.level = 0
     ni = NumInt()
-    ref, _ = rks.get_exc_full_response(ni, mol, grids, 'PBE', dm)
-    grad, _ = get_exc_full_response(ni, mol, grids, 'PBE', np.stack([dm, dm]) * .5)
+    ref = _exc_response(ni, mol, grids, 'PBE', dm, hermi=1, grid_response=True)
+    spins = np.stack([dm, dm]) * .5
+    grad = _exc_response(ni, mol, grids, 'PBE', spins, hermi=1, grid_response=True)
     np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)

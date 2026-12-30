@@ -1,9 +1,10 @@
 import ctypes
 import numpy as np
 from scipy.sparse import csr_matrix
-from pyscf.gto import ANG_OF, NCTR_OF, NPRIM_OF, PTR_EXP, PTR_COEFF
+from pyscf.grad import rhf
+from pyscf.gto import ANG_OF, ATOM_OF, NCTR_OF, NPRIM_OF, PTR_EXP, PTR_COEFF
 
-from pyscf_boost.scf.vhf import _build_j_cache, _check_rsh_factors, _lib
+from pyscf_boost.scf.vhf import VHFOpt, _build_j_cache, _check_rsh_factors, _lib
 
 _lib.jk_grad_bounds.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
                                ctypes.c_int, ctypes.c_void_p]
@@ -144,3 +145,48 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     else:
         build_k(omega, factor, ratio)
     return grad
+
+
+class Gradients(rhf.Gradients):
+    """Restricted Hartree-Fock nuclear gradients."""
+
+    get_j = get_k = get_jk = get_veff = NotImplemented
+
+    def energy_ee(self, mol, dm, **kwargs):
+        mf = self.base
+        opt = mf.opt
+        if not isinstance(opt, VHFOpt):
+            opt = VHFOpt(mol, mf.direct_scf_tol)
+        return _jk_energy_per_atom(opt, dm, **kwargs)
+
+    def grad_elec(self, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
+        mf = self.base
+        mol = self.mol
+        if mo_coeff is None:
+            mo_coeff = mf.mo_coeff
+        assert np.isrealobj(mo_coeff)
+
+        dm = mf.make_rdm1(mo_coeff, mo_occ)
+        dme = self.make_rdm1e(mo_energy, mo_coeff, mo_occ)
+        de = self.energy_ee(mol, dm)
+
+        # Only the spin sums enter the core Hamiltonian and overlap terms.
+        if dm.ndim == 3:
+            dm = dm[0] + dm[1]
+            dme = dme[0] + dme[1]
+        if mol._pseudo:
+            from pyscf.gto.pp_int import vpploc_nuc_grad, vppnl_nuc_grad
+            de += vpploc_nuc_grad(mol, dm)
+            de += vppnl_nuc_grad(mol, dm)
+
+        hcore_deriv = self.hcore_generator(mol)
+        for ia in range(mol.natm):
+            de[ia] += np.einsum('xij,ij->x', hcore_deriv(ia), dm)
+
+        s1 = self.get_ovlp(mol)
+        ao_atom = np.repeat(mol._bas[:, ATOM_OF], np.diff(mol.ao_loc_nr()))
+        np.add.at(de, ao_atom, -2 * np.einsum('xij,ij->ix', s1, dme))
+
+        if atmlst is not None:
+            de = de[atmlst]
+        return de

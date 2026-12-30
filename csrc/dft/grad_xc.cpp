@@ -783,6 +783,9 @@ void grad_xc(
                 }
             }
 
+            // handle grid_response=False
+            if (atm_idx == nullptr) continue;
+
             const int32_t *own = atm_idx + size_t(panel) * B;
             // Adjoint Becke grid weight response.
             alignas(64) double e_g[B];

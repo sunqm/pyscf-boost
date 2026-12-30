@@ -2,6 +2,9 @@
 
 A performance plugin for [PySCF](https://pyscf.org/) that accelerates direct Coulomb and exchange builds, molecular DFT grid generation, and RKS and UKS numerical integration on CPUs.
 
+> [!NOTE]
+> We use AI extensively for code optimization and manually review the resulting changes.
+
 ## Requirements
 
 - Python >= 3.9

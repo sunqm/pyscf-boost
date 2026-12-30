@@ -499,7 +499,17 @@ void vv10_grad_weights(int natm, int size, const double *atoms, const double *co
     for (int j = 0; j < n_panels*B; ++j) {
         double *r = rho_wv + size_t(j/B)*4*B + j%B;
         if (j < size && r[0] >= kVV10Thresh) {
-            indices[atm_idx[j]].push_back(j);
+            if (atm_idx == nullptr) {
+                // With grid_response=False, all pair distances stay constant,
+                // just as for points that move together with the same atom.
+                // Grouping all points under one owner makes a == b for every
+                // pair in pair_response, so pair_block<false> skips distance
+                // derivatives but keeps density derivatives. grad_xc.cpp still
+                // accumulates AO derivatives on their actual atomic centers.
+                indices[0].push_back(j);
+            } else {
+                indices[atm_idx[j]].push_back(j);
+            }
         } else {
             // PySCF sets the point energy to zero below the density cutoff
             // before subtracting beta in the weight response.

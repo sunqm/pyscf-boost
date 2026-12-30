@@ -6,7 +6,7 @@ from pyscf.grad import rks
 from pyscf_boost.dft._patch import _OriginalGrids, _OriginalNumInt
 from pyscf_boost.dft.gen_grid import Grids
 from pyscf_boost.dft.numint import NumInt
-from pyscf_boost.grad.rks import get_exc_full_response, get_nlc_exc_full_response
+from pyscf_boost.grad.rks import _exc_response, _nlc_response
 from pyscf_boost.tests.test_isa import isa
 
 
@@ -17,7 +17,7 @@ def test_exc_full_response(xc):
     ni = NumInt()
     grids = Grids(mol)
     grids.level = 0
-    grad, _ = get_exc_full_response(ni, mol, grids, xc, dm)
+    grad = _exc_response(ni, mol, grids, xc, dm, hermi=1, grid_response=True)
 
     def energy(dz):
         coords = mol.atom_coords()
@@ -44,11 +44,10 @@ def test_low_rank_response(xc):
     # Reuse the grid and AO norms populated by the SCF integration.
     ni = NumInt()
     ni.nr_rks(mol, grids, xc, dm)
-    grad, zero = get_exc_full_response(ni, mol, grids, xc, dm)
+    grad = _exc_response(ni, mol, grids, xc, dm, hermi=1, grid_response=True)
     ref, vmat = rks.get_vxc_full_response(dft.numint.NumInt(), mol, ref_grid, xc, dm)
     for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
         ref[ia] += 2 * np.einsum('xij,ji->x', vmat[:, p0:p1], dm[:, p0:p1])
-    assert zero == 0
     np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)
 
 
@@ -63,8 +62,8 @@ def test_fractional_occupations():
     ni = NumInt()
     grids = Grids(mol)
     grids.level = 0
-    projected, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', dm)
-    direct, _ = get_exc_full_response(ni, mol, grids, 'R2SCAN', np.asarray(dm))
+    projected = _exc_response(ni, mol, grids, 'R2SCAN', dm, hermi=1, grid_response=True)
+    direct = _exc_response(ni, mol, grids, 'R2SCAN', np.asarray(dm), hermi=1, grid_response=True)
     np.testing.assert_allclose(projected, direct, atol=1e-9, rtol=0)
 
 
@@ -91,8 +90,7 @@ def test_vv10_full_response(basis):
     dz = (energy(h) - energy(-h)) / (2*h)
     for interpolate in (False, True):
         ni.vv10_interpolation = interpolate
-        grad, extra = get_nlc_exc_full_response(ni, mol, grids, xc, dm)
-        assert extra == 0
+        grad = _nlc_response(ni, mol, grids, xc, dm, hermi=1, grid_response=True)
         np.testing.assert_allclose(grad.sum(axis=0), 0, atol=1e-10)
         np.testing.assert_allclose(grad[1, 2], dz, atol=1e-8)
 
@@ -105,6 +103,6 @@ def test_vv10_open_shell_orbitals(method):
     grids = Grids(mol)
     grids.level = 0
     ni = NumInt()
-    grad, _ = get_nlc_exc_full_response(ni, mol, grids, 'WB97M-V', dm)
-    ref, _ = get_nlc_exc_full_response(ni, mol, grids, 'WB97M-V', np.asarray(dm))
+    grad = _nlc_response(ni, mol, grids, 'WB97M-V', dm, hermi=1, grid_response=True)
+    ref = _nlc_response(ni, mol, grids, 'WB97M-V', np.asarray(dm), hermi=1, grid_response=True)
     np.testing.assert_allclose(grad, ref, atol=1e-9, rtol=0)
