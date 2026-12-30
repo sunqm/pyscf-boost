@@ -76,7 +76,8 @@ def test_vv10_full_response(basis):
     grids = Grids(mol)
     grids.level = 0
     xc = '0.5*VV10'
-    grad, extra = get_nlc_exc_full_response(NumInt(), mol, grids, xc, dm)
+    ni = NumInt()
+    assert not ni.vv10_interpolation
 
     def energy(dz):
         coords = mol.atom_coords()
@@ -87,15 +88,20 @@ def test_vv10_full_response(basis):
         return _OriginalNumInt().nr_nlc_vxc(displaced, grid.build(), xc, dm)[1]
 
     h = 1e-4
-    assert extra == 0
-    np.testing.assert_allclose(grad.sum(axis=0), 0, atol=1e-10)
-    np.testing.assert_allclose(grad[1, 2], (energy(h) - energy(-h)) / (2*h), atol=1e-8)
+    dz = (energy(h) - energy(-h)) / (2*h)
+    for interpolate in (False, True):
+        ni.vv10_interpolation = interpolate
+        grad, extra = get_nlc_exc_full_response(ni, mol, grids, xc, dm)
+        assert extra == 0
+        np.testing.assert_allclose(grad.sum(axis=0), 0, atol=1e-10)
+        np.testing.assert_allclose(grad[1, 2], dz, atol=1e-8)
 
 
 @pytest.mark.usefixtures('isa')
-def test_vv10_uhf_orbitals():
+@pytest.mark.parametrize('method', [scf.UHF, scf.ROHF])
+def test_vv10_open_shell_orbitals(method):
     mol = gto.M(atom='O 0 0 0; H 0 0 .97', basis='cc-pvtz', spin=1, verbose=0)
-    dm = scf.UHF(mol).run().make_rdm1()
+    dm = method(mol).run().make_rdm1()
     grids = Grids(mol)
     grids.level = 0
     ni = NumInt()

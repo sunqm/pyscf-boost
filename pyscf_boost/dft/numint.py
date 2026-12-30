@@ -55,11 +55,15 @@ def _grid_args(self, mol, grids, dm, v):
             ni.NBINS, ctypes.c_double(grids.cutoff), ctypes.c_double(self.cutoff))
 
 
-def _dm_factors(dm, nspin):
+def _dm_factors(dm, nspin, *, spin_sum=False):
+    """Pack occupied orbital rows by spin, or as one factor of the total density."""
     coeff = getattr(dm, 'mo_coeff', None)
     occ = getattr(dm, 'mo_occ', None)
     ranks = (ctypes.c_int * 2)()
     if coeff is None or occ is None:
+        return ranks, None
+
+    if spin_sum and coeff.ndim != nspin + 1: # ROKS
         return ranks, None
 
     if nspin == 1:
@@ -69,11 +73,14 @@ def _dm_factors(dm, nspin):
         ranks[0] = len(factors)
         return ranks, factors.ctypes
 
-    # Pack beta rows after alpha.
+    # Stacking beta rows after alpha also factors D_alpha + D_beta.
     idx_a = np.flatnonzero(occ[0] > 0)
     idx_b = np.flatnonzero(occ[1] > 0)
-    ranks[0] = nocc_a = len(idx_a)
-    ranks[1] = nocc_b = len(idx_b)
+    nocc_a, nocc_b = len(idx_a), len(idx_b)
+    if spin_sum:
+        ranks[0] = nocc_a + nocc_b
+    else:
+        ranks[0], ranks[1] = nocc_a, nocc_b
     factors = np.empty((nocc_a + nocc_b, dm.shape[-1]))
     np.take(coeff[0].T, idx_a, axis=0, out=factors[:nocc_a], mode='clip')
     np.take(coeff[1].T, idx_b, axis=0, out=factors[nocc_a:], mode='clip')
@@ -160,9 +167,14 @@ class NumInt(ni.NumInt):
         statistical error estimate gives no strict matrix error bound.
         Set to False to evaluate retained pairs individually. Screening
         and mixed precision remain active.
+    vv10_interpolation : bool
+        Experimental VV10 potential interpolation. This approximation selects a
+        subset of points by pivoted Cholesky and interpolates the response
+        fields. Set to False to evaluate the grid directly.
     """
 
     vv10_coarse_graining = False
+    vv10_interpolation = False
 
     nr_rks = nr_rks
     nr_uks = nr_uks

@@ -474,7 +474,7 @@ void grad_xc(
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats, double *grad_out,
-        const double *nlc) {
+        const VV10GradParams *nlc) {
     std::fill_n(grad_out, size_t(natm) * 3, 0.0);
     if (size <= 0) return;
 

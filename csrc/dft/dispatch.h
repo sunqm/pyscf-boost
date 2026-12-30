@@ -56,6 +56,11 @@ using Integrate = void(
         double *totals, double *cache_v, const double *prev_wv, double *fields,
         StorePanel *store_panel, bool &imbalanced);
 
+struct VV10GradParams {
+    double b, c;
+    bool interpolate;
+};
+
 using GradXC = void(
         int ns, int nc, int cart, int natm, int nbas, const int *atm, const int *bas,
         const double *env, const int *ao_loc, const double *dm,
@@ -65,7 +70,7 @@ using GradXC = void(
         double cutoff, const double *atoms, const double *adjust, LocalXC local_xc,
         LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc, const int *nvar,
         const double *fac, const int64_t *offsets, float *stats, double *grad_out,
-        const double *nlc);
+        const VV10GradParams *nlc);
 
 struct AONorm { float band, tail; };
 
@@ -92,7 +97,7 @@ void wb97x(LocalXC, const double *, const double *, double *, int);
 void wb97mv(const double *, const double *, const double *, double *, int ns);
 void r2scan(int, const double *, const double *, const double *, double *, int);
 void vv10_grad_weights(int natm, int size, const double *atoms, const double *coords,
-                       const double *weights, const int32_t *atm_idx, const double *nlc,
+                       const double *weights, const int32_t *atm_idx, const VV10GradParams *nlc,
                        double *rho_wv, double *dweight, double *thread_grads);
 void eval_weights(LocalXC local_xc, LDA lda, GGA gga, MGGA mgga, int nfn, void *const *xc,
                   const int *nvar, const double *fac, int ns, int nc, int size,
